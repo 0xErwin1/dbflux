@@ -8,6 +8,7 @@ use dbflux_components::primitives::{
 use dbflux_components::tokens::ShellMetrics;
 use dbflux_core::{TaskKind, TaskManager, TaskSnapshot, TaskStatus};
 use dbflux_ui_base::connection_context::{is_production, machine_segment, production_ring};
+use dbflux_ui_base::sync::{self, StatusItem};
 use dbflux_ui_document::StatusSegment;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -19,6 +20,9 @@ pub struct ToggleTasksPanel;
 
 /// The status bar's approvals segment was clicked.
 pub struct OpenApprovalsRequested;
+
+/// The status bar's sync item was clicked.
+pub struct OpenSyncRequested;
 
 pub struct StatusBar {
     app_state: Entity<AppStateEntity>,
@@ -32,6 +36,7 @@ pub struct StatusBar {
 
 impl EventEmitter<ToggleTasksPanel> for StatusBar {}
 impl EventEmitter<OpenApprovalsRequested> for StatusBar {}
+impl EventEmitter<OpenSyncRequested> for StatusBar {}
 
 /// What the statement segment on the left of the status bar shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +79,10 @@ impl StatusBar {
             cx.notify();
         })
         .detach();
+
+        if let Some(sync) = sync::handle(cx) {
+            cx.observe(&sync, |_, _, cx| cx.notify()).detach();
+        }
 
         let timer = cx.spawn(async move |this, cx| {
             Self::timer_loop(this, cx).await;
@@ -283,6 +292,48 @@ impl StatusBar {
     /// hover.
     fn chip(id: impl Into<ElementId>, clickable: bool, cx: &App) -> Stateful<Div> {
         StatusChip::new(id).clickable(clickable).build(cx)
+    }
+
+    /// How sync is, only while there is an account.
+    fn render_sync(cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sync = sync::handle(cx)?;
+        let sync = sync.read(cx);
+        let item = sync::status_item(sync.state(), sync.starting())?;
+        let theme = cx.theme();
+        let (icon, color, key) = match item {
+            StatusItem::Synced => (
+                AppIcon::CircleCheck,
+                theme.muted_foreground,
+                "sync.status_bar.synced",
+            ),
+            StatusItem::Syncing => (
+                AppIcon::Loader,
+                theme.muted_foreground,
+                "sync.status_bar.syncing",
+            ),
+            StatusItem::Review => (
+                AppIcon::TriangleAlert,
+                theme.warning,
+                "sync.status_bar.review",
+            ),
+            StatusItem::Offline => (
+                AppIcon::CircleSlash,
+                theme.warning,
+                "sync.status_bar.offline",
+            ),
+            StatusItem::Error => (AppIcon::CircleAlert, theme.danger, "sync.status_bar.error"),
+        };
+
+        let chip = Self::chip("status-bar-sync", true, cx)
+            .debug_selector(|| "status-bar-sync".to_owned())
+            .text_color(color)
+            .child(Icon::new(icon).size(ShellMetrics::STATUS_ICON).color(color))
+            .child(dbflux_i18n::t!(key))
+            .on_click(cx.listener(|_this, _, _, cx| {
+                cx.emit(OpenSyncRequested);
+            }));
+
+        Some(chip.into_any_element())
     }
 
     /// Calls waiting for a person: this computer's MCP ones and those the
@@ -532,6 +583,7 @@ impl Render for StatusBar {
         let danger = theme.danger;
 
         let task_segments = self.render_task_segments(counts, cx);
+        let sync_segment = Self::render_sync(cx);
 
         div()
             .id("status-bar")
@@ -557,6 +609,7 @@ impl Render for StatusBar {
                 )
             })
             .child(div().flex_1())
+            .children(sync_segment)
             .when(unread > 0, |this| {
                 this.child(
                     Self::chip("error-badge", true, cx)
@@ -618,7 +671,7 @@ impl Render for StatusBar {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui::views) mod tests {
     use super::{StatementSummary, StatusBar, TaskCounts};
     use crate::app::{AppStateChanged, AppStateEntity};
     use crate::ui::document::TabManager;
@@ -1208,5 +1261,187 @@ mod tests {
             profile_label_en, server_label_en,
             "profile and server labels must be distinguishable"
         );
+    }
+
+    pub(in crate::ui::views) mod sync_item {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        use dbflux_app::sync::worker::{AccountInfo, KindInfo, Status, SyncEvent, SyncState};
+        use dbflux_storage::SyncCollection;
+        use dbflux_storage::bootstrap::StorageRuntime;
+        use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
+        use dbflux_ui_base::sync::{DeviceId, KindState, SyncHandle};
+        use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+        use zeroize::Zeroizing;
+
+        use crate::app::AppStateEntity;
+        use crate::ui::document::TabManager;
+        use crate::ui::views::status_bar::{OpenSyncRequested, StatusBar};
+
+        /// Never the keyring of the system. Without an account nothing asks it.
+        pub(in crate::ui::views) struct NoKeyring;
+
+        impl Keyring for NoKeyring {
+            fn store(&self, _key: &KeyRef, _secret: &str) -> Result<(), KeyringError> {
+                Err(KeyringError::Unavailable)
+            }
+
+            fn load(&self, _key: &KeyRef) -> Result<Zeroizing<String>, KeyringError> {
+                Err(KeyringError::Unavailable)
+            }
+
+            fn delete(&self, _key: &KeyRef) -> Result<(), KeyringError> {
+                Err(KeyringError::Unavailable)
+            }
+        }
+
+        fn open(
+            cx: &mut TestAppContext,
+        ) -> (Entity<SyncHandle>, Rc<Cell<usize>>, &mut VisualTestContext) {
+            cx.executor().allow_parking();
+            cx.update(gpui_component::init);
+            cx.update(dbflux_components::theme::init);
+            let app_state = cx.update(|cx| {
+                cx.new(|_| {
+                    let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+                    AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup")
+                })
+            });
+            let sync = cx.update(|cx| {
+                dbflux_ui_base::sync::test_support::install(&app_state, Arc::new(NoKeyring), cx)
+            });
+            let opened = Rc::new(Cell::new(0));
+            let (_, window) = cx.add_window_view({
+                let opened = opened.clone();
+                move |window, cx| {
+                    let tabs = cx.new(|_| TabManager::new());
+                    let bar = cx.new(|cx| StatusBar::new(app_state.clone(), tabs, window, cx));
+                    cx.subscribe(&bar, move |_, _, _: &OpenSyncRequested, _| {
+                        opened.set(opened.get() + 1);
+                    })
+                    .detach();
+                    gpui_component::Root::new(bar, window, cx)
+                }
+            });
+            window.run_until_parked();
+
+            (sync, opened, window)
+        }
+
+        fn tell(sync: &Entity<SyncHandle>, window: &mut VisualTestContext, state: SyncState) {
+            window
+                .update(|_, cx| sync.update(cx, |sync, cx| sync.tell(SyncEvent::State(state), cx)));
+            window.run_until_parked();
+        }
+
+        #[gpui::test]
+        fn there_is_an_item_only_with_an_account_and_a_click_asks_for_the_section(
+            cx: &mut TestAppContext,
+        ) {
+            let (sync, opened, window) = open(cx);
+            let off = SyncState {
+                status: Status::Off,
+                ..SyncState::default()
+            };
+            tell(&sync, window, off.clone());
+            assert!(window.debug_bounds("status-bar-sync").is_none());
+
+            tell(
+                &sync,
+                window,
+                SyncState {
+                    status: Status::UpToDate,
+                    account: Some(AccountInfo {
+                        server: "https://sync.example.com".to_owned(),
+                        device: DeviceId::new(uuid::Uuid::from_bytes([1; 16])),
+                    }),
+                    ..SyncState::default()
+                },
+            );
+            let item = window.debug_bounds("status-bar-sync").expect("the item");
+            window.simulate_click(item.center(), Modifiers::default());
+            window.run_until_parked();
+            assert_eq!(opened.get(), 1);
+
+            tell(&sync, window, off);
+            assert!(window.debug_bounds("status-bar-sync").is_none());
+        }
+
+        #[gpui::test]
+        fn a_kind_the_person_ticked_is_not_synced_until_it_starts(cx: &mut TestAppContext) {
+            let (sync, _opened, window) = open(cx);
+            tell(
+                &sync,
+                window,
+                SyncState {
+                    status: Status::UpToDate,
+                    account: Some(AccountInfo {
+                        server: "https://sync.example.com".to_owned(),
+                        device: DeviceId::new(uuid::Uuid::from_bytes([1; 16])),
+                    }),
+                    kinds: vec![KindInfo {
+                        kind: SyncCollection::Snippet,
+                        items: 1,
+                        state: KindState::Off,
+                        waiting: false,
+                    }],
+                    ..SyncState::default()
+                },
+            );
+            let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(window);
+            window.update(|_, cx| {
+                sync.update(cx, |sync, cx| {
+                    sync.ask_first_sync(Some(SyncCollection::Snippet), cx)
+                })
+            });
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+
+            let frame = capture.frame(window);
+            let shown = frame
+                .nodes()
+                .find(|(_, node)| node.id() == "status-bar-sync")
+                .map(|(_, node)| node.content_text().to_owned());
+            assert_eq!(shown.as_deref(), Some("Syncing…"));
+        }
+
+        #[gpui::test]
+        fn a_kind_that_waits_shows_the_item_that_asks_for_the_review(cx: &mut TestAppContext) {
+            let (sync, opened, window) = open(cx);
+            tell(
+                &sync,
+                window,
+                SyncState {
+                    status: Status::UpToDate,
+                    account: Some(AccountInfo {
+                        server: "https://sync.example.com".to_owned(),
+                        device: DeviceId::new(uuid::Uuid::from_bytes([1; 16])),
+                    }),
+                    kinds: vec![KindInfo {
+                        kind: SyncCollection::Snippet,
+                        items: 0,
+                        state: KindState::Off,
+                        waiting: true,
+                    }],
+                    ..SyncState::default()
+                },
+            );
+            let capture = dbflux_ui_base::keyboard_coverage::FrameCapture::observe(window);
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            let frame = capture.frame(window);
+            let shown = frame
+                .nodes()
+                .find(|(_, node)| node.id() == "status-bar-sync")
+                .map(|(_, node)| node.content_text().to_owned());
+            assert_eq!(shown.as_deref(), Some("Review sync"));
+
+            let item = window.debug_bounds("status-bar-sync").expect("the item");
+            window.simulate_click(item.center(), Modifiers::default());
+            window.run_until_parked();
+            assert_eq!(opened.get(), 1);
+        }
     }
 }

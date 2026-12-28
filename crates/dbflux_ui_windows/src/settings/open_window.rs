@@ -64,6 +64,35 @@ pub fn open_settings_at_ssh_host_keys(
     );
 }
 
+/// Opens the Settings window at Sync, or moves the open one there. `setup` is
+/// that of [`open_or_focus_settings`].
+pub fn open_settings_at_sync<S>(app_state: Entity<AppStateEntity>, cx: &mut App, setup: S)
+where
+    S: FnOnce(&Entity<SettingsCoordinator>, &mut App) + 'static,
+{
+    if let Some(handle) = app_state.read(cx).settings_window {
+        let shown = handle.update(cx, |root, window, cx| {
+            window.activate_window();
+
+            match root.view().clone().downcast::<SettingsCoordinator>() {
+                Ok(coordinator) => {
+                    coordinator.update(cx, |coordinator, cx| {
+                        coordinator.request_section_transition(SettingsSectionId::Sync, window, cx);
+                    });
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+
+        if matches!(shown, Ok(true)) {
+            return;
+        }
+    }
+
+    open_or_focus_settings(app_state, Some(SettingsSectionId::Sync), cx, setup);
+}
+
 /// Opens the Settings window or focuses it if one is already open.
 ///
 /// When a window already exists, or is still being opened by an earlier call,
@@ -270,5 +299,110 @@ mod open_window_tests {
         cx.run_until_parked();
 
         assert_eq!(settings_windows(cx), 1, "a closed window is opened again");
+    }
+
+    #[gpui::test]
+    fn an_open_at_sync_moves_the_open_window_there(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let keyring = std::sync::Arc::new(crate::settings::sync_section::tests::NoKeyring);
+            dbflux_ui_base::sync::test_support::install(&app_state, keyring, cx)
+        });
+        cx.update(|cx| open_or_focus_settings(app_state.clone(), None, cx, |_, _| {}));
+        cx.run_until_parked();
+
+        cx.update(|cx| super::open_settings_at_sync(app_state.clone(), cx, |_, _| {}));
+        cx.run_until_parked();
+
+        assert_eq!(settings_windows(cx), 1);
+        assert_eq!(
+            shown_in_window(cx, &app_state),
+            super::SettingsSectionId::Sync
+        );
+    }
+
+    fn shown_in_window(
+        cx: &mut TestAppContext,
+        app_state: &gpui::Entity<AppStateEntity>,
+    ) -> super::SettingsSectionId {
+        let handle = cx
+            .update(|cx| app_state.read(cx).settings_window)
+            .expect("the opened window is recorded");
+        let shown = cx.update(|cx| {
+            handle.read_with(cx, |root, cx| {
+                root.view()
+                    .clone()
+                    .downcast::<SettingsCoordinator>()
+                    .map(|settings| settings.read(cx).shown_section())
+                    .ok()
+            })
+        });
+
+        shown.expect("open").expect("the settings window")
+    }
+
+    /// The navigation ids listed for `query`.
+    fn listed(
+        cx: &mut gpui::VisualTestContext,
+        settings: &gpui::Entity<SettingsCoordinator>,
+        query: &str,
+    ) -> Vec<String> {
+        cx.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.nav_search.update(cx, |input, cx| {
+                    input.set_value(query.to_owned(), window, cx)
+                });
+                settings.apply_nav_search(cx);
+                settings
+                    .sidebar_tree
+                    .rows()
+                    .iter()
+                    .map(|row| row.id.to_string())
+                    .collect()
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn without_sync_its_section_is_nowhere_and_cannot_be_opened(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+        let sync = super::SettingsSectionId::Sync;
+        let general = super::SettingsSectionId::General;
+        let (settings, window) = cx.add_window_view(|window, cx| {
+            SettingsCoordinator::new_with_section(app_state.clone(), sync, window, cx)
+        });
+        window.run_until_parked();
+        let shown = |window: &mut gpui::VisualTestContext| {
+            window.update(|_, cx| settings.read(cx).shown_section())
+        };
+        assert_eq!(shown(window), general, "a window asked for it");
+
+        for query in ["", "sync"] {
+            let ids = listed(window, &settings, query);
+            assert!(!ids.iter().any(|id| id == "sync"), "{query}: {ids:?}");
+        }
+
+        window.update(|window, cx| {
+            settings.update(cx, |settings, cx| {
+                settings.request_section_transition(sync, window, cx);
+                settings.set_active_section(sync, window, cx);
+            })
+        });
+        window.run_until_parked();
+        assert_eq!(shown(window), general, "a switch to it");
+    }
+
+    #[gpui::test]
+    fn without_sync_an_open_at_sync_shows_another_section(cx: &mut TestAppContext) {
+        let app_state = app_state(cx);
+
+        cx.update(|cx| super::open_settings_at_sync(app_state.clone(), cx, |_, _| {}));
+        cx.run_until_parked();
+
+        assert_eq!(
+            shown_in_window(cx, &app_state),
+            super::SettingsSectionId::General
+        );
     }
 }

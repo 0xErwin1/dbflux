@@ -5,8 +5,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun, Window,
-    div,
+    AnyElement, App, Div, ElementId, Font, FontWeight, Hsla, SharedString, StyledText, TextRun,
+    Window, div, relative,
 };
 use gpui_component::ActiveTheme;
 
@@ -88,6 +88,34 @@ impl BodySegment {
     }
 }
 
+/// How the title is set.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum TitleLook {
+    /// Semibold and strong over a body, plain on a single line.
+    #[default]
+    Plain,
+    /// Semibold and strong on any number of lines.
+    Strong,
+    /// Semibold in the variant color.
+    Accent,
+}
+
+/// Whether the title is semibold, and its color.
+fn title_style(
+    look: TitleLook,
+    multiline: bool,
+    [text, strong, accent]: [Hsla; 3],
+    accent_reads_badly: bool,
+) -> (bool, Hsla) {
+    match look {
+        TitleLook::Plain if multiline => (true, strong),
+        TitleLook::Plain => (false, text),
+        TitleLook::Strong => (true, strong),
+        TitleLook::Accent if accent_reads_badly => (true, strong),
+        TitleLook::Accent => (true, accent),
+    }
+}
+
 enum Body {
     Plain(SharedString),
     Segments(Vec<BodySegment>),
@@ -142,6 +170,10 @@ pub struct BannerBlock {
     pre_block: Option<SharedString>,
     actions: Option<AnyElement>,
     id: Option<ElementId>,
+    accent: Option<Hsla>,
+    title_adornment: Option<AnyElement>,
+    title_look: TitleLook,
+    centred: bool,
 }
 
 impl BannerBlock {
@@ -155,6 +187,10 @@ impl BannerBlock {
             pre_block: None,
             actions: None,
             id: None,
+            accent: None,
+            title_adornment: None,
+            title_look: TitleLook::Plain,
+            centred: false,
         }
     }
 
@@ -163,6 +199,36 @@ impl BannerBlock {
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         self.id = Some(id.into());
         self
+    }
+
+    /// Draws the stripe, wash and default icon in `accent` instead of the
+    /// variant's color.
+    pub fn with_accent(mut self, accent: Hsla) -> Self {
+        self.accent = Some(accent);
+        self
+    }
+
+    /// Makes a banner of two lines compact, with its icon and actions in the
+    /// middle of its height.
+    pub fn centred(mut self) -> Self {
+        self.centred = true;
+        self
+    }
+
+    /// Replaces how the title is set.
+    pub fn title_look(mut self, look: TitleLook) -> Self {
+        self.title_look = look;
+        self
+    }
+
+    /// An element drawn right after the title, such as a "?".
+    pub fn with_title_adornment(mut self, adornment: impl IntoElement) -> Self {
+        self.title_adornment = Some(adornment.into_any_element());
+        self
+    }
+
+    fn accent_color(&self, cx: &App) -> Hsla {
+        self.accent.unwrap_or_else(|| self.variant.accent(cx))
     }
 
     /// The leading icon shown when the caller does not supply one with
@@ -205,9 +271,32 @@ impl BannerBlock {
     }
 }
 
+/// The title, with the adornment right after it.
+fn with_adornment(title: Div, text: SharedString, adornment: Option<AnyElement>) -> Div {
+    let Some(adornment) = adornment else {
+        return title.child(text);
+    };
+
+    title
+        .flex()
+        .items_center()
+        .gap(Spacing::SM)
+        // It wraps before the adornment, which keeps its size.
+        .child(div().min_w_0().child(text))
+        // Out of the row's height, so the banner does not grow.
+        .child(
+            div()
+                .flex_shrink_0()
+                .h_0()
+                .flex()
+                .items_center()
+                .child(adornment),
+        )
+}
+
 impl RenderOnce for BannerBlock {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let accent = self.variant.accent(cx);
+        let accent = self.accent_color(cx);
         let theme = cx.theme();
         let text_color = theme.foreground;
         let title_color = ChromeColors::strong(theme);
@@ -215,6 +304,13 @@ impl RenderOnce for BannerBlock {
         let pre_field = theme.background;
 
         let is_multiline = self.body.is_some() || self.pre_block.is_some();
+        let (semibold, title_color) = title_style(
+            self.title_look,
+            is_multiline,
+            [text_color, title_color, accent],
+            // Amber words on the light field do not read.
+            self.variant == BannerVariant::Warning && !theme.mode.is_dark(),
+        );
 
         let leading_icon = match (self.icon, self.fallback_icon) {
             (Some(icon), _) => Some(icon),
@@ -230,6 +326,7 @@ impl RenderOnce for BannerBlock {
         // `flex_1 + min_w_0` on every flex item in the chain lets the title
         // and body wrap to the banner's width instead of overflowing on long
         // error messages.
+        let centred = self.centred;
         let content = div()
             .flex_1()
             .min_w_0()
@@ -239,13 +336,10 @@ impl RenderOnce for BannerBlock {
             .child(
                 div()
                     .text_size(FontSizes::BASE)
-                    .text_color(if is_multiline {
-                        title_color
-                    } else {
-                        text_color
-                    })
-                    .when(is_multiline, |el| el.font_weight(FontWeight::SEMIBOLD))
-                    .child(self.title),
+                    .when(centred, |el| el.line_height(relative(1.15)))
+                    .text_color(title_color)
+                    .when(semibold, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .map(|el| with_adornment(el, self.title, self.title_adornment)),
             )
             .when_some(self.body, |el, body| {
                 let body = match body {
@@ -260,7 +354,11 @@ impl RenderOnce for BannerBlock {
                         div().child(StyledText::new(text).with_runs(runs))
                     }
                 };
-                el.child(body.text_size(FontSizes::BASE).text_color(text_color))
+                el.child(
+                    body.text_size(FontSizes::BASE)
+                        .when(centred, |el| el.line_height(relative(1.45)))
+                        .text_color(text_color),
+                )
             })
             .when_some(self.pre_block, |el, pre| {
                 el.child(
@@ -280,8 +378,8 @@ impl RenderOnce for BannerBlock {
             .flex()
             .w_full()
             .min_w_0()
-            .when(is_multiline, |el| el.items_start())
-            .when(!is_multiline, |el| el.items_center())
+            .when(is_multiline && !centred, |el| el.items_start())
+            .when(!is_multiline || centred, |el| el.items_center())
             .gap(Feedback::BANNER_GAP)
             .py(Feedback::BANNER_PADDING_Y)
             .px(Feedback::BANNER_PADDING_X)

@@ -77,6 +77,11 @@ const SHELL: SurfaceRegistry = SurfaceRegistry {
             "error-badge",
             KeyboardPath::Command(Command::OpenLastErrorInAudit),
         ),
+        // Settings, then J and K to Sync.
+        (
+            "status-bar-sync",
+            KeyboardPath::Command(Command::OpenSettings),
+        ),
         (
             "status-bar-approvals",
             KeyboardPath::Command(Command::OpenMcpApprovals),
@@ -913,5 +918,37 @@ fn the_keyboard_reaches_a_schema_diff_and_m_lists_its_actions(cx: &mut TestAppCo
     assert!(
         entries.iter().any(|entry| entry == "schema-diff-compute"),
         "{entries:?}"
+    );
+}
+
+#[gpui::test]
+fn the_sync_item_of_the_status_bar_is_covered(cx: &mut TestAppContext) {
+    use crate::ui::views::status_bar::tests::sync_item::NoKeyring;
+    use dbflux_app::sync::worker::{Status, SyncEvent, SyncState};
+
+    cx.executor().allow_parking();
+    let harness = open_workspace(cx);
+    let workspace = harness.workspace.clone();
+    harness.window.update(|window, cx| {
+        let app_state = workspace.read(cx).app_state.clone();
+        let sync = dbflux_ui_base::sync::test_support::install(
+            &app_state,
+            std::sync::Arc::new(NoKeyring),
+            cx,
+        );
+        let offline = SyncState {
+            status: Status::Offline,
+            ..SyncState::default()
+        };
+        sync.update(cx, |sync, cx| sync.tell(SyncEvent::State(offline), cx));
+        window.refresh();
+    });
+    harness.window.run_until_parked();
+
+    let frame = harness.capture.frame(harness.window);
+    let covered = shell_coverage().assert_covered(&frame);
+    assert!(
+        covered.iter().any(|id| id == "status-bar-sync"),
+        "{covered:?}"
     );
 }

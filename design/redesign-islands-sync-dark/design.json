@@ -56,7 +56,7 @@
       "title": "Section states and status bar item",
       "tradeoff": "States are shown as the status block alone, not inside the whole window.",
       "width": 1668,
-      "height": 1949
+      "height": 2190
     },
     {
       "file": "09-isl-revoke-device.html",

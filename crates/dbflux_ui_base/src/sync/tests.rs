@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use dbflux_app::sync::worker::{
-    Answer, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent, WorkerGone,
+    AccountInfo, Answer, DeviceInfo, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent,
+    SyncState, WorkerGone,
 };
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::state::saved_queries::SavedQueryDto;
@@ -620,4 +621,288 @@ fn only_the_graphical_start_makes_a_worker() {
         ["dbflux/src/main.rs"],
         "only the graphical application syncs; the MCP server and the CLI never do"
     );
+}
+
+fn conflict(name: &str) -> dbflux_sync::Notice {
+    dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: format!("{name} (desk-pc)"),
+    }
+}
+
+fn toasts(cx: &mut TestAppContext) -> (usize, Option<String>) {
+    cx.update(|cx| {
+        let host = cx.global::<ToastGlobal>().host.read(cx);
+        (host.toast_count(), host.last_toast_title())
+    })
+}
+
+#[gpui::test]
+fn a_round_tells_one_toast_with_the_number_of_the_rest(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (sync, events) = listening(cx, &rig);
+
+    tell(
+        events,
+        vec![
+            SyncEvent::State(named_here("desk-pc")),
+            SyncEvent::Notices(vec![conflict("Monthly churn"), conflict("Daily revenue")]),
+        ],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("Monthly churn was edited on two devices: both are kept (and 1 more)")
+    );
+    assert!(sync.update(cx, |sync, _| sync.take_waiting()).is_empty());
+}
+
+#[gpui::test]
+fn a_renamed_prefix_names_its_snippet(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let id = rig.app_state.update(cx, |state, _| {
+        state
+            .snippets
+            .create(&SnippetDraft {
+                name: "Select latest orders".to_owned(),
+                prefix: "sel-2".to_owned(),
+                body: "select 1".to_owned(),
+                language: "sql".to_owned(),
+            })
+            .expect("snippet")
+            .id
+    });
+    let (_sync, events) = listening(cx, &rig);
+
+    tell(
+        events,
+        vec![SyncEvent::Notices(vec![
+            dbflux_sync::Notice::PrefixRenamed {
+                id,
+                from: "sel".to_owned(),
+                to: "sel-2".to_owned(),
+            },
+        ])],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("The prefix sel of Select latest orders is sel-2 now")
+    );
+}
+
+#[gpui::test]
+fn what_is_told_stays_until_it_is_closed_and_is_marked_as_shown(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let app_state = rig.app_state.clone();
+    let sync =
+        cx.update(|cx| super::test_support::install(&app_state, Arc::<TestKeyring>::default(), cx));
+    let notice = dbflux_sync_client::Notice::JoinDropped {
+        account_id: None,
+        device_id: DeviceId::new(uuid::Uuid::from_u128(1)),
+    };
+
+    sync.update(cx, |sync, cx| {
+        sync.tell(SyncEvent::AccountNotices(vec![notice.clone()]), cx)
+    });
+    let told = sync.read_with(cx, |sync, _| sync.waiting());
+    assert_eq!(told, [Waiting::Account(notice.clone())]);
+
+    sync.update(cx, |sync, _| sync.dismiss(&told[0]))
+        .expect("sent");
+
+    assert!(sync.read_with(cx, |sync, _| sync.waiting()).is_empty());
+    sync.read_with(cx, |sync, _| {
+        assert!(matches!(
+            sync.sent(),
+            [(_, Request::NoticeShown(shown))] if *shown == notice
+        ));
+    });
+}
+
+#[gpui::test]
+fn a_device_that_may_be_in_the_account_stops_waiting_once_it_leaves_the_list(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig(cx);
+    let (sync, _events) = listening(cx, &rig);
+    let device = |number: u128| DeviceId::new(uuid::Uuid::from_u128(number));
+    let listing = |numbers: &[u128]| {
+        SyncEvent::State(SyncState {
+            status: Status::UpToDate,
+            account: (!numbers.is_empty()).then(|| AccountInfo {
+                server: "https://sync.example.com".to_owned(),
+                device: device(1),
+            }),
+            devices: numbers
+                .iter()
+                .map(|number| DeviceInfo {
+                    id: device(*number),
+                    name: None,
+                    added_ms: None,
+                    last_seen_ms: None,
+                    this_device: *number == 1,
+                })
+                .collect(),
+            ..SyncState::default()
+        })
+    };
+    let say = |cx: &mut TestAppContext, event| {
+        sync.update(cx, |sync, cx| sync.tell(event, cx));
+    };
+    let waiting = |cx: &mut TestAppContext| sync.read_with(cx, |sync, _| sync.waiting());
+    let both = [
+        Waiting::MayBeInAccount(device(2)),
+        Waiting::MayBeInAccount(device(3)),
+    ];
+
+    say(cx, listing(&[1]));
+    say(cx, SyncEvent::MayBeInAccount(device(2)));
+    say(cx, SyncEvent::MayBeInAccount(device(3)));
+    // Not listed yet: it may still be added.
+    say(cx, listing(&[1, 4]));
+    assert_eq!(waiting(cx), both);
+    say(cx, listing(&[1, 2]));
+    // Without an account the list says nothing of who left it.
+    say(cx, listing(&[]));
+    assert_eq!(waiting(cx), both);
+
+    say(cx, listing(&[1, 2]));
+    say(cx, listing(&[1]));
+    assert_eq!(waiting(cx), [Waiting::MayBeInAccount(device(3))]);
+}
+
+#[gpui::test]
+fn a_conflict_of_a_device_with_parentheses_names_the_item(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (_sync, events) = listening(cx, &rig);
+    let notice = dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: "Monthly churn (v2) (laptop (work))".to_owned(),
+    };
+
+    tell(
+        events,
+        vec![
+            SyncEvent::State(named_here("laptop (work)")),
+            SyncEvent::Notices(vec![notice]),
+        ],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("Monthly churn (v2) was edited on two devices: both are kept")
+    );
+}
+
+/// The state of a member whose device has the name `name`.
+fn named_here(name: &str) -> SyncState {
+    SyncState {
+        status: Status::UpToDate,
+        devices: vec![DeviceInfo {
+            id: DeviceId::new(uuid::Uuid::from_u128(1)),
+            name: Some(name.to_owned()),
+            added_ms: None,
+            last_seen_ms: None,
+            this_device: true,
+        }],
+        ..SyncState::default()
+    }
+}
+
+/// The toast of one round with `notice`, on a device called `device`.
+fn told_of(cx: &mut TestAppContext, device: &str, notice: dbflux_sync::Notice) -> Option<String> {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (_sync, events) = listening(cx, &rig);
+    tell(
+        events,
+        vec![
+            SyncEvent::State(named_here(device)),
+            SyncEvent::Notices(vec![notice]),
+        ],
+    );
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    toasts(cx).1
+}
+
+#[gpui::test]
+fn an_item_that_came_back_has_its_toast(cx: &mut TestAppContext) {
+    let notice = dbflux_sync::Notice::Restored {
+        collection: SyncCollection::Snippet,
+        id: "1".to_owned(),
+        name: "Latest orders".to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk-pc", notice).as_deref(),
+        Some("Latest orders is back: it was changed on another device")
+    );
+}
+
+#[gpui::test]
+fn an_item_kept_over_a_deletion_has_its_toast(cx: &mut TestAppContext) {
+    let notice = dbflux_sync::Notice::KeptOverDeletion {
+        collection: SyncCollection::Snippet,
+        id: "1".to_owned(),
+        name: "Latest orders".to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk-pc", notice).as_deref(),
+        Some("Latest orders was deleted on another device and stays here")
+    );
+}
+
+#[gpui::test]
+fn the_name_of_a_conflict_is_the_copy_without_the_suffix_of_this_device(cx: &mut TestAppContext) {
+    let copy = |name: &str| dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: name.to_owned(),
+    };
+
+    assert_eq!(
+        told_of(cx, "desk (old", copy("Report (desk (old)")).as_deref(),
+        Some("Report was edited on two devices: both are kept")
+    );
+}
+
+#[gpui::test]
+fn a_notice_that_could_not_be_marked_as_shown_says_so(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    // No worker, as after one that was stopped.
+    let (sync, _events) = listening(cx, &rig);
+    let notice = dbflux_sync_client::Notice::JoinDropped {
+        account_id: None,
+        device_id: DeviceId::new(uuid::Uuid::from_u128(1)),
+    };
+
+    let sent = sync.update(cx, |sync, _| sync.dismiss(&Waiting::Account(notice)));
+
+    assert!(sent.is_err());
 }

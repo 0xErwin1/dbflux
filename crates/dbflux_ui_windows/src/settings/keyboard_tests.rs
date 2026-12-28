@@ -34,6 +34,13 @@ fn open_settings(
         })
     });
 
+    // Sync is listed only where the application started it.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        let keyring = std::sync::Arc::new(crate::settings::sync_section::tests::NoKeyring);
+        dbflux_ui_base::sync::test_support::install(&app_state, keyring, cx)
+    });
+
     let slot: Rc<RefCell<Option<Entity<SettingsCoordinator>>>> = Rc::default();
     let (_, window) = cx.add_window_view({
         let slot = slot.clone();
@@ -940,8 +947,212 @@ const SNIPPETS_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
             ),
             (
+                "snippet-read-only-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
                 "snippet-language.*",
                 dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+        ],
+    };
+
+/// The Sync section's clickable elements: J and K reach each one and Enter
+/// works it; Escape or a click elsewhere closes a pinned "?".
+pub(super) const SYNC_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+    dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+        name: "settings sync",
+        contexts: &[ContextId::Settings, ContextId::FormNavigation],
+        entries: &[
+            (
+                "sync-create",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-join",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-recover",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-now",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-review",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-retry",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-check-again",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-view-audit",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-told-change-words-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-dismiss-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-discard-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-continue-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-close-approval",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-revoke-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-add-device",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-kind-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-change-words",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-turn-off",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-title-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-offline-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-kinds-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-*-help-help-away",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+        ],
+    };
+
+/// The dialogs of the Sync section: Enter runs the main action, Escape closes,
+/// and Tab reaches the rest.
+pub(super) const SYNC_DIALOG_SURFACE: dbflux_ui_base::keyboard_coverage::SurfaceRegistry =
+    dbflux_ui_base::keyboard_coverage::SurfaceRegistry {
+        name: "settings sync dialog",
+        contexts: &[ContextId::Modal],
+        entries: &[
+            (
+                "sync-delete-kind",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-keep-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-conflicts-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-different",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-match",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-copy-code",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-check-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-new-check-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-wipe",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-wipe-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-also-*",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-keys-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-delete-local",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-delete-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-primary",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Execute),
+            ),
+            (
+                "sync-cancel",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::Command(Command::Cancel),
+            ),
+            (
+                "sync-copy-words",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-start-over",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-turn-off-here",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-seen",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-seen-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-invite-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
+            ),
+            (
+                "sync-words-help",
+                dbflux_ui_base::keyboard_coverage::KeyboardPath::TabStop,
             ),
         ],
     };
@@ -962,6 +1173,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
         SettingsSectionId::Audit,
         SettingsSectionId::Keybindings,
         SettingsSectionId::Snippets,
+        SettingsSectionId::Sync,
         SettingsSectionId::Updates,
         SettingsSectionId::Proxies,
         SettingsSectionId::SshTunnels,
@@ -989,6 +1201,7 @@ fn every_settings_section_is_covered(cx: &mut TestAppContext) {
 
         let checked = Coverage::new(SETTINGS)
             .with_surface(SNIPPETS_SURFACE)
+            .with_surface(SYNC_SURFACE)
             .assert_covered(&capture.frame(window));
         assert!(
             checked.iter().any(|id| id.starts_with("settings-nav-")),
@@ -1191,6 +1404,55 @@ fn the_new_snippet_form_is_covered(cx: &mut TestAppContext) {
         .assert_covered(&capture.frame(window));
     assert!(
         covered.iter().any(|id| id == "cancel-snippet"),
+        "{covered:?}"
+    );
+}
+
+/// The read-only line of a synced snippet has its "?", which the form's
+/// cursor reaches.
+#[gpui::test]
+fn the_read_only_snippet_form_is_covered(cx: &mut TestAppContext) {
+    use crate::keyboard_coverage::SETTINGS;
+    use dbflux_storage::{GateReason, GateState, KindChoice, SyncCollection};
+    use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
+
+    let (settings, window) = open_settings(cx, SettingsSectionId::Snippets);
+    let capture = FrameCapture::observe(window);
+    window.update(|window, cx| {
+        let app_state = settings.read(cx).app_state.clone();
+        let runtime = app_state.read(cx).storage_runtime();
+        runtime
+            .change_tracking()
+            .expect("tracking")
+            .choose(
+                "space",
+                &[KindChoice::Enable {
+                    collection: SyncCollection::Snippet,
+                    generation: 1,
+                }],
+                None,
+            )
+            .expect("enable");
+        runtime.sync_gate().set(GateState::Closed {
+            reason: GateReason::Offline,
+            open_kinds: Vec::new(),
+        });
+        settings.update(cx, |settings, cx| match &settings.active_section_entity {
+            ActiveSettingsSection::Snippets(section) => {
+                section.update(cx, |section, cx| section.begin_new_snippet(window, cx))
+            }
+            _ => unreachable!("the snippets section is open"),
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, _| window.refresh());
+    window.run_until_parked();
+
+    let covered = Coverage::new(SETTINGS)
+        .with_surface(SNIPPETS_SURFACE)
+        .assert_covered(&capture.frame(window));
+    assert!(
+        covered.iter().any(|id| id == "snippet-read-only-help"),
         "{covered:?}"
     );
 }

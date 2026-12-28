@@ -44,6 +44,52 @@ pub use bolt::composites::{
 };
 pub use bolt::composites::{SplitAxis, Splitter};
 
+pub use bolt::composites::{Help, PopoverState};
+
+/// The "?" of help on demand, with the application's icon.
+pub fn help(
+    id: impl Into<gpui::ElementId>,
+    state: gpui::Entity<PopoverState>,
+    label: impl Into<gpui::SharedString>,
+    text: impl Into<gpui::SharedString>,
+) -> Help {
+    Help::new(
+        id,
+        state,
+        crate::icons::AppIcon::CircleQuestionMark,
+        label,
+        text,
+    )
+}
+
+/// [`page_header`] with an element right after the title, such as a "?".
+pub fn page_header_with_adornment(
+    title: impl Into<gpui::SharedString>,
+    description: impl Into<gpui::SharedString>,
+    adornment: impl gpui::IntoElement,
+) -> gpui::Div {
+    use crate::primitives::Text;
+    use crate::tokens::{HeaderMetrics, Spacing};
+    use gpui::{ParentElement as _, Styled as _, div};
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(HeaderMetrics::SECTION_GAP)
+        .px(HeaderMetrics::SECTION_PADDING_X)
+        .pt(HeaderMetrics::SECTION_PADDING_TOP)
+        .pb(HeaderMetrics::SECTION_PADDING_BOTTOM)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(Spacing::SM)
+                .child(Text::title(title.into()))
+                .child(adornment),
+        )
+        .child(Text::body(description.into()).muted_foreground())
+}
+
 pub use breadcrumb::{Breadcrumb, BreadcrumbSegment};
 pub use control_shell::control_shell;
 pub use header::{

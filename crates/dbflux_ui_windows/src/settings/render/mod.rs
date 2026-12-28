@@ -31,6 +31,7 @@ impl SettingsCoordinator {
             super::SettingsSectionId::McpPolicies => dbflux_i18n::t!("settings.nav.mcp_policies"),
             super::SettingsSectionId::Keybindings => dbflux_i18n::t!("settings.nav.keybindings"),
             super::SettingsSectionId::Snippets => dbflux_i18n::t!("settings.nav.snippets"),
+            super::SettingsSectionId::Sync => dbflux_i18n::t!("settings.nav.sync"),
             super::SettingsSectionId::Updates => dbflux_i18n::t!("settings.nav.updates"),
             super::SettingsSectionId::Proxies => dbflux_i18n::t!("settings.nav.proxies"),
             super::SettingsSectionId::SshTunnels => dbflux_i18n::t!("settings.nav.ssh_tunnels"),
@@ -322,6 +323,7 @@ impl Render for SettingsCoordinator {
             .when(self.import_visible, |root| {
                 root.child(self.import_panel.clone())
             })
+            .children(self.active_section_entity.overlay(cx))
     }
 }
 
@@ -486,6 +488,7 @@ mod section_title_i18n_tests {
             SettingsSectionId::McpPolicies,
             SettingsSectionId::Keybindings,
             SettingsSectionId::Snippets,
+            SettingsSectionId::Sync,
             SettingsSectionId::Updates,
             SettingsSectionId::Proxies,
             SettingsSectionId::SshTunnels,

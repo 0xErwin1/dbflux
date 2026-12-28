@@ -60,6 +60,8 @@ gpui = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_ui_document = { workspace = true, features = ["test-support"] }
 dbflux_test_support.workspace = true
+dbflux_sync_client.workspace = true
+zeroize.workspace = true
 dbflux_audit.workspace = true
 dbflux_telemetry.workspace = true
 parquet.workspace = true

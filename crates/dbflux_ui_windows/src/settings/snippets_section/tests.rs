@@ -29,9 +29,19 @@ impl gpui::Render for SectionView {
     fn render(
         &mut self,
         _window: &mut Window,
-        _cx: &mut gpui::Context<Self>,
+        cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        gpui::div().children(self.section.clone())
+        // The footer buttons, which the settings window draws.
+        let footer = self.section.clone().map(|section| {
+            section.update(cx, |section, cx| {
+                gpui::div()
+                    .children(section.render_footer_leading_buttons(cx))
+                    .children(section.render_footer_buttons(cx))
+            })
+        });
+
+        // Above the section, which takes the whole height.
+        gpui::div().children(footer).children(self.section.clone())
     }
 }
 
@@ -1689,4 +1699,259 @@ fn a_read_only_notice_says_why_and_is_no_storage_failure() {
             "{reason:?}"
         );
     }
+}
+
+struct Gated<'a> {
+    harness: Harness,
+    window: &'a mut VisualTestContext,
+    gate: dbflux_storage::SyncGate,
+    user: SnippetRecord,
+}
+
+/// The section with a snippet of the user open, under an open gate, with the
+/// snippets synced if `synced`.
+fn gated(cx: &mut TestAppContext, synced: bool) -> Gated<'_> {
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+    let gate = runtime.sync_gate();
+    if synced {
+        runtime
+            .change_tracking()
+            .expect("tracking")
+            .choose(
+                "space",
+                &[dbflux_storage::KindChoice::Enable {
+                    collection: SyncCollection::Snippet,
+                    generation: 1,
+                }],
+                None,
+            )
+            .expect("enable");
+    }
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("test storage setup"))
+    });
+    gate.set(GateState::Open);
+
+    let (harness, window) = build_over(cx, app_state);
+    submit_new(&harness, window, "Slow queries", "slow", "SELECT 1");
+    window.run_until_parked();
+    let user = snippet_with_prefix(&stored(&harness, window), "slow");
+
+    Gated {
+        harness,
+        window,
+        gate,
+        user,
+    }
+}
+
+impl Gated<'_> {
+    fn gate(&mut self, reason: Option<GateReason>) {
+        self.gate.set(match reason {
+            Some(reason) => GateState::Closed {
+                reason,
+                open_kinds: Vec::new(),
+            },
+            None => GateState::Open,
+        });
+        self.window.run_until_parked();
+    }
+
+    fn drawn(&mut self, selector: String) -> bool {
+        self.window.debug_bounds(selector.leak()).is_some()
+    }
+
+    fn banner(&mut self) -> bool {
+        self.drawn("snippet-read-only".to_owned())
+    }
+
+    fn lock_of(&mut self, id: &str) -> bool {
+        self.drawn(format!("snippet-lock-{id}"))
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let bounds = self
+            .window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"));
+        self.window
+            .simulate_click(bounds.center(), Default::default());
+        self.window.run_until_parked();
+    }
+
+    /// Types into the name field, as far as it lets itself be typed in.
+    fn type_into_name(&mut self, text: &str) {
+        let section = self.harness.section.clone();
+        self.window.update(|window, cx| {
+            section.update(cx, |section, cx| {
+                section.form_field = SnippetFormField::Name;
+                section.focus_form_field(window, cx);
+            });
+        });
+        self.window.simulate_input(text);
+        self.window.run_until_parked();
+    }
+
+    fn name(&mut self) -> String {
+        form_name(&self.harness, self.window)
+    }
+
+    fn asks_to_delete(&mut self) -> bool {
+        let id = self.user.id.clone();
+        let section = self.harness.section.clone();
+        self.window.update(|_, cx| {
+            section.update(cx, |section, cx| {
+                section.request_delete_snippet(id, cx);
+                section.pending_delete_id.take().is_some()
+            })
+        })
+    }
+
+    fn new_form_open(&mut self) -> bool {
+        self.window
+            .update(|_, cx| self.harness.section.read(cx).new_form_open)
+    }
+}
+
+#[gpui::test]
+fn a_closed_gate_makes_the_snippets_of_the_user_read_only_and_keeps_what_was_typed(
+    cx: &mut TestAppContext,
+) {
+    let mut gated = gated(cx, true);
+    let user = gated.user.id.clone();
+    let builtin = snippet_with_prefix(&stored(&gated.harness, gated.window), "sel").id;
+    assert!(!gated.banner());
+    assert!(!gated.lock_of(&user));
+
+    gated.type_into_name("!");
+    let typed = gated.name();
+    assert_ne!(typed, "Slow queries");
+
+    gated.gate(Some(GateReason::Offline));
+
+    assert!(gated.banner());
+    assert!(gated.lock_of(&user));
+    assert!(!gated.lock_of(&builtin));
+    gated.type_into_name("?");
+    assert_eq!(gated.name(), typed, "kept and not editable");
+
+    gated.click("new-snippet");
+    assert!(!gated.new_form_open());
+    gated.click("delete-snippet");
+    gated.click("save-snippet");
+    assert!(!gated.asks_to_delete());
+    let saved = snippet_with_prefix(&stored(&gated.harness, gated.window), "slow");
+    assert_eq!(saved.name, "Slow queries");
+
+    gated.gate(None);
+
+    assert!(!gated.banner());
+    assert!(!gated.lock_of(&user));
+    assert_eq!(gated.name(), typed);
+    gated.click("save-snippet");
+    let saved = snippet_with_prefix(&stored(&gated.harness, gated.window), "slow");
+    assert_eq!(saved.name, typed);
+}
+
+#[gpui::test]
+fn a_built_in_snippet_stays_editable_under_a_closed_gate(cx: &mut TestAppContext) {
+    let mut gated = gated(cx, true);
+    let builtin = snippet_with_prefix(&stored(&gated.harness, gated.window), "sel");
+    select(&gated.harness, gated.window, &builtin.id);
+    gated.gate(Some(GateReason::Stopped));
+
+    // The line is why no new snippet can be made; the form itself stays open.
+    assert!(gated.banner());
+    gated.type_into_name("!");
+    assert_ne!(gated.name(), builtin.name);
+}
+
+#[gpui::test]
+fn a_new_form_open_when_the_gate_closes_keeps_what_it_holds(cx: &mut TestAppContext) {
+    let mut gated = gated(cx, true);
+    gated.click("new-snippet");
+    gated.type_into_name("half");
+
+    gated.gate(Some(GateReason::OtherProcess));
+
+    assert!(gated.banner());
+    gated.type_into_name("way");
+    assert_eq!(gated.name(), "half");
+    assert!(gated.new_form_open());
+}
+
+#[gpui::test]
+fn a_starting_sync_disables_the_form_without_a_word(cx: &mut TestAppContext) {
+    let mut gated = gated(cx, true);
+    let user = gated.user.id.clone();
+    gated.gate(Some(GateReason::NotStarted));
+
+    assert!(!gated.banner());
+    assert!(!gated.lock_of(&user));
+    gated.type_into_name("!");
+    assert_eq!(gated.name(), "Slow queries");
+}
+
+#[gpui::test]
+fn snippets_that_are_not_synced_change_as_before(cx: &mut TestAppContext) {
+    let mut gated = gated(cx, false);
+    let user = gated.user.id.clone();
+    gated.gate(Some(GateReason::Offline));
+
+    assert!(!gated.banner());
+    assert!(!gated.lock_of(&user));
+    gated.type_into_name("!");
+    assert_ne!(gated.name(), "Slow queries");
+    assert!(gated.asks_to_delete());
+    gated.click("new-snippet");
+}
+
+#[gpui::test]
+fn the_help_of_the_read_only_line_is_reached_by_the_keyboard(cx: &mut TestAppContext) {
+    use crate::settings::form_section::FormSection;
+    use crate::settings::section_trait::SettingsSection;
+
+    let mut gated = gated(cx, true);
+    gated.gate(Some(GateReason::Offline));
+    let section = gated.harness.section.clone();
+
+    gated.window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.focus_in(window, cx);
+            section.enter_form(window, cx);
+            for key in ["k", "enter"] {
+                let event = gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse(key).expect("keystroke"),
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                section.handle_key_event(&event, window, cx);
+            }
+        });
+    });
+    gated.window.update(|window, _| window.refresh());
+    gated.window.run_until_parked();
+
+    assert!(gated.drawn("snippet-read-only-help-help-body".to_owned()));
+}
+
+#[gpui::test]
+fn without_a_read_only_line_its_help_is_no_stop_of_the_form(cx: &mut TestAppContext) {
+    use crate::settings::form_section::FormSection;
+
+    let mut gated = gated(cx, true);
+    // It closes the form and says nothing: it is over in a moment.
+    gated.gate(Some(GateReason::NotStarted));
+    let section = gated.harness.section.clone();
+    assert!(!gated.banner());
+
+    let at = gated.window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.enter_form(window, cx);
+            section.move_up();
+            section.form_field
+        })
+    });
+
+    assert_eq!(at, SnippetFormField::Name);
 }

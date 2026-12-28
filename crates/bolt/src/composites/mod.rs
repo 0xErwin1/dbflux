@@ -47,7 +47,8 @@ pub use menu_tree::{
     MenuTreeEvent, MenuTreeLayout, in_corridor, level_height, place_flyout, render_menu_tree,
 };
 pub use popover::{
-    HOVER_DELAY, HOVER_GRACE, Popover, PopoverPlacement, PopoverSide, PopoverState, place_popover,
+    HOVER_DELAY, HOVER_GRACE, Help, Popover, PopoverPlacement, PopoverSide, PopoverState,
+    place_popover,
 };
 pub use scroll_strip::{StripReveal, scroll_strip};
 pub use shell_bar::{
