@@ -42,6 +42,7 @@ pub mod snippet_manager;
 pub mod snippets;
 pub mod sql_preview_modal;
 pub mod sso_wizard;
+pub mod sync;
 pub mod toast;
 pub mod tree_writer;
 pub mod ui_automation;

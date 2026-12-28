@@ -217,6 +217,7 @@ crates/
       user_error/           # Centralized user-facing error reporting (UserFacingError,
                             # ErrorKind, report_error, report_error_async) + throttle
       platform.rs           # X11/Wayland detection, window options
+      sync/                 # Acceso de la interfaz al proceso de sincronización: inicio, estado, novedades, parada
       sql_preview_modal.rs  # SQL/query preview modal (dual-mode: SQL and generic)
       sso_wizard.rs         # SSO account/role discovery wizard [cfg aws]
   dbflux_ui_document/       # Tab/pane system, all document types, data_grid_panel, governance
@@ -393,6 +394,7 @@ crates/
         views/sidebar/mod.rs # Shim: pub use dbflux_ui_sidebar::*
   dbflux_app/               # Runtime/domain: AppState (plain struct), managers, hooks, auth
     src/
+      sync/                 # Proceso de sincronización (experimental): un hilo que solo inicia la aplicación gráfica con DBFLUX_SYNC=1 o un estado de sincronización guardado; sin cuenta no hace ninguna petición; adaptador del llavero
       app_state.rs          # AppState (plain struct, no GPUI dependency)
       access_manager.rs      # AppAccessManager for direct/managed access
       auth_provider_registry.rs # Runtime auth provider registry
@@ -616,11 +618,11 @@ crates/
     src/layout.rs           # Table sizing + LeftRight, Snowflake, Compact, placed by dbflux_diagram
     src/dbml.rs             # DBML export (3 scopes: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
-  dbflux_sync_protocol/      # Contrato de transporte de la función experimental de sincronización (mensajes, codificación canónica, vectores de prueba); la aplicación todavía no lo usa
-  dbflux_sync_verify/        # Verificación de las reglas de varios mensajes de ese contrato (cadenas, feed, envoltorios de claves) con sus hashes y firmas; la aplicación todavía no lo usa
-  dbflux_sync_crypto/        # Cifrado y claves de ese contrato (claves de dispositivo y de espacio, frase de recuperación, registros, envoltorios de claves, alta de dispositivos); la aplicación todavía no lo usa
-  dbflux_sync_client/        # Cliente del servidor de esa función: rutas HTTP, sesión y la copia verificada de las cadenas y los feeds; la aplicación todavía no lo usa
-  dbflux_sync/               # Decisiones del motor de esa función como funciones puras (cuerpos de los registros, qué hace una descarga con los elementos locales, elección de tipos, orden de subida); la aplicación todavía no lo usa
+  dbflux_sync_protocol/      # Contrato de transporte de la función experimental de sincronización (mensajes, codificación canónica, vectores de prueba)
+  dbflux_sync_verify/        # Verificación de las reglas de varios mensajes de ese contrato (cadenas, feed, envoltorios de claves) con sus hashes y firmas
+  dbflux_sync_crypto/        # Cifrado y claves de ese contrato (claves de dispositivo y de espacio, frase de recuperación, registros, envoltorios de claves, alta de dispositivos)
+  dbflux_sync_client/        # Cliente del servidor de esa función: rutas HTTP, sesión y la copia verificada de las cadenas y los feeds
+  dbflux_sync/               # Motor de esa función: rondas que descargan, aplican y suben, conflictos, primera sincronización, elección de tipos; lo ejecuta dbflux_app::sync
   dbflux_test_support/       # Docker containers and fixtures for integration tests
     src/containers.rs       # Docker container lifecycle (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # Test fixture helpers

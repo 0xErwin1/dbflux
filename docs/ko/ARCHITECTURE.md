@@ -190,6 +190,7 @@ crates/
       user_error/           # 중앙화된 사용자 대면 오류 보고 (UserFacingError,
                             # ErrorKind, report_error, report_error_async) + 스로틀
       platform.rs           # X11/Wayland 감지, 창 옵션
+      sync/                 # UI에서 쓰는 동기화 워커 핸들: 시작, 상태, 알림, 중지
       sql_preview_modal.rs  # SQL/쿼리 미리보기 모달 (이중 모드: SQL 및 범용)
       sso_wizard.rs         # SSO 계정/역할 탐색 마법사 [cfg aws]
   dbflux_ui_document/       # 탭/창 시스템, 모든 문서 타입, data_grid_panel, 거버넌스
@@ -365,6 +366,7 @@ crates/
         views/sidebar/mod.rs # Shim: pub use dbflux_ui_sidebar::*
   dbflux_app/               # 런타임/도메인: AppState (일반 구조체), 매니저, 훅, 인증
     src/
+      sync/                 # 동기화 워커(실험적): DBFLUX_SYNC=1이거나 저장된 동기화 상태가 있을 때 그래픽 애플리케이션만 시작하는 스레드 하나. 계정이 없으면 요청을 보내지 않음. 키링 어댑터
       app_state.rs          # AppState (일반 구조체, GPUI 종속성 없음)
       access_manager.rs      # 직접/관리형 액세스를 위한 AppAccessManager
       auth_provider_registry.rs # 런타임 인증 공급자 레지스트리
@@ -581,11 +583,11 @@ crates/
     src/layout.rs           # 테이블 크기 계산 + LeftRight, Snowflake, Compact, 배치는 dbflux_diagram이 수행
     src/dbml.rs             # DBML 내보내기 (3가지 범위: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL 내보내기: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (같은 3가지 범위)
-  dbflux_sync_protocol/      # 실험적 동기화 기능의 와이어 계약(메시지, 정규 인코딩, 테스트 벡터). 애플리케이션은 아직 사용하지 않음
-  dbflux_sync_verify/        # 해당 계약의 여러 메시지에 걸친 규칙(체인, 피드, 키 래핑)을 해시 및 서명과 함께 검증. 애플리케이션은 아직 사용하지 않음
-  dbflux_sync_crypto/        # 해당 계약의 암호화와 키(기기 키와 스페이스 키, 복구 문구, 레코드, 키 래핑, 기기 등록). 애플리케이션은 아직 사용하지 않음
-  dbflux_sync_client/        # 해당 기능의 서버 클라이언트: HTTP 라우트, 세션, 직접 검증한 체인과 피드의 사본. 애플리케이션은 아직 사용하지 않음
-  dbflux_sync/               # 해당 기능 엔진의 판단을 담은 순수 함수(레코드 본문, 가져온 내용이 로컬 항목에 미치는 처리, 종류 선택, 업로드 순서). 애플리케이션은 아직 사용하지 않음
+  dbflux_sync_protocol/      # 실험적 동기화 기능의 와이어 계약(메시지, 정규 인코딩, 테스트 벡터)
+  dbflux_sync_verify/        # 해당 계약의 여러 메시지에 걸친 규칙(체인, 피드, 키 래핑)을 해시 및 서명과 함께 검증
+  dbflux_sync_crypto/        # 해당 계약의 암호화와 키(기기 키와 스페이스 키, 복구 문구, 레코드, 키 래핑, 기기 등록)
+  dbflux_sync_client/        # 해당 기능의 서버 클라이언트: HTTP 라우트, 세션, 직접 검증한 체인과 피드의 사본
+  dbflux_sync/               # 해당 기능의 엔진: 가져오기, 적용, 업로드를 수행하는 라운드, 충돌, 첫 동기화, 종류 선택. dbflux_app::sync가 실행
   dbflux_test_support/       # 통합 테스트용 Docker 컨테이너 및 픽스처
     src/containers.rs       # Docker 컨테이너 수명 주기 (Postgres, MySQL, MongoDB, Redis, DynamoDB Local)
     src/fixtures.rs         # 테스트 픽스처 헬퍼

@@ -16,6 +16,9 @@ gpui-component.workspace = true
 bolt.workspace = true
 dbflux_app.workspace = true
 dbflux_storage.workspace = true
+dbflux_sync = { path = "../dbflux_sync" }
+dbflux_sync_client.workspace = true
+dbflux_sync_protocol.workspace = true
 dbflux_components.workspace = true
 dbflux_core.workspace = true
 dbflux_i18n.workspace = true
@@ -30,6 +33,8 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 futures = "0.3"
+# The name this device has in a synced account.
+gethostname = "1.1"
 
 # `gpui_linux::restore_child_environment` owns the rule that keeps the Vulkan driver selection
 # this process may carry out of the children this crate starts (the system handler a download
@@ -53,7 +58,9 @@ gpui = { workspace = true, features = ["test-support"] }
 bolt = { workspace = true, features = ["test-support"] }
 dbflux_components = { workspace = true, features = ["test-support"] }
 dbflux_storage = { workspace = true, features = ["test-support"] }
+dbflux_sync_client = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+zeroize.workspace = true
 serde_json.workspace = true
 
 [features]
