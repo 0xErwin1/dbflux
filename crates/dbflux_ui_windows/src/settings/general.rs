@@ -63,6 +63,7 @@ impl GeneralSection {
             current.table_alias_use_as != saved.table_alias_use_as,
             current.grid_fk_labels != saved.grid_fk_labels,
             current.toast_auto_dismiss_secs != saved.toast_auto_dismiss_secs,
+            current.error_toast_auto_dismiss_secs != saved.error_toast_auto_dismiss_secs,
             current.mcp_approval_notifications != saved.mcp_approval_notifications,
         ];
 
@@ -170,6 +171,7 @@ impl GeneralSection {
             GeneralFormRow::ObjectPreviewLimit,
             GeneralFormRow::KeyValueSizeLimit,
             GeneralFormRow::ToastTimeout,
+            GeneralFormRow::ErrorToastTimeout,
         ];
 
         #[cfg(feature = "mcp")]
@@ -356,6 +358,11 @@ impl GeneralSection {
                     .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
                 cx.notify();
             }
+            Some(GeneralFormRow::ErrorToastTimeout) => {
+                self.dropdown_error_toast_timeout
+                    .update(cx, |dropdown, cx| dropdown.toggle_open(cx));
+                cx.notify();
+            }
             Some(GeneralFormRow::PauseRefreshOnError) => {
                 self.gen_settings.auto_refresh_pause_on_error =
                     !self.gen_settings.auto_refresh_pause_on_error;
@@ -528,6 +535,7 @@ impl GeneralSection {
             Some(GeneralFormRow::DefaultRefreshPolicy) => Some(&self.dropdown_refresh_policy),
             Some(GeneralFormRow::VimLeader) => Some(&self.dropdown_vim_leader),
             Some(GeneralFormRow::ToastTimeout) => Some(&self.dropdown_toast_timeout),
+            Some(GeneralFormRow::ErrorToastTimeout) => Some(&self.dropdown_error_toast_timeout),
             _ => None,
         }
     }
@@ -1247,6 +1255,13 @@ impl GeneralSection {
                 Some(dbflux_i18n::t!("settings.general.toast_timeout.hint")),
                 self.dropdown_toast_timeout.clone(),
                 GeneralFormRow::ToastTimeout,
+                cx,
+            ))
+            .child(self.render_gen_dropdown(
+                dbflux_i18n::t!("settings.general.error_toast_timeout.label"),
+                Some(dbflux_i18n::t!("settings.general.error_toast_timeout.hint")),
+                self.dropdown_error_toast_timeout.clone(),
+                GeneralFormRow::ErrorToastTimeout,
                 cx,
             ))
             .when(cfg!(feature = "mcp"), |this| {

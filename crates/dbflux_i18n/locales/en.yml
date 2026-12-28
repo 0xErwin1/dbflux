@@ -5357,12 +5357,16 @@ settings:
       group: "Notifications"
     toast_timeout:
       label: "Toast timeout"
-      hint: "Success, Info and Warning toasts close on their own after this. Errors, and toasts with an action or progress, stay until dismissed. Hovering a toast holds its timer."
+      hint: "Success, Info and Warning toasts close on their own after this. Those with an action or progress stay until dismissed. Hovering a toast holds its timer."
       option:
         "4s": "4 seconds"
         "8s": "8 seconds"
         "15s": "15 seconds"
+        "30s": "30 seconds"
         never: "Keep until dismissed"
+    error_toast_timeout:
+      label: "Error toast timeout"
+      hint: "Error toasts close on their own after this, even with buttons such as Copy. Hovering a toast holds its timer."
     mcp_approval_notifications:
       label: "Notify when an MCP agent requests approval"
       hint: "Shows a desktop notification, or a toast when DBFlux is focused."

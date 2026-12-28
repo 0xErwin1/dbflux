@@ -28,6 +28,9 @@ const VIM_LEADER_CHOICES: [&str; 3] = ["space", ",", "\\"];
 /// every toast until the user dismisses it.
 const TOAST_TIMEOUT_CHOICES: [u32; 4] = [4, 8, 15, 0];
 
+/// The same for Error toasts.
+const ERROR_TOAST_TIMEOUT_CHOICES: [u32; 4] = [8, 15, 30, 0];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum GeneralFormRow {
     Theme,
@@ -64,6 +67,7 @@ pub(super) enum GeneralFormRow {
     ObjectPreviewLimit,
     KeyValueSizeLimit,
     ToastTimeout,
+    ErrorToastTimeout,
     McpApprovalNotifications,
     ReduceMotion,
     ShareStableDb,
@@ -124,6 +128,7 @@ pub(super) struct GeneralSection {
     pub(super) dropdown_refresh_policy: Entity<Dropdown>,
     pub(super) dropdown_vim_leader: Entity<Dropdown>,
     pub(super) dropdown_toast_timeout: Entity<Dropdown>,
+    pub(super) dropdown_error_toast_timeout: Entity<Dropdown>,
     pub(super) select_ui_font_family: FontFamilySelect,
     pub(super) select_editor_font_family: FontFamilySelect,
     pub(super) select_grid_font_family: FontFamilySelect,
@@ -177,6 +182,8 @@ impl GeneralSection {
         let refresh_policy_index = Self::refresh_policy_index(settings.default_refresh_policy);
         let vim_leader_index = Self::vim_leader_index(&settings.vim_leader);
         let toast_timeout_index = Self::toast_timeout_index(settings.toast_auto_dismiss_secs);
+        let error_toast_timeout_index =
+            Self::error_toast_timeout_index(settings.error_toast_auto_dismiss_secs);
         let max_history = settings.max_history_entries.to_string();
         let auto_save_interval = settings.auto_save_interval_ms.to_string();
         let refresh_interval = settings.default_refresh_interval_secs.to_string();
@@ -211,6 +218,14 @@ impl GeneralSection {
                 .placeholder(dbflux_i18n::t!("settings.general.toast_timeout.label"))
                 .items(Self::toast_timeout_items())
                 .selected_index(toast_timeout_index)
+        });
+        let dropdown_error_toast_timeout = cx.new(move |_cx| {
+            Dropdown::new("general-error-toast-timeout")
+                .placeholder(dbflux_i18n::t!(
+                    "settings.general.error_toast_timeout.label"
+                ))
+                .items(Self::error_toast_timeout_items())
+                .selected_index(error_toast_timeout_index)
         });
 
         let installed_fonts = dbflux_components::fonts::installed_font_names(cx);
@@ -366,6 +381,15 @@ impl GeneralSection {
             },
         );
 
+        let error_toast_timeout_subscription = cx.subscribe(
+            &dropdown_error_toast_timeout,
+            |this, _, event: &DropdownSelectionChanged, cx| {
+                this.gen_settings.error_toast_auto_dismiss_secs =
+                    Self::error_toast_timeout_for_index(event.index);
+                cx.notify();
+            },
+        );
+
         let blur_max_history =
             cx.subscribe(&input_max_history, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Blur) {
@@ -464,6 +488,7 @@ impl GeneralSection {
             dropdown_refresh_policy,
             dropdown_vim_leader,
             dropdown_toast_timeout,
+            dropdown_error_toast_timeout,
             select_ui_font_family,
             select_editor_font_family,
             select_grid_font_family,
@@ -492,6 +517,7 @@ impl GeneralSection {
                 refresh_policy_subscription,
                 vim_leader_subscription,
                 toast_timeout_subscription,
+                error_toast_timeout_subscription,
                 blur_max_history,
                 blur_auto_save,
                 blur_refresh_interval,
@@ -853,6 +879,35 @@ impl GeneralSection {
             .get(index)
             .copied()
             .unwrap_or(GeneralSettings::DEFAULT_TOAST_AUTO_DISMISS_SECS)
+    }
+
+    /// Error toast timeout choices, in index order.
+    fn error_toast_timeout_items() -> Vec<DropdownItem> {
+        vec![
+            DropdownItem::new(dbflux_i18n::t!("settings.general.toast_timeout.option.8s")),
+            DropdownItem::new(dbflux_i18n::t!("settings.general.toast_timeout.option.15s")),
+            DropdownItem::new(dbflux_i18n::t!("settings.general.toast_timeout.option.30s")),
+            DropdownItem::new(dbflux_i18n::t!(
+                "settings.general.toast_timeout.option.never"
+            )),
+        ]
+    }
+
+    /// The dropdown index of the stored Error toast delay, or `None` for a
+    /// value the dropdown does not offer.
+    pub(super) fn error_toast_timeout_index(secs: u32) -> Option<usize> {
+        ERROR_TOAST_TIMEOUT_CHOICES
+            .iter()
+            .position(|choice| *choice == secs)
+    }
+
+    /// The stored Error toast delay, in seconds, of the dropdown index
+    /// `index`.
+    pub(super) fn error_toast_timeout_for_index(index: usize) -> u32 {
+        ERROR_TOAST_TIMEOUT_CHOICES
+            .get(index)
+            .copied()
+            .unwrap_or(GeneralSettings::DEFAULT_ERROR_TOAST_AUTO_DISMISS_SECS)
     }
 
     pub(super) fn theme_index(theme: ThemeSetting) -> usize {
