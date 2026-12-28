@@ -81,10 +81,11 @@ pub enum AuthSaveOutcome {
         target: AuthEditTarget,
     },
 
-    /// The provider cannot make the edit safely as the resource is written.
-    /// No bytes were written, and reloading does not help.
+    /// The provider did not make the edit: the resource cannot be edited safely
+    /// as it is written, or could not be read or written. It is unchanged, and
+    /// reloading does not help.
     Refused {
-        /// Names the resource and what the user has to change in it.
+        /// Names the resource and what the user has to change.
         reason: String,
     },
 

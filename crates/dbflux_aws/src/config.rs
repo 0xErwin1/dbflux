@@ -530,7 +530,8 @@ pub(crate) fn parse_aws_config_lines(contents: &str) -> Vec<AwsProfileInfo> {
         let Some(section_name) = &profile.services else {
             continue;
         };
-        if let Some(endpoints) = services.get(&section_name.to_lowercase()) {
+        let section_name = without_inline_comment(section_name).to_lowercase();
+        if let Some(endpoints) = services.get(&section_name) {
             profile.value_source_endpoint_url = endpoints
                 .secrets_manager
                 .clone()
@@ -1312,6 +1313,45 @@ fn splice_block(contents: &str, range: Option<Range<usize>>, block: &str) -> Str
     result
 }
 
+/// Fails when an edit would touch a key with indented lines under it. The SDK
+/// reads them as part of its value, so neither the listed value nor the lines
+/// can be written back safely. Lines indented right under the header belong to
+/// no key, and an edit would drop them.
+fn refuse_indented_lines(
+    raw: &str,
+    section: SectionKind<'_>,
+    fields: &[(&str, &str)],
+    remove_keys: &[&str],
+) -> Result<(), String> {
+    let edited = |key: &str| {
+        fields
+            .iter()
+            .any(|(field, value)| !value.is_empty() && field.eq_ignore_ascii_case(key))
+            || remove_keys
+                .iter()
+                .any(|removed| removed.eq_ignore_ascii_case(key))
+    };
+
+    let mut key = None;
+    for line in raw.lines().skip(1).filter(|line| !line.trim().is_empty()) {
+        if !is_indented(line) {
+            if let Some((name, _)) = parse_key_value(line) {
+                key = Some(name);
+            }
+            continue;
+        }
+        let place = match &key {
+            None => "its header".to_string(),
+            Some(name) if edited(name) => format!("'{name}'"),
+            Some(_) => continue,
+        };
+        return Err(format!(
+            "{section} has indented lines under {place}; remove their indentation, then save again"
+        ));
+    }
+    Ok(())
+}
+
 /// Replaces or appends the block of a config `section`, keeping the bytes of
 /// its header.
 fn replace_or_append_config_block(
@@ -1322,6 +1362,9 @@ fn replace_or_append_config_block(
 ) -> Result<String, String> {
     let range = single_block(contents, section)?;
     let raw = range.clone().and_then(|range| contents.get(range));
+    if let Some(raw) = raw {
+        refuse_indented_lines(raw, section, fields, remove_keys)?;
+    }
     let header = raw
         .and_then(|raw| raw.lines().next())
         .map_or_else(|| section.to_string(), str::to_string);
@@ -1391,6 +1434,9 @@ pub(crate) fn apply_value_source_endpoint(
     else {
         return Ok(contents.to_string());
     };
+    if profile.value_source_endpoint_url.as_deref() == endpoint_url {
+        return Ok(contents.to_string());
+    }
 
     let Some(section_name) = profile.services.as_deref().map(without_inline_comment) else {
         let Some(url) = endpoint_url else {
@@ -1401,14 +1447,7 @@ pub(crate) fn apply_value_source_endpoint(
     };
 
     let section = SectionKind::Services(section_name);
-    let range = match single_block(contents, section) {
-        Ok(range) => range,
-        // The endpoint stays as listed, so the section is left alone.
-        Err(_) if profile.value_source_endpoint_url.as_deref() == endpoint_url => {
-            return Ok(contents.to_string());
-        }
-        Err(refusal) => return Err(refusal),
-    };
+    let range = single_block(contents, section)?;
     let body = range
         .clone()
         .and_then(|range| contents.get(range))
