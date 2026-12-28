@@ -4,6 +4,7 @@
 //! and a slow AWS come from a fake provider, so nothing reaches a network.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
@@ -17,7 +18,10 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
-use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup, execute_op, tunnel_op};
+use super::harness::{
+    FakeDatabase, Harness, Peer, ProfileSetup, drop_endpoint_variables, execute_op, tunnel_op,
+};
+use super::sso_login::TOKEN_FILE;
 
 const HOME_MARKER: &str = "DBFLUX_TEST_AUTH_CONNECT_HOME";
 const BOUND: Duration = Duration::from_secs(10);
@@ -43,7 +47,10 @@ fn isolated(test: &str) -> Option<PathBuf> {
     std::fs::write(aws.join("credentials"), FAKE_KEYS).expect("the fake keys");
 
     let (_, module) = module_path!().split_once("::")?;
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    drop_endpoint_variables(&mut command);
+    let output = command
         .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
         .env("HOME", home.path())
         .env(HOME_MARKER, home.path())
@@ -67,14 +74,7 @@ fn isolated(test: &str) -> Option<PathBuf> {
 }
 
 fn token_file(home: &Path) -> PathBuf {
-    // `printf corp | sha1sum`, the name the SDK gives the session's token.
-    let name = std::process::Command::new("sh")
-        .args(["-c", "printf corp | sha1sum"])
-        .output()
-        .expect("run sha1sum");
-    let name = String::from_utf8(name.stdout).expect("a digest");
-    let digest = name.split_whitespace().next().expect("a digest");
-    home.join(".aws/sso/cache").join(format!("{digest}.json"))
+    home.join(".aws/sso/cache").join(TOKEN_FILE)
 }
 
 fn sign_in(home: &Path, token: &str) {
@@ -118,6 +118,15 @@ fn assert_connected(reply: &Value) {
     assert_eq!(reply["type"], "schema", "{reply}");
 }
 
+/// No way into the fake driver was taken.
+fn assert_driver_untouched(database: &FakeDatabase) {
+    assert_eq!(database.own_connects.load(Ordering::SeqCst), 0);
+    assert!(database.transported.lock().expect("transported").is_empty());
+    assert!(database.executed().is_empty());
+    assert_eq!(database.catalog_calls.load(Ordering::SeqCst), 0);
+    assert!(database.calls().is_empty());
+}
+
 fn assert_login_required(reply: &Value) {
     assert_eq!(reply["type"], "login_required", "{reply}");
     assert_eq!(reply["auth_profile"], "team", "{reply}");
@@ -154,10 +163,7 @@ async fn a_missing_session_is_login_required_until_a_login() {
     let session_id = peer.open_session(&harness.profile_id).await;
 
     assert_login_required(&peer.call(browse(&session_id)).await);
-    assert!(
-        harness.database.calls().is_empty(),
-        "the driver was reached"
-    );
+    assert_driver_untouched(&harness.database);
 
     sign_in(&home, VALID);
     assert_connected(&peer.call(browse(&session_id)).await);
@@ -173,6 +179,7 @@ async fn an_expired_session_that_cannot_be_renewed_is_login_required() {
     let mut peer = harness.full_peer().await;
 
     assert_login_required(&connect(&harness, &mut peer).await);
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -209,6 +216,7 @@ async fn the_driver_tunnel_is_refused_the_same_way() {
         .await;
 
     assert_login_required(&reply);
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -224,6 +232,7 @@ async fn an_older_client_gets_a_readable_message() {
     assert_eq!(reply["type"], "error", "{reply}");
     assert!(reply.get("auth_profile").is_none(), "{reply}");
     assert_refusal(&reply);
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -238,6 +247,7 @@ async fn a_statement_is_refused_the_same_way() {
     let reply = peer.execute(&session_id, "SELECT 1").await;
 
     assert_login_required(&reply);
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -255,6 +265,7 @@ async fn an_auth_profile_the_aws_config_no_longer_has_is_not_a_login() {
     assert!(reply.get("auth_profile").is_none(), "{reply}");
     let message = reply["message"].as_str().expect("a message");
     assert!(message.contains("'team'"), "{message}");
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -291,10 +302,7 @@ async fn assert_refused_for_its_auth_profile(harness: &Harness) {
     assert_eq!(reply["code"], "invalid_profile", "{reply}");
     let message = reply["message"].as_str().expect("a message");
     assert!(message.contains("not an enabled auth profile"), "{message}");
-    assert!(
-        harness.database.calls().is_empty(),
-        "the driver was reached"
-    );
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -364,10 +372,7 @@ async fn managed_access_stays_refused() {
     let reply = connect(&harness, &mut peer).await;
 
     assert_eq!(reply["code"], "egress_unverifiable", "{reply}");
-    assert!(
-        harness.database.calls().is_empty(),
-        "the driver was reached"
-    );
+    assert_driver_untouched(&harness.database);
 }
 
 /// What the fake provider's session check does.
@@ -500,10 +505,7 @@ async fn answer_late(harness: &Harness, fake: &FakeAuth) {
     permit(&fake.over, "the connect still waits on AWS").await;
     fake.release.wait();
     permit(&fake.answered, "the held answer was never given").await;
-    assert!(
-        harness.database.calls().is_empty(),
-        "the driver was reached"
-    );
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]
@@ -519,6 +521,7 @@ async fn an_unreachable_aws_is_a_failed_connect() {
     assert_eq!(reply["code"], "connect_failed", "{reply}");
     assert!(reply.get("auth_profile").is_none(), "{reply}");
     assert!(reply.to_string().contains("Could not reach AWS"), "{reply}");
+    assert_driver_untouched(&harness.database);
 }
 
 /// Sends `op`, cancels it with `cancel` once AWS has the request, and returns
@@ -606,6 +609,32 @@ async fn a_cancel_ends_the_wait_of_a_tunnelled_request() {
     assert_eq!(cancelled["type"], "driver_response", "{cancelled}");
     assert_eq!(reply["code"], "connect_failed", "{reply}");
     answer_late(&harness, &fake).await;
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_auth_profile_check_ends_the_connect() {
+    let Some(_home) = isolated("a_cancel_during_the_auth_profile_check_ends_the_connect") else {
+        return;
+    };
+    let (harness, fake) = fake_daemon(Aws::SignedIn).await;
+    let mut peer = harness.full_peer().await;
+    let session_id = peer.open_session(&harness.profile_id).await;
+    // The check of the auth profile cannot end while this is held.
+    let checking = harness.server.state.auth_profile_manager.write().await;
+    let waiting = peer.send(browse(&session_id)).await;
+
+    tokio::time::timeout(BOUND, async {
+        // `starting` until the connect has begun.
+        while peer.call(cancel_statement(&session_id)).await["outcome"] != "requested" {}
+    })
+    .await
+    .expect("the cancel found no attempt");
+    let reply = peer.answer(waiting).await;
+    drop(checking);
+
+    assert_eq!(reply["code"], "connect_failed", "{reply}");
+    assert_eq!(fake.started.available_permits(), 0);
+    assert_driver_untouched(&harness.database);
 }
 
 #[tokio::test]

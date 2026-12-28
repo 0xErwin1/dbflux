@@ -20,6 +20,9 @@ use super::copy::SSH_SECRET_ENTRY;
 use super::{ChannelError, lock_or_recover};
 use crate::store::{SecretStoreHandle, StoreError, StoreSecretProvider};
 
+#[cfg(test)]
+mod tests;
+
 /// An open connection and what it needs alive besides itself.
 pub(super) type OpenedConnection = (Arc<dyn Connection>, Option<Arc<dyn StreamDialer>>);
 
@@ -35,8 +38,9 @@ pub(super) struct AuthWait {
 impl AuthWait {
     /// Cancels the attempt waiting on AWS; `false` when none is.
     pub(super) fn cancel(&self) -> bool {
-        let attempt = lock_or_recover(&self.attempt).take();
-        attempt.inspect(CancelToken::cancel).is_some()
+        // Cancelled under the lock, so `run` cannot miss it once it has it.
+        let mut attempt = lock_or_recover(&self.attempt);
+        attempt.take().inspect(CancelToken::cancel).is_some()
     }
 
     pub(super) fn close(&self) {
@@ -44,16 +48,18 @@ impl AuthWait {
     }
 
     /// Runs `check`, dropping it as soon as the wait is cancelled or closed.
+    /// The end wins over a check that answers at the same moment.
     async fn run<T>(&self, check: impl Future<Output = T>) -> Option<T> {
         let attempt = CancelToken::new();
         *lock_or_recover(&self.attempt) = Some(attempt.clone());
         let outcome = tokio::select! {
-            outcome = check => Some(outcome),
+            biased;
             () = attempt.cancelled() => None,
             () = self.closing.cancelled() => None,
+            outcome = check => Some(outcome),
         };
         lock_or_recover(&self.attempt).take();
-        outcome
+        outcome.filter(|_| !attempt.is_cancelled() && !self.closing.is_cancelled())
     }
 }
 
@@ -86,33 +92,34 @@ pub(super) async fn connect_profile(
         ));
     };
 
-    state
-        .refuse_unusable_auth_profile(profile)
-        .await
-        .map_err(|error| ChannelError::new(error_code::INVALID_PROFILE, error))?;
-
-    // The driver would dial the database itself, around the tunnel the profile
-    // asks for.
-    if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) {
-        return Err(ChannelError::new(
-            error_code::EGRESS_UNVERIFIABLE,
-            "this daemon does not open managed access (SSM) tunnels, so it does not connect \
-             this profile",
-        ));
-    }
-
-    let (resolved, password) = if profile.auth_profile_id.is_some() {
-        auth_wait
-            .run(authenticate(state, store, profile, driver.as_ref()))
+    // One cancellation scope for the check of the auth profile and the
+    // authentication: both may wait.
+    let auth_stage = async {
+        state
+            .refuse_unusable_auth_profile(profile)
             .await
-            .ok_or_else(|| {
-                ChannelError::new(
-                    error_code::CONNECT_FAILED,
-                    "the connect was cancelled while it waited for AWS",
-                )
-            })??
+            .map_err(|error| ChannelError::new(error_code::INVALID_PROFILE, error))?;
+        refuse_managed_access(profile)?;
+        match profile.auth_profile_id {
+            Some(_) => authenticate(state, store, profile, driver.as_ref())
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    };
+    let authenticated = if profile.auth_profile_id.is_some() {
+        auth_wait.run(auth_stage).await.ok_or_else(|| {
+            ChannelError::new(
+                error_code::CONNECT_FAILED,
+                "the connect was cancelled while it waited for AWS",
+            )
+        })??
     } else {
-        resolve_values(state, store, profile).await?
+        auth_stage.await?
+    };
+    let (resolved, password) = match authenticated {
+        Some(values) => values,
+        None => resolve_values(state, store, profile).await?,
     };
     let ssh_secret = tunnel_secret(store, profile)?;
     // A daemon that cannot plan a hop must not connect a profile that names
@@ -173,6 +180,19 @@ pub(super) async fn connect_profile(
 
     let (connection, lease) = connect;
     Ok((Arc::from(connection), lease))
+}
+
+/// The driver would dial the database itself, around the tunnel the profile
+/// asks for.
+fn refuse_managed_access(profile: &ConnectionProfile) -> Result<(), ChannelError> {
+    if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) {
+        return Err(ChannelError::new(
+            error_code::EGRESS_UNVERIFIABLE,
+            "this daemon does not open managed access (SSM) tunnels, so it does not connect \
+             this profile",
+        ));
+    }
+    Ok(())
 }
 
 /// The auth stage and the values of a profile that uses an auth profile,

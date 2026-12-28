@@ -24,6 +24,15 @@ use dbflux_core::values::{CompositeValueResolver, ValueCache};
 
 const CHILD: &str = "DBFLUX_TEST_DAEMON_MODE_CHILD";
 
+/// Keeps the parent's AWS endpoint overrides out of an isolated test.
+fn drop_endpoint_variables(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("AWS_ENDPOINT_URL") {
+            command.env_remove(name);
+        }
+    }
+}
+
 /// Runs `scenario` of this file in a child process whose AWS files are `config`
 /// and whose extra environment is `variables`.
 fn isolated(scenario: &str, config: &str, variables: &[(&str, &str)]) {
@@ -33,6 +42,7 @@ fn isolated(scenario: &str, config: &str, variables: &[(&str, &str)]) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("config"), config).unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
+    drop_endpoint_variables(&mut command);
     command
         .args(["--exact", scenario, "--nocapture"])
         .env(CHILD, "1")

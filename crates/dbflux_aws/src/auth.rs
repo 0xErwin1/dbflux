@@ -1981,33 +1981,53 @@ pub(crate) async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, D
     })
 }
 
-/// Judges a token file the SDK reads. `None` when the access token is due and
-/// the file holds what renews it.
-pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
-    let Some(token) = std::fs::read_to_string(cache_file)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
-    else {
-        return Some(AuthSessionState::LoginRequired);
-    };
+/// What a daemon reads of a token file the SDK reads.
+struct SdkToken {
+    expires_at: chrono::DateTime<Utc>,
+    /// The file holds what renews the access token.
+    renewable: bool,
+}
+
+fn read_sdk_token(cache_file: &std::path::Path) -> Option<SdkToken> {
+    let contents = std::fs::read_to_string(cache_file).ok()?;
+    let token: serde_json::Value = serde_json::from_str(&contents).ok()?;
     let text = |name: &str| token.get(name).and_then(serde_json::Value::as_str);
     let time = |name: &str| text(name).and_then(parse_sso_expiry);
 
-    let (Some(_), Some(expires_at)) = (text("accessToken"), time("expiresAt")) else {
+    text("accessToken")?;
+    Some(SdkToken {
+        expires_at: time("expiresAt")?,
+        renewable: ["refreshToken", "clientId", "clientSecret"]
+            .into_iter()
+            .all(|name| text(name).is_some())
+            && time("registrationExpiresAt").is_some_and(|until| until > Utc::now()),
+    })
+}
+
+/// Judges a token file the SDK reads. `None` when the access token is due and
+/// the file holds what renews it.
+pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
+    let Some(token) = read_sdk_token(cache_file) else {
         return Some(AuthSessionState::LoginRequired);
     };
-    if Utc::now() < expires_at - chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS) {
+    if Utc::now() < token.expires_at - chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS) {
         return Some(AuthSessionState::Valid {
-            expires_at: Some(expires_at),
+            expires_at: Some(token.expires_at),
         });
     }
 
-    let renewable = ["refreshToken", "clientId", "clientSecret"]
-        .into_iter()
-        .all(|name| text(name).is_some())
-        && time("registrationExpiresAt").is_some_and(|until| until > Utc::now());
+    (!token.renewable).then_some(AuthSessionState::Expired)
+}
 
-    (!renewable).then_some(AuthSessionState::Expired)
+/// Whether the SDK may renew the token while a connect that starts now reads
+/// it. It renews in the last five minutes, and the connect may read the file as
+/// late as its deadline, so the margin is both together.
+fn may_renew(cache_file: &std::path::Path) -> bool {
+    let margin =
+        chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS + DAEMON_DEADLINE.as_secs().cast_signed());
+
+    read_sdk_token(cache_file)
+        .is_some_and(|token| token.renewable && Utc::now() + margin >= token.expires_at)
 }
 
 /// Checks the SSO token cache for a valid, non-expired token.
@@ -2121,7 +2141,7 @@ const DAEMON_DEADLINE: Duration = dbflux_core::auth::AUTH_STAGE_BUDGET;
 const DAEMON_DEADLINE: Duration = Duration::from_secs(3);
 
 /// One SSO session's renewal, held by one connect at a time.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct RenewalLock {
     held: Mutex<bool>,
     released: std::sync::Condvar,
@@ -2163,8 +2183,9 @@ impl Drop for Renewing {
 
 /// What a daemon knows of a profile's SSO session before the SDK reads it.
 struct DaemonSession {
-    /// `None` when the token is due and the file holds what renews it.
-    state: Option<AuthSessionState>,
+    token_file: PathBuf,
+    /// Whether this connect may renew the token, see [`may_renew`].
+    may_renew: bool,
     renewal: Arc<RenewalLock>,
 }
 
@@ -2172,7 +2193,7 @@ impl DaemonSession {
     /// Without a usable token file the SDK fails before it ever asks SSO.
     fn signed_out(&self) -> bool {
         matches!(
-            self.state,
+            sso_token_file_state(&self.token_file),
             Some(AuthSessionState::LoginRequired | AuthSessionState::Expired)
         )
     }
@@ -2183,17 +2204,21 @@ async fn daemon_session(profile_name: &str) -> Option<DaemonSession> {
     static RENEWALS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<RenewalLock>>>> =
         std::sync::LazyLock::new(Mutex::default);
 
-    let token = sdk_token_file(profile_name).await.ok()?;
-    let state = sso_token_file_state(&token.path);
+    let token_file = sdk_token_file(profile_name).await.ok()?.path;
+    let may_renew = may_renew(&token_file);
     let renewal = Arc::clone(
         RENEWALS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(token.path)
+            .entry(token_file.clone())
             .or_default(),
     );
 
-    Some(DaemonSession { state, renewal })
+    Some(DaemonSession {
+        token_file,
+        may_renew,
+        renewal,
+    })
 }
 
 fn aws_unreachable(purpose: &str, auth_profile_name: &str) -> DbError {
@@ -2242,10 +2267,14 @@ fn resolve_aws_credentials_blocking(
 
     // AWS may replace the refresh token on every renewal, so a daemon renews a
     // session one connect at a time, and the next one reads the renewed file.
-    let _renewing = match session.as_ref().filter(|session| session.state.is_none()) {
+    let due = session.as_ref().filter(|session| session.may_renew);
+    let renewing = match due {
         Some(session) => Some(Renewing::wait(&session.renewal, deadline).ok_or_else(unreachable)?),
         None => None,
     };
+    // The connect that held it may have renewed the token meanwhile, and then
+    // there is nothing left to hold it for.
+    let _renewing = renewing.filter(|_| due.is_some_and(|due| may_renew(&due.token_file)));
     let signed_out = session.as_ref().is_some_and(DaemonSession::signed_out);
 
     let outcome = runtime.block_on(async {
@@ -4922,6 +4951,15 @@ sso_region = us-east-1
         sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
         sso_start_url = https://example.awsapps.com/start\n";
 
+    /// Keeps the parent's AWS endpoint overrides out of an isolated test.
+    fn drop_endpoint_variables(command: &mut std::process::Command) {
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AWS_ENDPOINT_URL") {
+                command.env_remove(name);
+            }
+        }
+    }
+
     /// In the parent, runs `test` again in a child process with its own AWS
     /// files and an expired renewable token, and returns `false` once the child
     /// passed. `true` in the child.
@@ -4942,7 +4980,9 @@ sso_region = us-east-1
         )
         .unwrap();
 
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        drop_endpoint_variables(&mut command);
+        let output = command
             .args(["--exact", &format!("auth::tests::{test}"), "--nocapture"])
             .env(CHILD, "1")
             .env("HOME", home.path())
@@ -5471,6 +5511,128 @@ sso_region = us-east-1
         }
     }
 
+    /// Rewrites the daemon child's token so it has `seconds` left and can be
+    /// renewed.
+    fn write_corp_token(seconds: i64) {
+        let expires_at = (Utc::now() + chrono::Duration::seconds(seconds))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cache = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".aws/sso/cache");
+        std::fs::write(
+            cache.join(format!("{}.json", hex::encode(Sha1::digest(b"corp")))),
+            format!(
+                r#"{{"accessToken":"fake","expiresAt":"{expires_at}",{RENEWS},"registrationExpiresAt":"2999-01-01T00:00:00Z"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A daemon child's connect for a token with `seconds` left, while another
+    /// connect holds the session's renewal.
+    fn connect_while_renewal_is_held(seconds: i64) -> Result<ResolvedCredentials, DbError> {
+        write_corp_token(seconds);
+        let (profile, runtime) = answering_daemon(FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Credentials,
+        });
+
+        runtime.block_on(async {
+            let session = daemon_session("team").await.unwrap();
+            let _held = Renewing::wait(&session.renewal, std::time::Instant::now()).unwrap();
+
+            resolve_aws_credentials(&profile).await
+        })
+    }
+
+    #[test]
+    fn a_session_about_to_be_due_waits_for_the_renewal() {
+        if in_daemon_child("a_session_about_to_be_due_waits_for_the_renewal") {
+            // The SDK does not renew it yet, but may by the time it reads it.
+            let result = connect_while_renewal_is_held(SSO_EXPIRY_BUFFER_SECS + 2);
+
+            assert!(
+                matches!(result, Err(DbError::ConnectionFailed(_))),
+                "{:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_with_life_left_does_not_wait_for_a_renewal() {
+        if in_daemon_child("a_session_with_life_left_does_not_wait_for_a_renewal") {
+            let result = connect_while_renewal_is_held(3600);
+
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+
+    /// Records whether the session's renewal was held while the portal was
+    /// asked for credentials.
+    #[derive(Debug, Clone, Default)]
+    struct RenewalProbe {
+        renewal: Arc<std::sync::OnceLock<Arc<RenewalLock>>>,
+        held_at_portal: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HttpConnector for RenewalProbe {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            if let Some(renewal) = self.renewal.get() {
+                let held = *renewal.held.lock().unwrap();
+                self.held_at_portal
+                    .store(held, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            FakeAws {
+                oidc: Answer::Token,
+                portal: Answer::Credentials,
+            }
+            .call(request)
+        }
+    }
+
+    impl HttpClient for RenewalProbe {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn a_connect_that_waited_for_a_renewal_does_not_hold_up_the_next() {
+        if !in_daemon_child("a_connect_that_waited_for_a_renewal_does_not_hold_up_the_next") {
+            return;
+        }
+        let probe = RenewalProbe::default();
+        let (profile, runtime) = answering_daemon(probe.clone());
+        let session = runtime.block_on(daemon_session("team")).unwrap();
+        probe.renewal.set(Arc::clone(&session.renewal)).unwrap();
+        let held = Renewing::wait(&session.renewal, std::time::Instant::now()).unwrap();
+        let handles = Arc::strong_count(&session.renewal);
+
+        let connect =
+            std::thread::spawn(move || runtime.block_on(resolve_aws_credentials(&profile)));
+        // The connect has read the expired token once it holds the lock's handle.
+        let bound = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&session.renewal) == handles {
+            assert!(std::time::Instant::now() < bound, "the connect never began");
+            std::thread::yield_now();
+        }
+        write_corp_token(3600);
+        drop(held);
+
+        let result = connect.join().unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(
+            !probe
+                .held_at_portal
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the renewed session was still held"
+        );
+    }
+
     #[tokio::test]
     async fn an_unreachable_sso_is_not_reported_as_a_login() {
         let error = sdk_renewal_failure(FakeSso { unreachable: true }).await;
@@ -5501,7 +5663,9 @@ echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/ss
             path.push(":");
             path.push(std::env::var_os("PATH").unwrap());
 
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            drop_endpoint_variables(&mut command);
+            let output = command
                 .args([
                     "--exact",
                     "auth::tests::credentials_resolve_right_after_the_daemons_login",

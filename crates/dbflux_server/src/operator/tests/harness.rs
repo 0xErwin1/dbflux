@@ -77,6 +77,15 @@ pub(super) struct FakeDatabase {
     pub(super) cancel_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
+/// Keeps the parent's AWS endpoint overrides out of an isolated test.
+pub(super) fn drop_endpoint_variables(command: &mut std::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("AWS_ENDPOINT_URL") {
+            command.env_remove(name);
+        }
+    }
+}
+
 /// One connection made over a provided stream.
 pub(super) struct TransportedConnect {
     /// The profile the driver was handed: the hop is already out of it.

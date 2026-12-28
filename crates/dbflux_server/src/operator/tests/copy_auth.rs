@@ -9,7 +9,7 @@ use dbflux_core::{ConnectionProfile, DbConfig};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup};
+use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup, drop_endpoint_variables};
 
 const HOME_MARKER: &str = "DBFLUX_TEST_COPY_AUTH_HOME";
 const START_URL: &str = "https://fake-org.awsapps.example/start";
@@ -26,7 +26,10 @@ fn isolated_home_with(test: &str, environment: &[(&str, &str)]) -> Option<PathBu
     }
     let home = tempfile::tempdir().expect("a temporary HOME");
     let (_, module) = module_path!().split_once("::")?;
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    drop_endpoint_variables(&mut command);
+    let output = command
         .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
         .env("HOME", home.path())
         .env(HOME_MARKER, home.path())
