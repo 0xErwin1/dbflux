@@ -42,7 +42,11 @@ pub(crate) fn detail_slices(machine: &MachineRow) -> usize {
                 .sum()
         })
         .unwrap_or(0);
-    let text_entries = (BLOCK_FRAME_HUNDREDTHS + lines * BLOCK_LINE_HUNDREDTHS).div_ceil(100);
+    let text_entries = if lines == 0 {
+        0
+    } else {
+        (BLOCK_FRAME_HUNDREDTHS + lines * BLOCK_LINE_HUNDREDTHS).div_ceil(100)
+    };
     let action_entries = usize::from(!machine.inline_actions().is_empty());
 
     (text_entries + action_entries).clamp(1, MAX_DETAIL_SLICES)

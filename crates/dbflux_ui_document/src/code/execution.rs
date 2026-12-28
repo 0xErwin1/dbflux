@@ -7052,13 +7052,7 @@ mod auto_refresh_tests {
                 "Production connection. Dangerous statements ask for confirmation before they run."
             )
         );
-        assert_eq!(
-            segment.as_deref(),
-            Some(
-                "Runs on vps-agents. Queries, schema and results travel over SSH from \
-                 vps-agents. Nothing runs on this computer."
-            )
-        );
+        assert_eq!(segment.as_deref(), Some("Runs on vps-agents."));
     }
 
     #[gpui::test]

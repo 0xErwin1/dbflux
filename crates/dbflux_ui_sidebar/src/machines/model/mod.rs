@@ -320,7 +320,7 @@ impl MachineRow {
 
     /// How many leading lines of the block are its title.
     pub(crate) fn detail_title_lines(&self) -> usize {
-        usize::from(self.lists_failed() || self.store_notice().is_some())
+        usize::from(self.lists_failed())
     }
 
     /// The tone of the block under the row. The row's own dot keeps the link's
@@ -413,65 +413,42 @@ impl MachineRow {
         }
     }
 
-    /// What the block under the row says: the link's own message and, for an
-    /// unreachable machine, the attempt and the countdown to the next one.
+    /// What the block under the row says beyond the badge: the reason of a
+    /// failure, when the next attempt starts, or what a closed store holds up.
     pub(crate) fn detail_text(&self) -> Option<String> {
         match &self.state {
-            RowState::NotEnrolled => Some(dbflux_i18n::t!("machines.hint.not_enrolled")),
-            RowState::Disconnected => Some(dbflux_i18n::t!("machines.hint.disconnected")),
-            RowState::Connecting { attempt } => {
-                Some(dbflux_i18n::t!("machines.row.attempt", attempt = attempt))
-            }
+            RowState::NotEnrolled | RowState::Disconnected | RowState::Connecting { .. } => None,
             RowState::Connected { .. } => match &self.listing_failure {
                 Some(cause) => Some(format!(
-                    "{}\n{}",
-                    dbflux_i18n::t!(
-                        "machines.profiles.listing_failed",
-                        machine = self.name.clone()
-                    ),
-                    dbflux_i18n::t!(
-                        "machines.profiles.list_failed_detail",
-                        cause = cause.clone()
-                    )
+                    "{}\n{cause}",
+                    dbflux_i18n::t!("machines.profiles.listing_failed")
                 )),
                 None => self.store_text(),
             },
             RowState::Unreachable {
                 detail,
-                attempt,
                 retry_in_seconds,
+                ..
             } => Some(format!(
                 "{detail}\n{}",
-                dbflux_i18n::t!(
-                    "machines.row.attempt_retry",
-                    attempt = attempt,
-                    seconds = retry_in_seconds
-                )
+                dbflux_i18n::t!("machines.row.retry_in", seconds = retry_in_seconds)
             )),
             _ => self.detail(),
         }
     }
 
-    /// What the block says of a store that cannot resolve: its state, then
-    /// how long it has been so and what waits for it, or how to make one.
+    /// What the block says of a store that cannot resolve: how long it has
+    /// been locked and what waits for it, or how to make one.
     fn store_text(&self) -> Option<String> {
         let facet = self.store_notice()?;
         Some(match facet.state {
-            StoreKind::NotInitialized => format!(
-                "{}\n{}",
-                dbflux_i18n::t!("machines.store.no_store_title"),
-                dbflux_i18n::t!("machines.store.no_store_detail")
-            ),
+            StoreKind::NotInitialized => dbflux_i18n::t!("machines.store.no_store_detail"),
             _ => {
                 let (unit, count) = age_unit(facet.restarted_ms_ago);
-                format!(
-                    "{}\n{}",
-                    dbflux_i18n::t!("machines.store.locked_title"),
-                    dbflux_i18n::t!(
-                        "machines.store.locked_detail",
-                        ago = dbflux_i18n::t!(unit, count = count),
-                        waiting = facet.unavailable_profiles
-                    )
+                dbflux_i18n::t!(
+                    "machines.store.locked_detail",
+                    ago = dbflux_i18n::t!(unit, count = count),
+                    waiting = facet.unavailable_profiles
                 )
             }
         })

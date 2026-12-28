@@ -7259,7 +7259,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "%{machine}에서 실행됩니다."
-    runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
     on_machine: "%{machine}에서"
     state:
       unreachable: "연결 불가"
@@ -7277,8 +7276,7 @@ machines:
     summary_many: "%{machine}: 작업 %{count}건이 실행되었지만 감사 로그에 없습니다"
     cause_many: "%{machine}이(가) 이 작업들의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 최근 응답: %{detail}"
   profiles:
-    listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
-    list_failed_detail: "list_profiles 실패: %{cause}"
+    listing_failed: "프로필을 나열하지 못했습니다"
     unexpected_reply: "머신이 프로필 목록이 아닌 응답을 보냈습니다"
   confirm:
     confirmed_on: "%{machine}에서 확인됩니다. 머신이 문구를 검사하고 한 번만 실행합니다."
@@ -7292,6 +7290,7 @@ machines:
   row:
     attempt: "시도 %{attempt}회"
     attempt_retry: "시도 %{attempt}회 · %{seconds}초 후 재시도"
+    retry_in: "%{seconds}초 후 재시도"
   state:
     locked: "잠김"
     no_store: "저장소 없음"
@@ -7532,14 +7531,10 @@ machines:
     hours: "%{count}시간"
     days: "%{count}일"
   store:
-    locked_title: "시크릿 잠김"
     locked_detail: "%{ago} 전에 재시작됨 · %{waiting}개 대기 중"
-    no_store_title: "시크릿 저장소 없음"
     no_store_detail: "머신에서 dbflux-server store init를 실행하세요"
   egress:
-    strict: "엄격"
     relaxed: "완화"
-    strict_tooltip: "엄격한 egress: 이 머신은 검증된 TLS로만 연결하며 로컬 포트를 열지 않습니다."
     relaxed_tooltip: "완화된 egress: 이 머신은 TLS를 사용하지 않는 경우를 포함해 연결에 지정된 대로 접속하며 로컬 포트를 열 수 있습니다."
   copy:
     title: "%{name}을(를) 머신으로 복사"

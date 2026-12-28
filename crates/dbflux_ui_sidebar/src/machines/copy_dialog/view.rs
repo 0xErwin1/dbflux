@@ -191,10 +191,13 @@ impl CopyConnectionDialog {
                     .child(destination.address.clone()),
             )
             .child(div().flex_1())
-            .when_some(destination.egress_mode, |head, kind| {
-                let mark_id = SharedString::from(format!("copy-machine-egress-{id}"));
-                head.child(egress_mode_mark(mark_id, kind, cx))
-            })
+            .when_some(
+                destination.egress_mode.and_then(|kind| {
+                    let mark_id = SharedString::from(format!("copy-machine-egress-{id}"));
+                    egress_mode_mark(mark_id, kind, cx)
+                }),
+                |head, mark| head.child(mark),
+            )
             .child(badge)
             .when(selected, |head| {
                 head.child(
