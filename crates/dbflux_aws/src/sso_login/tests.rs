@@ -116,6 +116,8 @@ async fn a_login_signals_its_process_group_only_once() {
             panic!("the wrapper's child is printed first");
         };
         let child = url.rsplit('/').next().expect("the child's pid").to_string();
+        let state = process_state(&child).expect("the child is running");
+        assert!(!state.is_empty() && !state.starts_with('Z'), "{state}");
         let supervised = async {
             match way {
                 "wait and drop" => {
@@ -141,19 +143,29 @@ async fn a_login_signals_its_process_group_only_once() {
     }
 }
 
+/// The state `ps` gives for `pid`; `None` when there is no such process.
+#[cfg(unix)]
+fn process_state(pid: &str) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("run ps");
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        return Some(state);
+    }
+    assert!(
+        output.status.code() == Some(1) && state.is_empty() && output.stderr.is_empty(),
+        "ps failed for {pid}: {output:?}"
+    );
+    None
+}
+
 /// The wrapper's child is reaped by init, so this waits, bounded, for that.
 #[cfg(unix)]
 fn assert_child_ends(pid: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let state = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
-            .output()
-            .expect("run ps");
-        let state = String::from_utf8_lossy(&state.stdout);
-        if state.trim().is_empty() || state.trim().starts_with('Z') {
-            return;
-        }
+    while process_state(pid).is_some_and(|state| !state.starts_with('Z')) {
         assert!(
             std::time::Instant::now() < deadline,
             "the wrapper's child {pid} survived"
