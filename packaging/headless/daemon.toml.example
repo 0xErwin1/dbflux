@@ -48,8 +48,10 @@ egress = "strict"
 # See PRIVACY.md.
 telemetry = "basic"
 
-# C9': leave this out on every VPS. Only on a physical TPM, with
-# physical-tpm.conf.example installed:
+# C9': leave this out to unlock the store from the desktop. "physical-tpm" only
+# on a physical TPM, never a VPS, with physical-tpm.conf.example installed.
+# "credential-file" for a passphrase file the administrator provides, which
+# whoever can read it can open the store with (docs/HEADLESS_SERVER.md).
 # auto_unlock = "physical-tpm"
 
 # C2': exactly one client id per agent uid, and one uid per client id. Each

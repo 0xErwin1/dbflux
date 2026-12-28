@@ -655,6 +655,7 @@ fn an_auto_unlock_value_the_daemon_does_not_know_is_refused() {
         "{error}"
     );
     assert!(error.to_string().contains("physical-tpm"), "{error}");
+    assert!(error.to_string().contains("credential-file"), "{error}");
 }
 
 #[test]

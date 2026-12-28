@@ -38,11 +38,10 @@ pub(crate) const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 900;
 
 /// A store auto-unlock the daemon's configuration declares (C9').
 ///
-/// The credential in `$CREDENTIALS_DIRECTORY` is only ever read when the
+/// The daemon only reads the credential in `$CREDENTIALS_DIRECTORY` when the
 /// configuration declares it, because the credential is the passphrase of the
-/// store: a machine whose TPM is not physical (every VPS, a vTPM included)
-/// must unlock remotely instead, and a credential that appears there by
-/// accident must not quietly become the key.
+/// store: the operator says where it comes from, and a credential that appears
+/// there by accident must not quietly become the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoUnlock {
     /// The unit supplies the store passphrase from a credential sealed to a
@@ -50,15 +49,21 @@ pub enum AutoUnlock {
     /// `LoadCredentialEncrypted=` so it only exists decrypted inside the
     /// unit.
     PhysicalTpm,
+    /// The unit supplies the store passphrase from a file the server's
+    /// administrator provides, loaded with `LoadCredential=`. Whoever can read
+    /// that file can open the store.
+    CredentialFile,
 }
 
 impl AutoUnlock {
-    /// The declaration as the configuration writes it.
+    /// The declarations as the configuration writes them.
     pub const PHYSICAL_TPM: &'static str = "physical-tpm";
+    pub const CREDENTIAL_FILE: &'static str = "credential-file";
 
     fn parse(value: &str) -> Result<Self, DaemonStartupError> {
         match value {
             Self::PHYSICAL_TPM => Ok(Self::PhysicalTpm),
+            Self::CREDENTIAL_FILE => Ok(Self::CredentialFile),
             other => Err(DaemonStartupError::UnknownAutoUnlock {
                 value: other.to_string(),
             }),
@@ -505,14 +510,16 @@ pub enum DaemonStartupError {
     StoreUnlock {
         source: crate::store::StoreError,
     },
+    /// `auto_unlock = "credential-file"` is declared and the unit provides no
+    /// usable credential.
+    DeclaredCredentialUnusable {
+        source: crate::store::StoreError,
+    },
     /// A profile resolves a secret through a value source daemon mode refuses
     /// (C5).
     ForbiddenValueSource {
         source: crate::store::ForbiddenValueSource,
     },
-    /// `auto_unlock` names a value the daemon does not know (C9'): the only
-    /// declaration is a physical TPM.
-    ///
     /// `telemetry` names a level the daemon does not have.
     UnknownTelemetryLevel {
         value: String,
@@ -521,6 +528,7 @@ pub enum DaemonStartupError {
     UnknownEgressMode {
         value: String,
     },
+    /// `auto_unlock` names a value the daemon does not know (C9').
     UnknownAutoUnlock {
         value: String,
     },
@@ -570,6 +578,7 @@ impl fmt::Display for DaemonStartupError {
             | Self::UnknownAgentGroup { .. }
             | Self::UnknownOperatorGroup { .. }
             | Self::StoreUnlock { .. }
+            | Self::DeclaredCredentialUnusable { .. }
             | Self::ForbiddenValueSource { .. }
             | Self::UnknownAutoUnlock { .. }
             | Self::UnknownTelemetryLevel { .. }
@@ -704,6 +713,12 @@ impl DaemonStartupError {
                 formatter,
                 "the unit's store credential did not unlock the secret store: {source}"
             ),
+            Self::DeclaredCredentialUnusable { source } => write!(
+                formatter,
+                "auto_unlock = \"{}\" declares a store credential the daemon cannot use: \
+                 {source}",
+                AutoUnlock::CREDENTIAL_FILE
+            ),
             Self::ForbiddenValueSource { source } => {
                 write!(formatter, "a profile is refused in daemon mode: {source}")
             }
@@ -717,19 +732,22 @@ impl DaemonStartupError {
             ),
             Self::UnknownAutoUnlock { value } => write!(
                 formatter,
-                "auto_unlock = \"{value}\" is not a declaration the daemon knows; the only one \
-                 is \"{}\", for a TPM the operator controls physically (a vTPM counts as no \
-                 TPM)",
-                AutoUnlock::PHYSICAL_TPM
+                "auto_unlock = \"{value}\" is not a declaration the daemon knows; use \"{}\", \
+                 for a TPM the operator controls physically (a vTPM counts as no TPM), or \
+                 \"{}\", for a passphrase file the server's administrator provides",
+                AutoUnlock::PHYSICAL_TPM,
+                AutoUnlock::CREDENTIAL_FILE
             ),
             Self::UndeclaredStoreCredential { path } => write!(
                 formatter,
                 "the unit provides the store credential {} but the configuration does not \
-                 declare auto_unlock = \"{}\"; declare it only on a physical TPM, sealed with \
-                 LoadCredentialEncrypted=, or remove the credential and unlock the store over \
+                 declare auto_unlock; declare \"{}\" only on a physical TPM, sealed with \
+                 LoadCredentialEncrypted=, or \"{}\" for a passphrase file the server's \
+                 administrator provides, or remove the credential and unlock the store over \
                  the operator channel",
                 path.display(),
-                AutoUnlock::PHYSICAL_TPM
+                AutoUnlock::PHYSICAL_TPM,
+                AutoUnlock::CREDENTIAL_FILE
             ),
             Self::StoreProviderConflict { message } => write!(formatter, "{message}"),
             Self::ProxyCaFile { path, message } => write!(
@@ -749,7 +767,9 @@ impl std::error::Error for DaemonStartupError {
             Self::IdentityMap { source }
             | Self::UnknownAgentGroup { source }
             | Self::UnknownOperatorGroup { source } => Some(source),
-            Self::StoreUnlock { source } => Some(source),
+            Self::StoreUnlock { source } | Self::DeclaredCredentialUnusable { source } => {
+                Some(source)
+            }
             Self::ForbiddenValueSource { source } => Some(source),
             _ => None,
         }
@@ -772,13 +792,14 @@ struct RawDaemonConfig {
     #[serde(default = "default_carried_directory")]
     carried_directory: PathBuf,
     /// Declares that the unit's `dbflux-store.passphrase` credential unlocks
-    /// the store: `"physical-tpm"`, and nothing else (C9').
+    /// the store (C9'): `"physical-tpm"` or `"credential-file"`.
     ///
-    /// The credential must be sealed to the TPM and loaded with
-    /// `LoadCredentialEncrypted=`, never `LoadCredential=` or
-    /// `SetCredential=`, so its plaintext exists only inside the unit's
-    /// credentials directory. Declare it only for a TPM the operator controls
-    /// physically: a vTPM's state lives in the hoster's snapshots, so every
+    /// `"credential-file"` is loaded with `LoadCredential=` from a file the
+    /// administrator provides. For `"physical-tpm"` the credential must be
+    /// sealed to the TPM and loaded with `LoadCredentialEncrypted=`, never
+    /// `LoadCredential=` or `SetCredential=`, so its plaintext exists only
+    /// inside the unit's credentials directory. Declare it only for a TPM the
+    /// operator controls physically: a vTPM's state lives in the hoster's snapshots, so every
     /// VPS leaves it out and unlocks the store over the operator channel.
     /// Without this key a credential that is present is refused at startup,
     /// never silently ignored.

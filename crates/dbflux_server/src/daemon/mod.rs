@@ -540,16 +540,28 @@ fn unlock_store_at_startup(
 ) -> Result<crate::store::SecretStoreHandle, DaemonError> {
     let store = crate::store::SecretStoreHandle::open(settings.store_path());
     let credentials_directory = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
-    if settings.auto_unlock().is_none() {
-        refuse_undeclared_credential(credentials_directory.as_deref())?;
-        log::info!(
-            "no auto_unlock is declared; the secret store starts locked and the operator \
-             unlocks it over the operator channel"
-        );
-        return Ok(store);
-    }
-    match crate::store::unlock_from_credentials_directory(&store, credentials_directory.as_deref())
-    {
+    let unlocked = match settings.auto_unlock() {
+        None => {
+            refuse_undeclared_credential(credentials_directory.as_deref())?;
+            log::info!(
+                "no auto_unlock is declared; the secret store starts locked and the operator \
+                 unlocks it over the operator channel"
+            );
+            return Ok(store);
+        }
+        Some(AutoUnlock::PhysicalTpm) => crate::store::unlock_from_credentials_directory(
+            &store,
+            credentials_directory.as_deref(),
+        ),
+        Some(AutoUnlock::CredentialFile) => {
+            let passphrase = crate::store::required_credential(credentials_directory.as_deref())
+                .map_err(|source| {
+                    DaemonError::Startup(DaemonStartupError::DeclaredCredentialUnusable { source })
+                })?;
+            crate::store::unlock_with_credential(&store, &passphrase)
+        }
+    };
+    match unlocked {
         Ok(crate::store::CredentialUnlock::Unlocked) => log::info!(
             "the secret store {} was unlocked by the unit's credential",
             store.path().display()

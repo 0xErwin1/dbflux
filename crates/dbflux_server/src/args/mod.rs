@@ -176,7 +176,7 @@ pub struct StoreArgs {
 #[derive(Debug, Subcommand)]
 pub enum StoreCommand {
     /// Create an empty encrypted store, asking for the passphrase on a
-    /// terminal.
+    /// terminal or reading it from the unit's credential.
     Init(StoreInitArgs),
 
     /// Add or replace one named secret, bound to the profile it belongs to.
@@ -200,6 +200,12 @@ pub struct StoreInitArgs {
     /// Path of the store file to create.
     #[arg(long, value_name = "PATH", default_value = crate::store::DEFAULT_STORE_PATH)]
     pub store: PathBuf,
+
+    /// Read the passphrase from the unit's credential,
+    /// $CREDENTIALS_DIRECTORY/dbflux-store.passphrase, instead of a terminal,
+    /// and succeed without changing anything when the store already exists.
+    #[arg(long)]
+    pub from_credential: bool,
 
     /// Argon2id memory cost of the passphrase key, in MiB (1 to 1024). The cost
     /// is written into the store's header, so a store opens with the cost it was
