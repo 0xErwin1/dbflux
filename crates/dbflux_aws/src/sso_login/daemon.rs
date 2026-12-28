@@ -14,33 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use aws_types::os_shim_internal::{Env, Fs};
 use dbflux_core::auth::AuthSessionState;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-/// What the CLI needs from the daemon's environment: where it lives, the AWS
-/// files of its user and the certificate authorities it trusts. Endpoint
-/// variables are refused before this, and credential and proxy variables are
-/// not passed on.
-const CHILD_ENVIRONMENT: [&str; 7] = [
-    "PATH",
-    "HOME",
-    "AWS_CONFIG_FILE",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_CA_BUNDLE",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-];
+use crate::child_process::{BoundedLines, confine, kill_group, restrict_environment};
 
 /// How long the output is read after the group was killed: a process that left
 /// the group must not hold the result back.
 const OUTPUT_DRAIN: Duration = Duration::from_secs(2);
-
-/// The most of one line of output that is kept; the rest is read and dropped.
-const MAX_LINE: usize = 8 * 1024;
 
 /// Why a login could not be started. No variant carries CLI output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,20 +64,9 @@ pub struct DaemonSsoLogin {
 
 /// Checks that this process may run `aws sso login` for `profile_name`.
 pub async fn prepare_daemon_sso_login(profile_name: &str) -> Result<DaemonSsoLogin, SsoLoginError> {
-    let names: Vec<String> = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .collect();
-    crate::egress::check_environment(names.iter().map(String::as_str))
-        .map_err(|refusal| SsoLoginError::Refused(refusal.to_string()))?;
-    crate::egress::AwsEgress::strict()
-        .check_shared_config_files(
-            &Env::real(),
-            &Fs::real(),
-            Some(profile_name),
-            crate::egress::CredentialSource::Chain,
-        )
+    crate::child_process::check_daemon_cli(profile_name)
         .await
-        .map_err(|error| SsoLoginError::Refused(error.to_string()))?;
+        .map_err(SsoLoginError::Refused)?;
     let token = crate::auth::sdk_token_file(profile_name)
         .await
         .map_err(|error| SsoLoginError::Refused(error.to_string()))?;
@@ -120,12 +93,7 @@ impl DaemonSsoLogin {
         command.arg(format!("--profile={}", self.profile_name));
         restrict(&self.token_file)?;
         confine(&mut command);
-        command.env_clear();
-        for name in CHILD_ENVIRONMENT {
-            if let Some(value) = std::env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+        restrict_environment(&mut command);
 
         let mut command = Command::from(command);
         command.kill_on_drop(true);
@@ -231,7 +199,10 @@ impl RunningSsoLogin {
     /// Kills the group once: after it is empty its number can be reused, and a
     /// later signal would reach whoever got it.
     fn end_group(&mut self) {
-        kill_group(self.group.take());
+        let group = self.group.take();
+        #[cfg(all(test, unix))]
+        SIGNALLED.with_borrow_mut(|signalled| signalled.extend(group));
+        kill_group(group);
     }
 
     /// Success is what the SDK will find, not what the CLI says.
@@ -271,40 +242,6 @@ async fn drain<T>(reader: &mut Option<JoinHandle<T>>) -> Option<T> {
     joined.ok()
 }
 
-/// Puts the CLI in a process group of its own, with a umask that keeps what it
-/// creates private whatever the daemon's umask is.
-#[cfg(unix)]
-fn confine(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-
-    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    type Mode = u16;
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
-    type Mode = u32;
-
-    #[expect(
-        unsafe_code,
-        reason = "declaring the POSIX umask() symbol; the signature matches the libc contract"
-    )]
-    unsafe extern "C" {
-        fn umask(mask: Mode) -> Mode;
-    }
-
-    command.process_group(0);
-    // SAFETY: the closure runs in the forked child and only calls `umask`,
-    // which is async-signal-safe, cannot fail and allocates nothing.
-    #[expect(unsafe_code, reason = "sets the umask of the child only")]
-    unsafe {
-        command.pre_exec(|| {
-            umask(0o077);
-            Ok(())
-        });
-    }
-}
-
-#[cfg(not(unix))]
-fn confine(_command: &mut std::process::Command) {}
-
 // The groups this thread signalled: a test cannot see a signal sent to a
 // group that is already empty.
 #[cfg(all(test, unix))]
@@ -313,35 +250,6 @@ thread_local! {
         std::cell::RefCell::new(Vec::new())
     };
 }
-
-/// Kills every process of the group, as `dbflux_core`'s hook runner does.
-#[cfg(unix)]
-fn kill_group(group: Option<i32>) {
-    #[expect(
-        unsafe_code,
-        reason = "declaring the POSIX kill() symbol; the signature matches the libc contract"
-    )]
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-
-    const SIGKILL: i32 = 9;
-
-    let Some(group) = group.filter(|group| *group > 0) else {
-        return;
-    };
-    #[cfg(test)]
-    SIGNALLED.with_borrow_mut(|signalled| signalled.push(group));
-    // SAFETY: `-group` with `group > 0` addresses the group the child was
-    // spawned into; a group that is already empty makes this fail harmlessly.
-    #[expect(unsafe_code, reason = "signals the child's own process group")]
-    unsafe {
-        kill(-group, SIGKILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(_group: Option<i32>) {}
 
 /// Leaves the token file, when there is one, to this user alone: a rewrite
 /// keeps the mode a file already has.
@@ -373,35 +281,20 @@ fn failed_status(status: ExitStatus) -> SsoLoginExit {
 }
 
 /// Reads `output` to its end, so the CLI never blocks or takes a SIGPIPE, and
-/// hands each line to `line`, cut at [`MAX_LINE`]; the flag says it was cut.
+/// hands each bounded line to `line`; the flag says it was cut.
 async fn each_line(output: impl AsyncRead + Unpin, mut line: impl FnMut(&str, bool)) {
     let mut reader = BufReader::new(output);
-    let mut kept = Vec::new();
-    let mut cut = false;
+    let mut lines = BoundedLines::default();
     loop {
         let buffer = match reader.fill_buf().await {
             Ok(buffer) if !buffer.is_empty() => buffer,
             _ => break,
         };
-        let newline = buffer.iter().position(|byte| *byte == b'\n');
-        let part = buffer
-            .split(|byte| *byte == b'\n')
-            .next()
-            .unwrap_or_default();
-        let room = MAX_LINE - kept.len();
-        cut |= part.len() > room;
-        kept.extend(part.iter().take(room));
-        let used = newline.map_or(buffer.len(), |end| end + 1);
+        let used = buffer.len();
+        lines.push(buffer, &mut line);
         reader.consume(used);
-        if newline.is_some() {
-            line(String::from_utf8_lossy(&kept).trim(), cut);
-            kept.clear();
-            cut = false;
-        }
     }
-    if !kept.is_empty() {
-        line(String::from_utf8_lossy(&kept).trim(), cut);
-    }
+    lines.finish(&mut line);
 }
 
 pub(super) async fn forward_urls(output: impl AsyncRead + Unpin, urls: mpsc::Sender<String>) {

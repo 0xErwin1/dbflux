@@ -14,7 +14,7 @@ use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
 use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
 use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
-use super::sessions::{OperatorSession, SessionInFlight};
+use super::sessions::{OperatorSession, SessionInFlight, end_failed_hop};
 use super::tasks::run_after_cancellable_stage;
 use super::{
     Answered, ChannelError, ClientFeatures, ConnectionIdentity, MAX_RETURNED_ROWS, OperatorServer,
@@ -145,15 +145,14 @@ impl OperatorServer {
             .ok()
             .map(|ready| page_size_of(&ready.request));
         let outcome = match ready {
-            Ok(ready) => {
-                run_query(
-                    ready.connection,
-                    ready.request,
-                    rating.classification,
-                    features.result_paging,
-                )
-                .await
-            }
+            Ok(ready) => run_query(
+                ready.connection,
+                ready.request,
+                rating.classification,
+                features.result_paging,
+            )
+            .await
+            .map_err(|failure| end_failed_hop(&session).unwrap_or(failure)),
             Err(failure) => Err(failure),
         };
 

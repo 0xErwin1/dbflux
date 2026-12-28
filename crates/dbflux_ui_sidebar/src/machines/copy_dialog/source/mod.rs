@@ -63,7 +63,7 @@ pub(super) fn gather(state: &AppState, profile_id: Uuid) -> Option<Gathered> {
     let tunnel = saved_tunnel_id(&profile).and_then(|id| state.ssh_tunnel_profile(id).cloned());
     let proxy = saved_proxy_id(&profile)
         .and_then(|id| state.proxies().iter().find(|proxy| proxy.id == id).cloned());
-    let auth_profile = profile.auth_profile_id.and_then(|id| {
+    let auth_profile = profile.selected_auth_profile_id().and_then(|id| {
         state
             .list_auth_profiles()
             .into_iter()

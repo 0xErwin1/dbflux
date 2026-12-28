@@ -2118,6 +2118,23 @@ impl ConnectionProfile {
             || matches!(self.access_kind, Some(AccessKind::Ssh { .. }))
     }
 
+    /// Whether the profile reaches its database through managed access.
+    pub fn names_managed_access(&self) -> bool {
+        matches!(self.access_kind, Some(AccessKind::Managed { .. }))
+    }
+
+    /// The auth profile this connection signs in with: its managed access's
+    /// own, or the connection's.
+    pub fn selected_auth_profile_id(&self) -> Option<Uuid> {
+        let of_access = match &self.access_kind {
+            Some(AccessKind::Managed { params, .. }) => params
+                .get("auth_profile_id")
+                .and_then(|value| value.parse().ok()),
+            _ => None,
+        };
+        of_access.or(self.auth_profile_id)
+    }
+
     /// Returns true if this profile uses the new connect pipeline
     /// (has auth profile, value refs, or unified access method).
     pub fn uses_pipeline(&self) -> bool {

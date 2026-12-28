@@ -557,6 +557,10 @@ impl CopyConnectionDialog {
         let Some(destination) = destination else {
             return boxes;
         };
+        if self.managed_access_unsupported(destination) {
+            boxes.push(self.managed_access_unsupported_box(destination, cx));
+            return boxes;
+        }
         if self.auth_profile_unsupported(destination) {
             boxes.push(self.auth_profile_unsupported_box(destination, cx));
             return boxes;

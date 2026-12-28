@@ -36,6 +36,8 @@ pub(super) struct InlineFrames {
     pub(super) ssh_tunnel_profile: Option<serde_json::Value>,
     pub(super) proxy_profile: Option<serde_json::Value>,
     pub(super) declared: bool,
+    /// Whether the connection declared `copy_managed_access`.
+    pub(super) managed_access: bool,
 }
 
 impl InlineFrames {
@@ -640,6 +642,7 @@ fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
         proxy: parse_carried(inline.proxy_profile, "proxy_profile")?,
         declared: inline.declared,
         auth_profile: None,
+        managed_access: inline.managed_access && cfg!(feature = "aws"),
     })
 }
 

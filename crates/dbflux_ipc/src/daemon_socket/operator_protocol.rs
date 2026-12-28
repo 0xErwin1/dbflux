@@ -134,6 +134,10 @@ pub enum OperatorCapability {
     /// A connect that needs a login is answered with `login_required`, which
     /// names the auth profile, instead of an `error` with that code.
     LoginRequired,
+    /// `copy_profile` takes a connection with AWS SSM managed access, and the
+    /// daemon opens its tunnel. A daemon without it refuses such a copy, so
+    /// none is sent to it.
+    CopyManagedAccess,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -143,7 +147,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 18] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 19] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -162,6 +166,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 18] = [
     OperatorCapability::CopyAuthProfile,
     OperatorCapability::SsoLogin,
     OperatorCapability::LoginRequired,
+    OperatorCapability::CopyManagedAccess,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -883,7 +888,11 @@ impl OperatorOp {
             Self::StartSsoLogin { .. } | Self::CancelSsoLogin { .. } => {
                 Some(OperatorCapability::SsoLogin)
             }
-            // Named first: every daemon with it has the two below.
+            // Named first: a daemon with it has all the copy capabilities.
+            Self::CopyProfile { profile, .. } if carries_managed_access(profile) => {
+                Some(OperatorCapability::CopyManagedAccess)
+            }
+            // Every daemon with it has the two below.
             Self::CopyProfile {
                 auth_profile: Some(_),
                 ..
@@ -910,6 +919,17 @@ impl OperatorOp {
             _ => None,
         }
     }
+}
+
+/// Whether the copied connection reaches its database through managed access;
+/// `ssm` is the method older builds wrote.
+fn carries_managed_access(profile: &serde_json::Value) -> bool {
+    matches!(
+        profile
+            .pointer("/access_kind/method")
+            .and_then(serde_json::Value::as_str),
+        Some("managed" | "ssm")
+    )
 }
 
 /// Whether a copy carries a proxy CA, as content or as a path on the server.

@@ -53,6 +53,16 @@ mod schema;
 #[cfg(feature = "postgres")]
 mod server_identity;
 #[cfg(all(
+    target_os = "linux",
+    feature = "postgres",
+    feature = "aws",
+    feature = "dynamodb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
+mod ssm;
+#[cfg(all(
     feature = "postgres",
     feature = "aws",
     feature = "dynamodb",

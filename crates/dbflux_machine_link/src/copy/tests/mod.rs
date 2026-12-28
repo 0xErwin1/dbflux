@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::*;
 
 mod auth_profile;
+mod managed_access;
 mod proxy_ca;
 
 const PIN: &str = "SHA256:q3n7Wc2vJm8pLxT4bR6sYd1kHf5aEgUoZ9rPiNv0XwQ";

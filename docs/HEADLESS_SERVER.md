@@ -270,7 +270,7 @@ the daemon connects to databases. Nothing in a profile or a copy changes it.
 
 | Mode | Use it when | What you get |
 |---|---|---|
-| `strict` (default) | The server is shared, or AI agents run on it. | Verified TLS only, no local port, and only drivers that can enforce both. |
+| `strict` (default) | The server is shared, or AI agents run on it. | Verified TLS only, no local port ([SSM](#ssm-connections) excepted), and only drivers that can enforce both. |
 | `relaxed` | You need what strict refuses: no TLS, MongoDB, Redis Cluster or Sentinel, plain `http://` or local endpoints. | Connections run as the profile names them, as on a desktop. |
 
 **Choose it** in one of three ways:
@@ -427,7 +427,8 @@ loopback exception below.
 
 ### Proxies and SSH tunnels without a local listener
 
-In [strict mode](#egress-mode) the daemon opens no TCP listener for an SSH tunnel or a proxy (the C6 row of the
+In [strict mode](#egress-mode) the daemon opens no TCP listener for an SSH tunnel or a proxy
+([SSM](#ssm-connections) is the exception; this is the C6 row of the
 threat model, now enforced for SSH as well as for proxies). On a shared host a
 port on `127.0.0.1` is a door any local uid, an agent's included, could use to
 reach the database past the read-only flag, the environment rules, typed
@@ -918,13 +919,55 @@ the default AWS credentials of the daemon's user. So is one whose AWS profile or
 `[sso-session]` is missing from the config. A profile added to the config by hand is
 picked up by the next connect that uses it, without a restart.
 
-While a connect waits for AWS, `cancel_statement` ends the wait (`requested`, and the
-connect answers `connect_failed`), and so do `close_session` and closing the connection.
+While a connect waits for AWS, or is reaching its database through a proxy or a tunnel,
+`cancel_statement` ends the wait (`requested`, and the connect answers `connect_failed`),
+and so do `close_session`, closing the connection and removing the profile. Over a proxy
+or a tunnel the driver has 60 seconds to connect, as it has for an agent. An SSM tunnel
+ends with the wait; the stream of a proxy or an SSH tunnel stays until the driver's own
+connect returns.
 
-The daemon renews one SSO session one connect at a time: AWS may replace the refresh
-token on each renewal, so a second renewal with the old one could be refused.
+For its own checks the daemon renews one SSO session one connect at a time: AWS may
+replace the refresh token on each renewal, so a second renewal with the old one could be
+refused. The AWS CLI that an [SSM tunnel](#ssm-connections) starts reads the same token
+cache and may renew the token itself, outside that order.
 
-A profile that uses managed access (SSM) is not connected (`egress_unverifiable`).
+### SSM connections
+
+A connection that reaches its database through AWS SSM managed access connects from
+the server, for operators and agents alike. The server needs the `aws` CLI and
+`session-manager-plugin` on the daemon's `PATH`, and Linux. It starts one
+`aws ssm start-session` per connection, signed in with the connection's auth profile
+(a missing or expired session is `login_required`, before anything starts), and
+gives the driver a stream through it. TLS is verified against the database's host
+name, never against `127.0.0.1`. A tunnel leads to one host and port, so SSM is not
+chained with a proxy or an SSH tunnel, and a connection configured by URL or by service
+(DynamoDB, CloudWatch Logs, S3, AWS Secrets Manager, Trino, Presto, InfluxDB,
+ClickHouse, Turso) cannot use it, nor can a connection URI. In [strict mode](#egress-mode)
+the drivers served are those that run over a provided stream: PostgreSQL, MySQL, MariaDB,
+Redshift, SQL Server and a standalone Redis, with host and port fields. The instance is
+an `i-…` or `mi-…` identifier, or an `ecs:<cluster>_<task>_<runtime>` container.
+
+**The one local port.** The plugin can only forward through a port on `127.0.0.1`,
+so other local users of the server can reach that port while the tunnel is open.
+The database's own login still applies to them.
+
+The port is chosen before the plugin takes it. The daemon dials it only while every
+listener on it belongs to the processes it started, so another process that takes it
+first is not used and the connect fails. To check that, the daemon reads the kernel's
+table of listening sockets under `/proc/net`, which is why its unit keeps
+`ProcSubset=all`; a sandbox that hides the table fails the connect at once.
+
+A connect that fails for the tunnel is `connect_failed` and says why: the CLI or the
+plugin is missing, AWS denied the session, the instance is not connected to Systems
+Manager, or the tunnel did not come up within 30 seconds. The CLI's output is not
+logged or returned. A tunnel that ends while in use fails the next request on the
+connection, and the one after it opens a new tunnel.
+
+`aws` and the plugin end when the connection closes, its connect fails or is cancelled,
+its profile is removed or the daemon stops. Closing a session or removing a profile
+while one of its statements runs ends the tunnel when that statement does. The daemon
+sends them `SIGINT` first, on which the plugin closes its session at AWS, and kills
+what is left after 2 seconds.
 
 ### Copying the files a connection names by path
 
@@ -1374,6 +1417,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
 | `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
+| `copy_managed_access` | `copy_profile` takes a connection with [SSM managed access](#ssm-connections), with its auth profile. |
 | `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
 | `login_required` | A [connect that needs a sign-in](#operator-connects-that-use-an-auth-profile) is answered with a `login_required` reply that names the auth profile. |
 | `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
@@ -2263,9 +2307,14 @@ An AWS SSO auth profile needs a server that advertises `copy_auth_profile`; on a
 older one the dialog says to update the server and sends nothing. When the machine
 binds the copy to another profile name than the desktop's, the success toast names it.
 
+A connection with [SSM managed access](#ssm-connections) travels with its instance,
+region, remote port and auth profile. It needs a server that advertises
+`copy_managed_access`; on an older one the dialog says to update the server and sends
+nothing.
+
 A connection that reads an environment variable, a dotenv file, a file, a secret or
-parameter provider, another kind of auth profile, managed access or an SSH config
-alias is blocked, and each refusal names the field and where it reads from;
+parameter provider, another kind of auth profile, managed access other than SSM or
+with no auth profile, or an SSH config alias is blocked, and each refusal names the field and where it reads from;
 **Open connection settings** fixes it. A loopback host without a tunnel is not blocked:
 the dialog warns that it means the machine itself (see
 [A database on the server itself](#a-database-on-the-server-itself)). The name on the machine can differ from the local one; the local connection

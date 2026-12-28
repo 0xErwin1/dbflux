@@ -1,7 +1,8 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use dbflux_core::{CancelToken, Connection, PipelineState, StateWatcher};
+use dbflux_core::{CancelToken, Connection, PipelineState, StateWatcher, StreamDialer};
 use tokio::task::JoinHandle;
 
 use crate::error_messages;
@@ -15,7 +16,7 @@ const LOGIN_BUDGET: Duration = Duration::from_secs(300);
 
 /// Driver connects run their own network handshake and may include server-side
 /// authentication, so they get more room than an ordinary stage.
-const DRIVER_CONNECT_BUDGET: Duration = Duration::from_secs(60);
+pub const DRIVER_CONNECT_BUDGET: Duration = Duration::from_secs(60);
 
 /// How long each part of an MCP connect may stall before the call fails.
 #[derive(Debug, Clone)]
@@ -40,6 +41,34 @@ impl ConnectDeadlines {
         match state {
             PipelineState::WaitingForLogin { .. } => self.login,
             _ => self.stage,
+        }
+    }
+}
+
+/// Cancels a hop that is still opening once nobody waits for it.
+pub struct CancelOnDrop(pub CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Ends a planned hop unless a connection takes it: a connect that failed or
+/// was abandoned must not leave it open while its driver call winds down.
+pub struct PendingHop(pub Option<Arc<dyn StreamDialer>>);
+
+impl PendingHop {
+    /// The hop, left open for the connection that now holds it.
+    pub fn keep(mut self) -> Option<Arc<dyn StreamDialer>> {
+        self.0.take()
+    }
+}
+
+impl Drop for PendingHop {
+    fn drop(&mut self) {
+        if let Some(hop) = &self.0 {
+            hop.close();
         }
     }
 }
@@ -98,7 +127,7 @@ where
 ///
 /// A blocking connect cannot be interrupted, so its thread keeps running after
 /// the timeout; a connection it produces late is closed instead of leaked.
-pub(crate) async fn connect_with_deadline<F>(
+pub async fn connect_with_deadline<F>(
     connect: F,
     budget: Duration,
     driver_name: &str,

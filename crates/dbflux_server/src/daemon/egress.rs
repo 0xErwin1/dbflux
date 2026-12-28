@@ -213,9 +213,9 @@ impl fmt::Display for HopRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ambiguous => formatter.write_str(
-                "the profile names both a proxy and an SSH tunnel, and the daemon does not chain \
-                 them: it is ambiguous which hop applies first and which one verifies the other, \
-                 so keep one of them",
+                "the profile names more than one of a proxy, an SSH tunnel and an SSM tunnel, and \
+                 the daemon does not chain them: it is ambiguous which hop applies first and which \
+                 one verifies the other, so keep one of them",
             ),
             Self::DriverCannotTakeStream {
                 driver_id,
@@ -273,8 +273,8 @@ pub(crate) fn check_served(
 
 /// Decides whether the daemon can give the profile's hop a stream.
 ///
-/// A profile that goes direct always passes. One that names a proxy or an SSH
-/// tunnel passes only when its driver advertises
+/// A profile that goes direct always passes. One that names a proxy, an SSH
+/// tunnel or an SSM tunnel passes only when its driver advertises
 /// [`DriverCapabilities::PROVIDED_STREAM`]: every other driver would open the
 /// hop as a local listener, so it is refused as unverifiable. One that names
 /// both hops is refused as ambiguous.

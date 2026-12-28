@@ -45,7 +45,8 @@ impl DaemonEgressMode {
 /// Why the hop a profile names cannot be given to its driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HopViolation {
-    /// A proxy and an SSH tunnel: the daemon does not chain them.
+    /// More than one of a proxy, an SSH tunnel and managed access: the daemon
+    /// does not chain them.
     Ambiguous,
     /// Strict mode opens no listener, so the driver must take a stream.
     NeedsProvidedStream { hop: &'static str },
@@ -127,13 +128,19 @@ pub fn hop_violation(
 ) -> Option<HopViolation> {
     let proxy = profile.names_a_proxy();
     let tunnel = profile.names_an_ssh_tunnel();
-    if proxy && tunnel {
+    let managed = profile.names_managed_access();
+    if usize::from(proxy) + usize::from(tunnel) + usize::from(managed) > 1 {
         return Some(HopViolation::Ambiguous);
     }
-    if (proxy || tunnel) && !takes_stream && mode == DaemonEgressMode::Strict {
-        return Some(HopViolation::NeedsProvidedStream {
-            hop: if proxy { "a proxy" } else { "an SSH tunnel" },
-        });
+    if (proxy || tunnel || managed) && !takes_stream && mode == DaemonEgressMode::Strict {
+        let hop = if proxy {
+            "a proxy"
+        } else if tunnel {
+            "an SSH tunnel"
+        } else {
+            "an SSM tunnel"
+        };
+        return Some(HopViolation::NeedsProvidedStream { hop });
     }
     None
 }
@@ -262,6 +269,11 @@ fn hop_reason<D: DbDriver + ?Sized>(
         .capabilities
         .contains(DriverCapabilities::PROVIDED_STREAM);
     let violation = hop_violation(profile, mode, takes_stream).map(|violation| match violation {
+        HopViolation::Ambiguous if profile.names_managed_access() => format!(
+            "a machine in {} mode does not chain an SSM tunnel with a proxy or an SSH tunnel: \
+             keep one of them",
+            mode.as_str()
+        ),
         HopViolation::Ambiguous => format!(
             "a machine in {} mode does not chain a proxy and an SSH tunnel: keep one of them",
             mode.as_str()
@@ -274,13 +286,20 @@ fn hop_reason<D: DbDriver + ?Sized>(
     });
     violation.or_else(|| {
         let tunnel = profile.names_an_ssh_tunnel();
-        if !tunnel && !profile.names_a_proxy() {
+        if !tunnel && !profile.names_a_proxy() && !profile.names_managed_access() {
             return None;
         }
         // A database profile naming a saved tunnel has a host: the copy inlines
         // the tunnel. A URL or service configuration has nowhere to keep one.
+        let managed = profile.names_managed_access();
         let reason = match hop_target(&profile.config, mode, driver.takes_provided_stream(profile))
         {
+            Some(HopTarget::Host(_)) if !managed || profile.config.host_port().is_some() => {
+                return None;
+            }
+            _ if managed => {
+                "an SSM tunnel: it leads to one host and port, and this profile names none"
+            }
             Some(HopTarget::Host(_)) => return None,
             Some(HopTarget::PerRequest) if !tunnel => return None,
             Some(HopTarget::PerRequest) => {

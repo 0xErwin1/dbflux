@@ -41,7 +41,7 @@ impl PlacedAuth {
 #[cfg(feature = "aws")]
 mod placing {
     use super::*;
-    use dbflux_core::{ConnectionProfile, FormFieldKind, ValueRef};
+    use dbflux_core::{AccessKind, ConnectionProfile, FormFieldKind, ValueRef};
 
     static CONFIG_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -139,6 +139,9 @@ mod placing {
                 _gate: gate,
             };
             connection.auth_profile_id = Some(placed.profile_id);
+            if let Some(AccessKind::Managed { params, .. }) = &mut connection.access_kind {
+                params.insert("auth_profile_id".to_string(), placed.profile_id.to_string());
+            }
             if let Err(reason) = carried.bind(state, connection, &placed_auth.name) {
                 let cleanup = placed_auth.undo().await;
                 return Err(super::super::profile_copy::copy_failure_message(

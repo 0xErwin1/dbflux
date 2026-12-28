@@ -24,11 +24,14 @@ use crate::{
 };
 
 mod connect_deadline;
+pub use connect_deadline::{
+    CancelOnDrop, DRIVER_CONNECT_BUDGET, PendingHop, connect_with_deadline,
+};
 
 use crate::execution::{
     CancelTarget, Dispatch, DispatchOutcome, DriverWork, SessionStep, ToolExecution,
 };
-use connect_deadline::{ConnectDeadlines, connect_with_deadline, run_with_stage_deadline};
+use connect_deadline::{ConnectDeadlines, run_with_stage_deadline};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1469,6 +1472,7 @@ impl McpConnectionFactory {
         // never through a listener (C6): the hop is taken out of the profile
         // here, before the pipeline could try to open it.
         let (profile, dialer) = self.plan_egress(profile).await?;
+        let hop = PendingHop(dialer.clone());
 
         let connection_result = if profile.uses_pipeline() {
             self.connect_with_pipeline(connection_key.clone(), driver_id, driver, profile, dialer)
@@ -1479,7 +1483,7 @@ impl McpConnectionFactory {
         };
 
         match connection_result {
-            Ok(connection) => Ok(connection),
+            Ok(connection) => Ok(Arc::new(connection.with_hop(hop.keep()))),
             Err(error) => {
                 let cleanup_errors = terminate_detached_processes(&self.state, &connection_key);
                 if cleanup_errors.is_empty() {
@@ -1500,7 +1504,10 @@ impl McpConnectionFactory {
         driver: &dyn dbflux_core::DbDriver,
     ) -> Result<dbflux_core::ConnectionProfile, String> {
         let names_more_than_a_password = profile.value_refs.keys().any(|field| field != "password");
-        if !self.state.egress.is_daemon() || !names_more_than_a_password {
+        // An SSM tunnel signs in with the profile's session, so the session is
+        // checked here, before any tunnel starts.
+        let waits_on_auth = names_more_than_a_password || profile.names_managed_access();
+        if !self.state.egress.is_daemon() || !waits_on_auth {
             return Ok(profile);
         }
         let pipeline_input = self.state.pipeline_input(profile, driver).await?;
@@ -1547,7 +1554,11 @@ impl McpConnectionFactory {
             return Ok((profile, None));
         };
         let requester = self.state.client_id.clone();
-        let planning = tokio::task::spawn_blocking(move || transport.plan(&profile, &requester));
+        let cancel = CancelOnDrop(CancelToken::new());
+        let token = cancel.0.clone();
+        let planning = tokio::task::spawn_blocking(move || {
+            transport.plan_cancellable(&profile, &requester, &token)
+        });
         let plan = tokio::time::timeout(self.deadlines.driver_connect, planning)
             .await
             .map_err(|_| "Timed out while opening the connection's tunnel or proxy".to_string())?
@@ -1563,7 +1574,7 @@ impl McpConnectionFactory {
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
         dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
-    ) -> Result<Arc<CachedConnection>, String> {
+    ) -> Result<CachedConnection, String> {
         // The keyring password is resolved before the pipeline runs: the pipeline
         // only yields a password when the profile carries a `ValueRef` for it, so a
         // profile that routes through the pipeline (auth profile, access kind, value
@@ -1661,10 +1672,10 @@ impl McpConnectionFactory {
             return Err(error);
         }
 
-        Ok(Arc::new(CachedConnection::new(
+        Ok(CachedConnection::new(
             Arc::from(connection),
             Some(Box::new((access_handle, lease))),
-        )))
+        ))
     }
 
     async fn connect_direct(
@@ -1674,7 +1685,7 @@ impl McpConnectionFactory {
         driver: Arc<dyn dbflux_core::DbDriver>,
         profile: dbflux_core::ConnectionProfile,
         dialer: Option<Arc<dyn dbflux_core::StreamDialer>>,
-    ) -> Result<Arc<CachedConnection>, String> {
+    ) -> Result<CachedConnection, String> {
         let resolved_secrets =
             DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?;
         let password = resolved_secrets.password;
@@ -1741,30 +1752,12 @@ impl McpConnectionFactory {
             return Err(error);
         }
 
-        Ok(Arc::new(CachedConnection::new(
-            Arc::from(connection),
-            lease,
-        )))
+        Ok(CachedConnection::new(Arc::from(connection), lease))
     }
 
     async fn connect_and_cache(&self, connection_id: &str) -> Result<Arc<dyn Connection>, String> {
         DbFluxServer::get_or_connect(self.state.clone(), connection_id).await
     }
-}
-
-/// The auth profile `profile` connects with: its managed access's own, or the
-/// connection's.
-fn selected_auth_profile_id(profile: &dbflux_core::ConnectionProfile) -> Option<uuid::Uuid> {
-    profile
-        .access_kind
-        .as_ref()
-        .and_then(|kind| match kind {
-            AccessKind::Managed { params, .. } => params
-                .get("auth_profile_id")
-                .and_then(|value| value.parse().ok()),
-            _ => None,
-        })
-        .or(profile.auth_profile_id)
 }
 
 impl ServerState {
@@ -1776,7 +1769,10 @@ impl ServerState {
         &self,
         profile: &dbflux_core::ConnectionProfile,
     ) -> Result<(), String> {
-        let Some(id) = selected_auth_profile_id(profile).filter(|_| self.egress.is_daemon()) else {
+        let Some(id) = profile
+            .selected_auth_profile_id()
+            .filter(|_| self.egress.is_daemon())
+        else {
             return Ok(());
         };
         let mut enabled = self.auth_profile_enabled(id).await;
@@ -1811,7 +1807,7 @@ impl ServerState {
         mut profile: dbflux_core::ConnectionProfile,
         driver: &dyn dbflux_core::DbDriver,
     ) -> Result<PipelineInput, String> {
-        let selected_auth_profile_id = selected_auth_profile_id(&profile);
+        let selected_auth_profile_id = profile.selected_auth_profile_id();
 
         let profiles = self.auth_profile_manager.read().await.items.clone();
         let auth_profile = selected_auth_profile_id
@@ -2517,7 +2513,9 @@ impl DbFluxServer {
 
         {
             let cache = state.connection_cache.read().await;
-            if let Some(connection) = cache.get(&cache_key) {
+            if let Some(connection) = cache.get(&cache_key)
+                && connection.hop_failure().is_none()
+            {
                 return Ok(connection.connection());
             }
         }
@@ -2526,6 +2524,8 @@ impl DbFluxServer {
 
         // The client may have started closing while this waited for the lock.
         state.refuse_if_closing()?;
+
+        Self::retire_dead_hop(&state, &cache_key).await?;
 
         {
             let cache = state.connection_cache.read().await;
@@ -2554,6 +2554,25 @@ impl DbFluxServer {
         let trait_object = connection.connection();
         cache.insert(cache_key, connection);
         Ok(trait_object)
+    }
+
+    /// Drops a cached connection whose tunnel ended and says why, so this call
+    /// fails with that and the next one connects again.
+    async fn retire_dead_hop(state: &ServerState, cache_key: &str) -> Result<(), String> {
+        let mut cache = state.connection_cache.write().await;
+        let Some(reason) = cache.get(cache_key).and_then(|cached| cached.hop_failure()) else {
+            return Ok(());
+        };
+        let stale = cache.take(cache_key);
+        drop(cache);
+        log::warn!("a cached connection was dropped: {reason}");
+        let cleanup_errors = terminate_detached_processes(state, cache_key);
+        drop(stale);
+        if cleanup_errors.is_empty() {
+            Err(reason)
+        } else {
+            Err(format!("{reason}; {}", cleanup_errors.join("; ")))
+        }
     }
 
     /// Closes a session that was opened while its client was being torn down.
@@ -2658,6 +2677,7 @@ mod tests {
     use dbflux_test_support::FakeDriver;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
     use tokio::sync::RwLock;
 
     #[derive(Debug, Clone)]
@@ -4744,6 +4764,222 @@ mod tests {
                 "the connection held the hop, pipeline: {pipeline}"
             );
         }
+    }
+
+    /// What a watched hop was told, and whether it ended on its own.
+    #[derive(Default)]
+    struct HopWatch {
+        closed: std::sync::atomic::AtomicUsize,
+        dead: std::sync::atomic::AtomicBool,
+        planned: std::sync::atomic::AtomicUsize,
+    }
+
+    struct WatchedHop(Arc<HopWatch>);
+
+    impl dbflux_core::StreamDialer for WatchedHop {
+        fn dial(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+            Err(dbflux_core::DbError::connection_failed("never dialled"))
+        }
+
+        fn route(&self) -> dbflux_core::TransportRoute {
+            dbflux_core::TransportRoute {
+                kind: dbflux_core::TransportKind::SsmTunnel,
+                via: "SSM tunnel".to_string(),
+            }
+        }
+
+        fn failure(&self) -> Option<String> {
+            self.0
+                .dead
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| "the SSM tunnel ended".to_string())
+        }
+
+        fn close(&self) {
+            self.0
+                .closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct WatchedEgress(Arc<HopWatch>);
+
+    impl dbflux_core::EgressTransport for WatchedEgress {
+        fn plan(
+            &self,
+            profile: &ConnectionProfile,
+            _requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            self.0
+                .planned
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut direct = profile.clone();
+            direct.access_kind = None;
+            direct.proxy_profile_id = None;
+            Ok(dbflux_core::EgressPlan {
+                profile: direct,
+                dialer: Some(Arc::new(WatchedHop(Arc::clone(&self.0)))),
+            })
+        }
+    }
+
+    fn watched(state: &mut ServerState) -> Arc<HopWatch> {
+        let watch = Arc::new(HopWatch::default());
+        state.egress =
+            dbflux_core::EgressMode::Daemon(Some(Arc::new(WatchedEgress(Arc::clone(&watch)))));
+        watch
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_a_session_is_refused_before_any_tunnel_starts() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let auth = dbflux_core::AuthProfile::new("team-sso", "signed-out", Default::default());
+        let mut profile = ConnectionProfile::new("ssm-pg", DbConfig::default_postgres());
+        profile.access_kind = Some(AccessKind::Managed {
+            provider: "aws-ssm".to_string(),
+            params: HashMap::from([("auth_profile_id".to_string(), auth.id.to_string())]),
+        });
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", Arc::new(driver.clone()), profile);
+        state.auth_profile_manager.write().await.items.push(auth);
+        state.auth_provider_registry = Arc::new(HashMap::from([(
+            "signed-out".to_string(),
+            Arc::new(SignedOutProvider) as Arc<dyn dbflux_core::DynAuthProvider>,
+        )]));
+        let watch = watched(&mut state);
+
+        let error = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await
+            .err()
+            .expect("the connect fails without a session");
+
+        assert!(
+            error.contains("Login required for auth profile 'team-sso'"),
+            "{error}"
+        );
+        assert_eq!(watch.planned.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(driver.transported.lock().expect("transported").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_fails_behind_a_hop_ends_it() {
+        let driver = RecordingDriver::new(
+            FakeDriver::new(DbKind::Postgres).with_connect_error("the database said no"),
+        );
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", Arc::new(driver), profile);
+        let watch = watched(&mut state);
+
+        let result = McpConnectionFactory::new(state)
+            .connect(&connection_id, None)
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(watch.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dead_hop_is_reported_once_and_the_next_call_reconnects() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let mut profile = proxied_profile();
+        profile.save_password = false;
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", Arc::new(driver), profile);
+        let watch = watched(&mut state);
+
+        DbFluxServer::get_or_connect(state.clone(), &connection_id)
+            .await
+            .expect("connected");
+        assert_eq!(watch.closed.load(std::sync::atomic::Ordering::SeqCst), 0);
+        watch.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = DbFluxServer::get_or_connect(state.clone(), &connection_id)
+            .await
+            .err()
+            .expect("the dead hop is reported");
+
+        assert!(error.contains("the SSM tunnel ended"), "{error}");
+        watch.dead.store(false, std::sync::atomic::Ordering::SeqCst);
+        DbFluxServer::get_or_connect(state, &connection_id)
+            .await
+            .expect("reconnected");
+        assert_eq!(watch.planned.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The longest a test waits for a hop to start or to be cancelled.
+    const HOP_TEST_LIMIT: Duration = Duration::from_secs(10);
+
+    /// A hop whose opening waits until it is cancelled.
+    struct SlowEgress {
+        started: Arc<tokio::sync::Notify>,
+        cancelled: std::sync::mpsc::Sender<()>,
+    }
+
+    impl dbflux_core::EgressTransport for SlowEgress {
+        fn plan(
+            &self,
+            _profile: &ConnectionProfile,
+            _requester: &str,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            panic!("an agent connect plans with a cancel token")
+        }
+
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "test stub: a test that stopped listening must abort"
+        )]
+        fn plan_cancellable(
+            &self,
+            _profile: &ConnectionProfile,
+            _requester: &str,
+            cancel: &dbflux_core::CancelToken,
+        ) -> Result<dbflux_core::EgressPlan, dbflux_core::EgressFailure> {
+            self.started.notify_one();
+            let deadline = Instant::now() + HOP_TEST_LIMIT;
+            while !cancel.is_cancelled() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            if cancel.is_cancelled() {
+                self.cancelled.send(()).expect("the test listens");
+            }
+            Err(dbflux_core::EgressFailure::Failed("cancelled".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_connect_cancels_the_hop_that_is_still_opening() {
+        let driver = RecordingDriver::new(FakeDriver::new(DbKind::Postgres));
+        let profile = proxied_profile();
+        let connection_id = profile.id.to_string();
+        let mut state = test_state_with_driver("postgres", Arc::new(driver), profile);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (cancelled, seen) = std::sync::mpsc::channel();
+        state.egress = dbflux_core::EgressMode::Daemon(Some(Arc::new(SlowEgress {
+            started: Arc::clone(&started),
+            cancelled,
+        })));
+        let connecting = tokio::spawn(async move {
+            McpConnectionFactory::new(state)
+                .connect(&connection_id, None)
+                .await
+                .map(drop)
+        });
+        tokio::time::timeout(HOP_TEST_LIMIT, started.notified())
+            .await
+            .expect("the hop never started opening with a cancel token");
+
+        connecting.abort();
+
+        tokio::task::spawn_blocking(move || seen.recv_timeout(HOP_TEST_LIMIT))
+            .await
+            .expect("join")
+            .expect("the opening hop is cancelled");
     }
 
     #[tokio::test]

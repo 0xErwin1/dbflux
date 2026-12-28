@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dbflux_core::DbError;
+use dbflux_core::{DbError, SsmAccessParams};
 
 /// Default timeout waiting for the SSM tunnel to accept connections.
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -55,28 +55,8 @@ impl SsmTunnel {
             local_port,
         );
 
-        let parameters = format!(
-            r#"{{"host":["{}"],"portNumber":["{}"],"localPortNumber":["{}"]}}"#,
-            remote_host, remote_port, local_port,
-        );
-
-        let mut cmd = Command::new("aws");
-        cmd.args([
-            "ssm",
-            "start-session",
-            "--target",
-            instance_id,
-            "--document-name",
-            "AWS-StartPortForwardingSessionToRemoteHost",
-            "--parameters",
-            &parameters,
-            "--region",
-            region,
-        ]);
-        cmd.env("AWS_REGION", region);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        let mut cmd =
+            start_session_command(instance_id, region, remote_host, remote_port, local_port)?;
 
         if let Some(profile) = aws_profile {
             cmd.env("AWS_PROFILE", profile);
@@ -152,6 +132,52 @@ impl Drop for SsmTunnel {
         )]
         let _ = self.child.wait();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Command
+// ---------------------------------------------------------------------------
+
+/// `aws ssm start-session` forwarding `local_port` to `remote_host`, with its
+/// output piped. The caller adds the profile and starts it.
+pub fn start_session_command(
+    instance_id: &str,
+    region: &str,
+    remote_host: &str,
+    remote_port: u16,
+    local_port: u16,
+) -> Result<Command, DbError> {
+    SsmAccessParams::check_cli_arguments(instance_id, region, remote_host)?;
+    let parameters = serde_json::json!({
+        "host": [remote_host],
+        "portNumber": [remote_port.to_string()],
+        "localPortNumber": [local_port.to_string()],
+    })
+    .to_string();
+
+    let mut cmd = Command::new("aws");
+    cmd.args([
+        "ssm",
+        "start-session",
+        "--target",
+        instance_id,
+        "--document-name",
+        "AWS-StartPortForwardingSessionToRemoteHost",
+        "--parameters",
+        &parameters,
+        "--region",
+        region,
+    ]);
+    cmd.env("AWS_REGION", region);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    Ok(cmd)
+}
+
+/// A port nothing listened on when this returned.
+pub fn free_loopback_port() -> Result<u16, DbError> {
+    find_available_port()
 }
 
 // ---------------------------------------------------------------------------
@@ -392,6 +418,94 @@ mod tests {
                  Session Manager plugin available?"
             )
         );
+    }
+
+    fn argument(command: &Command, flag: &str) -> String {
+        let mut arguments = command.get_args();
+        arguments.find(|argument| *argument == flag);
+        arguments
+            .next()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn the_parameters_are_json_whatever_the_host_holds() {
+        let host = r#"db.internal"],"portNumber":["22"#;
+
+        let command =
+            start_session_command("i-0123456789abcdef0", "us-east-1", host, 5432, 40000).unwrap();
+
+        let parameters: serde_json::Value =
+            serde_json::from_str(&argument(&command, "--parameters")).expect("valid JSON");
+        assert_eq!(
+            parameters,
+            serde_json::json!({
+                "host": [host],
+                "portNumber": ["5432"],
+                "localPortNumber": ["40000"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_value_that_reads_as_an_option_or_is_empty_is_refused() {
+        for (instance, region, host) in [
+            ("--profile=x", "us-east-1", "db.internal"),
+            ("i-0123456789abcdef0", "--endpoint-url", "db.internal"),
+            ("i-0123456789abcdef0", "us-east-1", "-oProxyCommand"),
+            ("", "us-east-1", "db.internal"),
+            ("i-0123456789abcdef0", "us-east-1", ""),
+        ] {
+            let refused = start_session_command(instance, region, host, 5432, 40000);
+
+            assert!(refused.is_err(), "{instance:?} {region:?} {host:?}");
+        }
+    }
+
+    #[test]
+    fn a_value_the_cli_would_read_from_a_file_is_refused() {
+        let instance = "i-0123456789abcdef0";
+        for (instance, region, host) in [
+            ("file:///etc/hostname", "us-east-1", "db.internal"),
+            ("fileb://~/.aws/config", "us-east-1", "db.internal"),
+            (instance, "file:///etc/hostname", "db.internal"),
+            (instance, "us-east-1", "fileb://~/.aws/config"),
+        ] {
+            let refused = start_session_command(instance, region, host, 5432, 40000);
+
+            assert!(refused.is_err(), "{instance:?} {region:?} {host:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_instance_a_managed_node_or_an_ecs_container_is_a_session_target() {
+        let accepted = |instance: &str| {
+            start_session_command(instance, "us-east-1", "db.internal", 5432, 40000).is_ok()
+        };
+        for instance in [
+            "i-0123abcd",
+            "i-0123456789abcdef0",
+            "mi-0123456789abcdef0",
+            "ecs:my-cluster_0123456789abcdef_0123456789abcdef-123",
+        ] {
+            assert!(accepted(instance), "{instance}");
+        }
+        for instance in [
+            "i-",
+            "i-0abc",
+            "mi-0123abcd",
+            "ecs:",
+            "ecs:cluster_task",
+            "ecs:_task_runtime",
+            "ecs:file:///etc/hostname",
+            "ecs:cluster_task_run time",
+            "i-0123456789abcdef0 i-0123abcd",
+            "name",
+        ] {
+            assert!(!accepted(instance), "{instance}");
+        }
     }
 
     #[test]

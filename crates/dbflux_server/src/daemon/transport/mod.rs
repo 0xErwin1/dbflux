@@ -1,5 +1,6 @@
-//! How the daemon reaches a profile's database through a proxy or an SSH
-//! tunnel without a local listener (C1', C6).
+//! How the daemon reaches a profile's database through a proxy, an SSH tunnel
+//! or an SSM tunnel (C1', C6). Only the SSM plugin needs a local listener; see
+//! `ssm`.
 //!
 //! Every connect path, operator and agent alike, asks [`DaemonTransports`]
 //! before it connects. For a profile that names a hop the answer is a dialer
@@ -20,7 +21,9 @@
 //!   pin, and otherwise must already be recorded: a key is never trusted on
 //!   first use (C1). The stream is a `direct-tcpip` channel bridged onto a
 //!   socket pair.
-//! - A profile that names both is refused as ambiguous, and a driver that
+//! - **SSM tunnel.** The CLI is signed in with the connection's auth profile,
+//!   and the daemon dials the plugin's port itself.
+//! - A profile that names more than one is refused as ambiguous, and a driver that
 //!   cannot run over a provided stream is refused as unverifiable, before
 //!   anything is dialled.
 //!
@@ -32,6 +35,8 @@ mod per_request;
 mod relaxed;
 #[cfg(test)]
 mod sshd_support;
+#[cfg(feature = "aws")]
+pub(crate) mod ssm;
 #[cfg(test)]
 mod tests;
 
@@ -45,8 +50,8 @@ use dbflux_core::daemon_egress::{HopTarget, hop_target, mongodb_host_refusal};
 use dbflux_core::observability::types::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_core::observability::{AuditContext, EventOrigin, EventSink};
 use dbflux_core::{
-    AccessKind, CarriedFileKind, ConnectionProfile, DaemonEgressMode, DbDriver, EgressFailure,
-    EgressPlan, EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer,
+    AccessKind, CancelToken, CarriedFileKind, ConnectionProfile, DaemonEgressMode, DbDriver,
+    EgressFailure, EgressPlan, EgressTransport, ProxyAuth, ProxyKind, ProxyProfile, StreamDialer,
     host_matches_no_proxy,
 };
 use dbflux_mcp_server::state::ServerState;
@@ -82,6 +87,13 @@ pub(crate) struct DaemonTransports {
     /// only paths.
     carried_root: CarriedRoot,
     directories: DaemonDirectories,
+    /// The auth profiles an SSM tunnel signs in with.
+    #[cfg(feature = "aws")]
+    auth_profiles: Arc<tokio::sync::RwLock<dbflux_core::AuthProfileManager>>,
+    #[cfg(feature = "aws")]
+    ssm_tunnels: Arc<ssm::SsmTunnels>,
+    #[cfg(feature = "aws")]
+    ssm_ready_limit: std::time::Duration,
     /// Replaces the runtime's audit service as the hop's sink, so a test can
     /// make the write fail.
     #[cfg(test)]
@@ -103,6 +115,12 @@ impl DaemonTransports {
             proxy_ca_pem: None,
             carried_root: CarriedRoot::at(carried_directory),
             directories: DaemonDirectories::default(),
+            #[cfg(feature = "aws")]
+            auth_profiles: Arc::clone(&state.auth_profile_manager),
+            #[cfg(feature = "aws")]
+            ssm_tunnels: Arc::default(),
+            #[cfg(feature = "aws")]
+            ssm_ready_limit: ssm::READY_LIMIT,
             #[cfg(test)]
             audit_sink: None,
         }
@@ -112,6 +130,29 @@ impl DaemonTransports {
     #[must_use]
     pub(crate) fn with_daemon_directories(mut self, directories: DaemonDirectories) -> Self {
         self.directories = directories;
+        self
+    }
+
+    /// The handle the daemon's shutdown ends every SSM tunnel with.
+    #[cfg(feature = "aws")]
+    pub(crate) fn ssm_tunnels(&self) -> Arc<ssm::SsmTunnels> {
+        Arc::clone(&self.ssm_tunnels)
+    }
+
+    /// Reads the socket table from `table`, for the test of a table that
+    /// cannot be read.
+    #[cfg(all(test, feature = "aws"))]
+    #[must_use]
+    pub(crate) fn with_ssm_socket_table(mut self, table: &'static str) -> Self {
+        self.ssm_tunnels = Arc::new(ssm::SsmTunnels::with_socket_table(table));
+        self
+    }
+
+    /// Gives up on a starting tunnel sooner than the daemon does.
+    #[cfg(all(test, feature = "aws"))]
+    #[must_use]
+    pub(crate) fn with_ssm_ready_limit(mut self, limit: std::time::Duration) -> Self {
+        self.ssm_ready_limit = limit;
         self
     }
 
@@ -318,6 +359,86 @@ impl DaemonTransports {
         })
     }
 
+    #[cfg(not(feature = "aws"))]
+    fn plan_managed(
+        &self,
+        _mode: DaemonEgressMode,
+        _profile: &ConnectionProfile,
+        _requester: &str,
+        _cancel: &CancelToken,
+    ) -> Result<EgressPlan, EgressFailure> {
+        Err(EgressFailure::Unverifiable(
+            "this build of the daemon does not open SSM tunnels".to_string(),
+        ))
+    }
+
+    #[cfg(feature = "aws")]
+    fn plan_managed(
+        &self,
+        mode: DaemonEgressMode,
+        profile: &ConnectionProfile,
+        requester: &str,
+        cancel: &CancelToken,
+    ) -> Result<EgressPlan, EgressFailure> {
+        let Some(AccessKind::Managed { provider, params }) = &profile.access_kind else {
+            return Err(EgressFailure::Unverifiable(
+                "the profile names no managed access".to_string(),
+            ));
+        };
+        if provider != dbflux_core::SSM_PROVIDER {
+            return Err(EgressFailure::Unverifiable(format!(
+                "the daemon does not serve the managed access '{provider}'"
+            )));
+        }
+        let access = dbflux_core::SsmAccessParams::from_params(params)
+            .map_err(|error| EgressFailure::Failed(error.to_string()))?;
+        let (Some(HopTarget::Host(host)), Some((_, driver_port))) =
+            (self.hop_target(profile, mode), profile.config.host_port())
+        else {
+            return Err(EgressFailure::Unverifiable(
+                "an SSM tunnel leads to one host and port; use host and port fields".to_string(),
+            ));
+        };
+        let auth_profile_id = profile.selected_auth_profile_id();
+        let (auth_profile_id, aws_profile) = self
+            .auth_profiles
+            .blocking_read()
+            .items
+            .iter()
+            .filter(|auth| auth.enabled && Some(auth.id) == auth_profile_id)
+            .find_map(|auth| Some((auth.id, auth.fields.get("profile_name")?.clone())))
+            .ok_or_else(|| {
+                EgressFailure::Unverifiable(
+                    "an SSM tunnel needs an auth profile of this machine that names an AWS \
+                     profile"
+                        .to_string(),
+                )
+            })?;
+        let request = ssm::SsmRequest {
+            instance_id: access.instance_id,
+            region: access.region,
+            host: host.to_string(),
+            driver_port,
+            remote_port: access.remote_port,
+            aws_profile,
+        };
+        let target = request.host.clone();
+        let dialer = self
+            .ssm_tunnels
+            .open(request, self.ssm_ready_limit, cancel)
+            .map_err(|error| EgressFailure::Failed(error.to_string()))?;
+        let dialer: Arc<dyn StreamDialer> = Arc::new(dialer);
+
+        let mut direct = profile.clone();
+        direct.access_kind = None;
+        direct.auth_profile_id = Some(auth_profile_id);
+        self.audit(requester, profile, &target, Some(&dialer), "")?;
+        Ok(EgressPlan {
+            profile: direct,
+            dialer: Some(dialer),
+        })
+    }
+
     /// An inline tunnel that authenticates with a password keeps it in the
     /// store, bound to the profile; for a key, the store's entry is the
     /// passphrase and is optional.
@@ -412,6 +533,7 @@ impl DaemonTransports {
         mode: DaemonEgressMode,
         profile: &ConnectionProfile,
         requester: &str,
+        cancel: &CancelToken,
     ) -> Result<EgressPlan, EgressFailure> {
         if let Some(reason) = mongodb_host_refusal(&profile.config) {
             return Err(EgressFailure::Unverifiable(reason));
@@ -426,6 +548,9 @@ impl DaemonTransports {
             (true, _) => self.plan_proxy(mode, profile, requester, content.proxy_ca.as_ref())?,
             (false, true) => {
                 self.plan_ssh(mode, profile, requester, content.ssh_private_key.as_ref())?
+            }
+            (false, false) if profile.names_managed_access() => {
+                self.plan_managed(mode, profile, requester, cancel)?
             }
             (false, false) => EgressPlan {
                 profile: profile.clone(),
@@ -447,7 +572,16 @@ impl EgressTransport for DaemonTransports {
         profile: &ConnectionProfile,
         requester: &str,
     ) -> Result<EgressPlan, EgressFailure> {
-        self.plan_in(DaemonEgressMode::Strict, profile, requester)
+        self.plan_cancellable(profile, requester, &CancelToken::new())
+    }
+
+    fn plan_cancellable(
+        &self,
+        profile: &ConnectionProfile,
+        requester: &str,
+        cancel: &CancelToken,
+    ) -> Result<EgressPlan, EgressFailure> {
+        self.plan_in(DaemonEgressMode::Strict, profile, requester, cancel)
     }
 }
 

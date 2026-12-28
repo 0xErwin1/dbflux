@@ -51,6 +51,12 @@ fn transports(profile_store: Option<std::path::PathBuf>) -> (DaemonTransports, t
             },
             directories: Default::default(),
             audit_sink: None,
+            #[cfg(feature = "aws")]
+            auth_profiles: Default::default(),
+            #[cfg(feature = "aws")]
+            ssm_tunnels: Default::default(),
+            #[cfg(feature = "aws")]
+            ssm_ready_limit: std::time::Duration::from_secs(30),
         },
         scratch,
     )

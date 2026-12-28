@@ -1355,3 +1355,141 @@ async fn a_copy_refused_by_validation_writes_no_request_row() {
         ["operator_copy_profile:failure"]
     );
 }
+
+/// A copy of a PostgreSQL connection that reaches its database through SSM,
+/// as the desktop sends it.
+fn ssm_copy_with(edit: impl FnOnce(&mut Value)) -> Value {
+    let auth_id = Uuid::new_v4();
+    let mut profile = ConnectionProfile::new("orders", DbConfig::default_postgres());
+    profile.auth_profile_id = Some(auth_id);
+    let mut profile = serde_json::to_value(&profile).expect("a profile");
+    profile["config"]["Postgres"]["host"] = json!("db.internal");
+    profile["access_kind"] = json!({
+        "method": "managed",
+        "provider": "aws-ssm",
+        "params": {
+            "instance_id": "i-0123456789abcdef0",
+            "region": "eu-west-1",
+            "remote_port": "6432",
+            "auth_profile_id": auth_id,
+        },
+    });
+    edit(&mut profile);
+    json!({
+        "op": "copy_profile",
+        "profile": profile,
+        "auth_profile": {
+            "id": auth_id,
+            "name": "dev",
+            "provider_id": "aws-sso",
+            "fields": sso_fields(),
+        },
+    })
+}
+
+#[tokio::test]
+async fn an_ssm_connection_is_copied_and_its_tunnel_points_at_the_machines_profile() {
+    let Some(_home) =
+        isolated_home("an_ssm_connection_is_copied_and_its_tunnel_points_at_the_machines_profile")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let op = ssm_copy_with(|_| {});
+    let desktop_id = op["auth_profile"]["id"].clone();
+
+    let reply = copy(&mut peer, op).await;
+
+    assert_copied(&reply, "dev", true);
+    let id = reply["profile_id"].as_str().expect("the new profile id");
+    let manager = harness.server.state.profile_manager.read().await;
+    let copied = manager
+        .profiles
+        .iter()
+        .find(|profile| profile.id.to_string() == id)
+        .expect("the copy is served");
+    let Some(dbflux_core::AccessKind::Managed { provider, params }) = &copied.access_kind else {
+        panic!("managed access: {:?}", copied.access_kind);
+    };
+    assert_eq!(provider, "aws-ssm");
+    let placed = copied.auth_profile_id.expect("an auth profile");
+    assert_ne!(json!(placed), desktop_id);
+    assert_eq!(params["auth_profile_id"], placed.to_string());
+    assert_eq!(params["instance_id"], "i-0123456789abcdef0");
+    assert_eq!(params["region"], "eu-west-1");
+    assert_eq!(params["remote_port"], "6432");
+    assert_eq!(copied.config.host_port(), Some(("db.internal", 5432)));
+}
+
+#[tokio::test]
+async fn a_client_without_the_capability_cannot_copy_managed_access() {
+    let Some(_home) = isolated_home("a_client_without_the_capability_cannot_copy_managed_access")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness
+        .peer(&["sessions", "copy_profile", "copy_auth_profile"])
+        .await;
+
+    let reply = copy(&mut peer, ssm_copy_with(|_| {})).await;
+
+    assert_eq!(reply["code"], "forbidden_reference", "{reply}");
+    assert!(reply.to_string().contains("managed access"), "{reply}");
+    assert_eq!(copied_rows(&harness).await, 0);
+}
+
+#[tokio::test]
+async fn a_copy_with_a_managed_access_field_that_is_not_one_is_refused() {
+    let Some(home) = isolated_home("a_copy_with_a_managed_access_field_that_is_not_one_is_refused")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let param = |key: &'static str, value: Value| {
+        ssm_copy_with(move |profile| profile["access_kind"]["params"][key] = value)
+    };
+    let literal = |field: &'static str, value: &'static str| {
+        ssm_copy_with(move |profile| {
+            profile["value_refs"][field] =
+                serde_json::to_value(dbflux_core::ValueRef::literal(value)).expect("a ref");
+        })
+    };
+    let refused = [
+        param("instance_id", json!("--profile=admin")),
+        param(
+            "instance_id",
+            json!("i-0123456789abcdef0 i-0123456789abcdef1"),
+        ),
+        param("instance_id", json!("")),
+        param("instance_id", json!("file:///etc/hostname")),
+        param("instance_id", json!("fileb://~/.aws/config")),
+        literal("ssm_instance_id", "file:///etc/hostname"),
+        literal("ssm_instance_id", "fileb://~/.aws/config"),
+        param("region", json!("--endpoint-url")),
+        param("remote_port", json!("0")),
+        param("remote_port", json!("ssh")),
+        param("auth_profile_id", json!(Uuid::new_v4())),
+        param("endpoint_url", json!("https://elsewhere.example")),
+        literal("ssm_instance_id", "--profile=admin"),
+        literal("host", "-oProxyCommand"),
+        ssm_copy_with(|profile| profile["access_kind"]["provider"] = json!("other")),
+        ssm_copy_with(|profile| {
+            profile["config"]["Postgres"]["host"] = json!("db.internal\"],\"x\":[\"");
+        }),
+        ssm_copy_with(|profile| profile["config"]["Postgres"]["use_uri"] = json!(true)),
+        ssm_copy_with(|profile| profile["proxy_profile_id"] = json!(Uuid::new_v4())),
+    ];
+
+    for op in refused {
+        let sent = op["profile"].to_string();
+
+        let reply = copy(&mut peer, op).await;
+
+        assert_eq!(reply["type"], "error", "{sent}: {reply}");
+        assert_eq!(copied_rows(&harness).await, 0, "{sent}");
+        assert!(!config_path(&home).exists(), "{sent}");
+    }
+}

@@ -4729,8 +4729,10 @@ machines:
       connection: "Conexão"
       password: "senha"
       tunnel: "túnel SSH"
+      ssm: "túnel SSM"
       proxy: "proxy"
       auth_profile: "perfil de autenticação %{name}"
+    managed_unsupported_title: "%{machine} não consegue abrir o túnel SSM"
     auth_unsupported_title: "%{machine} não aceita o perfil de autenticação"
     auth_unsupported_body: "Atualize o servidor DBFlux dela."
     result:

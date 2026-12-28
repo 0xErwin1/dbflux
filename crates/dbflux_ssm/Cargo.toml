@@ -18,6 +18,8 @@ workspace = true
 [dependencies]
 dbflux_core = { path = "../dbflux_core" }
 log = "0.4"
+serde_json.workspace = true
 
 [dev-dependencies]
 env_logger.workspace = true
+tempfile = "3.10"

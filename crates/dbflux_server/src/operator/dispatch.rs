@@ -457,6 +457,7 @@ impl OperatorServer {
                     ssh_tunnel_profile,
                     proxy_profile,
                     declared: features.copy_inline_access,
+                    managed_access: features.copy_managed_access,
                 };
                 let auth = super::copy_auth::AuthFrame {
                     profile: auth_profile,

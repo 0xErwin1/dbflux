@@ -200,6 +200,7 @@ impl OperatorServer {
             profile,
             "operator-approval-preview",
             &auth_wait,
+            self.driver_connect_limit,
         );
         let (connection, lease) = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
             Ok(Ok(opened)) => opened,
@@ -210,6 +211,8 @@ impl OperatorServer {
                 ));
             }
             Err(_) => {
+                // A tunnel still starting stops with the wait for it.
+                auth_wait.close();
                 return Preview::unavailable(format!(
                     "connecting for the preview did not finish within {} s",
                     PREVIEW_TIMEOUT.as_secs()

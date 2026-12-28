@@ -34,7 +34,7 @@ fn root_action(action: &str) -> DriverRequestBody {
     clippy::too_many_lines,
     reason = "legacy; split into helpers before extending"
 )]
-fn mutations() -> Vec<(&'static str, DriverRequestBody, &'static str)> {
+pub(super) fn mutations() -> Vec<(&'static str, DriverRequestBody, &'static str)> {
     vec![
         (
             "update_row",
@@ -174,7 +174,7 @@ fn read_only() -> ProfileSetup {
     }
 }
 
-fn environment(rule: EnvironmentRule) -> ProfileSetup {
+pub(super) fn environment(rule: EnvironmentRule) -> ProfileSetup {
     ProfileSetup {
         environment_rule: Some(rule),
         ..ProfileSetup::default()

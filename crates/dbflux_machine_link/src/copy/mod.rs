@@ -14,7 +14,7 @@
 
 use dbflux_core::{
     AccessKind, AuthProfile, CarriedFileKind, ConnectionProfile, HookKind, ProxyAuth, ProxyProfile,
-    SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
+    SSM_PROVIDER, SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
 };
 use dbflux_ipc::daemon_socket::{
     CarriedAuthProfile, OperatorCapability, OperatorOp, OperatorReply, OperatorSecret, SecretValue,
@@ -202,6 +202,8 @@ pub struct CopyPreview {
     pub files: Vec<FileLine>,
     pub tls: Option<TlsLine>,
     pub password: bool,
+    /// Whether the connection reaches its database through an SSM tunnel.
+    pub ssm: bool,
     pub tunnel: Option<TunnelLine>,
     pub proxy: Option<ProxyLine>,
     pub bastion: Option<BastionLine>,
@@ -259,7 +261,7 @@ impl CopySource {
     /// [`Self::preview`] when the connection's auth profile travels with it.
     pub fn preview_with_auth_profile(&self, auth: &CarriedAuthProfile) -> CopyPreview {
         let mut preview = self.preview();
-        if self.profile.auth_profile_id == Some(auth.id) {
+        if self.profile.selected_auth_profile_id() == Some(auth.id) {
             // The refusal of the profile reference itself; a value ref into
             // an auth profile names its own field and stays.
             preview.refusals.retain(|refusal| {
@@ -307,6 +309,7 @@ impl CopySource {
                 verified: ssl_mode_id_verifies_server_identity(mode),
             }),
             password: self.has_password,
+            ssm: self.travels_through_ssm(),
             tunnel,
             proxy: self.proxy.as_ref().map(|saved| ProxyLine {
                 name: saved.name.clone(),
@@ -333,7 +336,7 @@ impl CopySource {
             }
         }
 
-        if let Some(auth) = profile.auth_profile_id {
+        if let Some(auth) = profile.selected_auth_profile_id() {
             found.push(Refusal {
                 kind: ReferenceKind::AuthProfile,
                 field: "auth".to_string(),
@@ -344,7 +347,9 @@ impl CopySource {
                 detail: None,
             });
         }
-        if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) {
+        if matches!(profile.access_kind, Some(AccessKind::Managed { .. }))
+            && !self.travels_through_ssm()
+        {
             found.push(Refusal {
                 kind: ReferenceKind::ManagedAccess,
                 field: "connection".to_string(),
@@ -401,6 +406,15 @@ impl CopySource {
             });
         }
         found
+    }
+
+    /// Whether the connection has SSM access the machine can open: it needs
+    /// the auth profile the tunnel signs in with.
+    fn travels_through_ssm(&self) -> bool {
+        matches!(
+            &self.profile.access_kind,
+            Some(AccessKind::Managed { provider, .. }) if provider == SSM_PROVIDER
+        ) && self.profile.selected_auth_profile_id().is_some()
     }
 
     /// The loopback host the connection dials directly. Behind a tunnel it is
@@ -544,6 +558,13 @@ fn build_op(
     profile.name = name.to_string();
     profile.hooks = None;
     profile.hook_bindings = None;
+    // The tunnel and the connection sign in with the one profile that travels.
+    if let Some(auth) = &auth_profile
+        && let Some(AccessKind::Managed { params, .. }) = &mut profile.access_kind
+    {
+        params.insert("auth_profile_id".to_string(), auth.id.to_string());
+        profile.auth_profile_id = Some(auth.id);
+    }
     let mut saved_tunnel = source.ssh_tunnel.clone();
     // A file's content travels instead of its path: the path means nothing on
     // the machine, and it is a path of this computer that does not leave it.
@@ -588,6 +609,24 @@ fn build_op(
         .transpose()
         .map_err(|error| CopyBuildError::Unserializable(error.to_string()))?;
 
+    let entries = secret_entries(source, secrets);
+
+    let has_tunnel = source.ssh_tunnel.is_some() || source.profile.config.ssh_tunnel().is_some();
+    Ok(OperatorOp::CopyProfile {
+        profile,
+        secrets: entries,
+        bastion_host_key: has_tunnel
+            .then(|| source.recorded_bastion_key.clone())
+            .flatten(),
+        ssh_tunnel_profile,
+        proxy_profile,
+        auth_profile: auth_profile.map(Box::new),
+    })
+}
+
+/// The values that go into the machine's store: the connection's secrets and
+/// the content of the files it names.
+fn secret_entries(source: &CopySource, secrets: CopySecrets) -> Vec<OperatorSecret> {
     let mut entries = Vec::new();
     let mut push = |wanted: bool, field: &str, value: Option<SecretValue>| {
         if let (true, Some(value)) = (wanted, value) {
@@ -622,17 +661,7 @@ fn build_op(
         });
     }
 
-    let has_tunnel = source.ssh_tunnel.is_some() || source.profile.config.ssh_tunnel().is_some();
-    Ok(OperatorOp::CopyProfile {
-        profile,
-        secrets: entries,
-        bastion_host_key: has_tunnel
-            .then(|| source.recorded_bastion_key.clone())
-            .flatten(),
-        ssh_tunnel_profile,
-        proxy_profile,
-        auth_profile: auth_profile.map(Box::new),
-    })
+    entries
 }
 
 /// The saved proxy as it travels. The desktop's CA path never leaves it: only

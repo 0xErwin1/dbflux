@@ -22,7 +22,10 @@ mod sql;
 mod storage;
 pub mod values;
 
-pub use access::{AccessHandle, AccessKind, AccessManager, SsmAccessParams};
+pub use access::{
+    AccessHandle, AccessKind, AccessManager, SSM_PROVIDER, SsmAccessParams,
+    check_untrusted_ssm_access,
+};
 
 pub use document_id::DocumentId;
 

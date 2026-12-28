@@ -9,6 +9,7 @@ All notable changes to DBFlux will be documented in this file.
 * **AWS SSO sign-in for a linked machine** — Opening a machine's connection that needs an AWS SSO login now shows the same sign-in dialog as a local connection, naming the machine, and opens the connection once you approve it. The token stays on the server and gives access to every account and role you have. The server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.
 * **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
 * **Unverified TLS notice** — When the host is not this machine and the selected TLS mode does not verify the server, the connection form says so in one line under **SSL mode** (naming unencrypted modes as such) and names the mode that does. Default modes are unchanged, and nothing is shown in Connection URI mode, with a host read from a value source, or over an SSH tunnel, proxy or SSM. See `docs/CONNECTIONS.md` § TLS modes and server verification.
+- A connection that reaches its database through AWS SSM can be copied to a linked machine and connects from there, for you and for agents, with the machine's AWS SSO session. The server needs the `aws` CLI and `session-manager-plugin`
 
 ### Changed
 
@@ -20,7 +21,8 @@ All notable changes to DBFlux will be documented in this file.
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection
 - In the headless server, a connection whose AWS SSO session is missing or cannot be renewed now fails at once, saying which auth profile needs the operator to sign in. An `sso_session` profile whose access token expired is renewed when its cache allows it, instead of being refused
 - Opening a connection on a linked machine that uses an AWS SSO auth profile now checks that profile with the session the server's user holds, and says when a sign-in is needed and for which profile. A connection that also reads a value from a secret or parameter source no longer crashes the request
-- A linked machine no longer connects a profile that uses managed access (SSM) by going straight to the database; it refuses it until the server can open the tunnel
+- A linked machine no longer connects a profile that uses managed access (SSM) by going straight to the database
+- On a linked machine, a connection through a proxy or an SSH tunnel that is still connecting can now be cancelled or closed, and the database driver gives up after 60 seconds
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts

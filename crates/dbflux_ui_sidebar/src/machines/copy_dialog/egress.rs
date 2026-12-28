@@ -89,6 +89,28 @@ impl CopyConnectionDialog {
         .into_any_element()
     }
 
+    pub(super) fn managed_access_unsupported_box(
+        &self,
+        destination: &Destination,
+        cx: &App,
+    ) -> AnyElement {
+        BannerBlock::new(
+            BannerVariant::Danger,
+            dbflux_i18n::t!(
+                "machines.copy.managed_unsupported_title",
+                machine = destination.name.clone()
+            ),
+        )
+        .id("copy-machine-managed-access-unsupported")
+        .with_icon(
+            Icon::new(AppIcon::CircleX)
+                .size(Heights::ICON_SM)
+                .color(cx.theme().danger),
+        )
+        .with_body(dbflux_i18n::t!("machines.copy.auth_unsupported_body"))
+        .into_any_element()
+    }
+
     pub(super) fn egress_refusal_box(
         &self,
         destination: &Destination,
