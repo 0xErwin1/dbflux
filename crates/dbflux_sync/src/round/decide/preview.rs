@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_storage::{
-    EnabledCollection, RecordContent, RemoteOp, Snapshot, SnippetDraft, SyncCollection,
+    EnabledCollection, RecordContent, RemoteOp, SavedQueryContent, Snapshot, SnippetDraft,
+    SyncCollection,
 };
 use dbflux_sync_client::{
     CopyStore,
@@ -14,7 +15,7 @@ use dbflux_sync_protocol::{LocalId, RecordId, limits::MAX_CIPHERTEXT_BYTES};
 use super::{ChoiceError, Difference, KindPreview, Preview};
 use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES};
 use crate::choice::Preferences;
-use crate::plan::{Incoming, Local, Notice, Plan, plan};
+use crate::plan::{Incoming, Local, Notice, Plan, equal_names, plan};
 use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_read};
 
 /// A body this small fits a record whatever its header and padding take.
@@ -90,8 +91,63 @@ impl<S: CopyStore> Run<'_, S> {
         let mut preview = preview_of(&planned, &snapshot, &records, &waiting);
         preview.space_id = Some(self.space_id);
         self.set_apart_what_stays(&planned, &snapshot, &records, &here_unread, &mut preview)?;
+        self.tell_equal_names(&snapshot, &records, &here_unread, &mut preview)?;
 
         Ok(preview)
+    }
+
+    /// Finds the queries that accepting renames, and adds each to the review
+    /// as a conflict. One that stays here, or whose own record is there and
+    /// cannot be read, is not one of them.
+    fn tell_equal_names(
+        &mut self,
+        snapshot: &Snapshot,
+        records: &[Record],
+        here_unread: &ItemKeys,
+        preview: &mut Preview,
+    ) -> Result<(), ChoiceError> {
+        let collection = SyncCollection::SavedSqlQuery;
+        let Some(kind) = preview
+            .kinds
+            .iter_mut()
+            .find(|kind| kind.collection == collection)
+        else {
+            return Ok(());
+        };
+        let in_account = by_local_id(records);
+        let account = queries_of(&in_account);
+        let here = snapshot
+            .items
+            .iter()
+            .filter_map(|item| match &item.record.content {
+                RecordContent::SavedSqlQuery(query) => Some((item.record.id.as_str(), query)),
+                RecordContent::Snippet(_) => None,
+            })
+            .filter(|(id, _)| {
+                !in_account.contains_key(&(collection.name(), *id))
+                    && !here_unread.contains(&(collection, (*id).to_string()))
+            });
+
+        for renamed in equal_names(here, &account, self.device_name) {
+            let stays = preview
+                .stays_here
+                .iter()
+                .any(|held| held.collection == collection && held.id == renamed.id);
+            if stays {
+                continue;
+            }
+            kind.counts.conflicts += 1;
+            kind.counts.added_to_account = kind.counts.added_to_account.saturating_sub(1);
+            preview.differences.push(Difference::Both {
+                collection,
+                here: renamed.from.clone(),
+                account: renamed.from.clone(),
+                here_becomes: renamed.to.clone(),
+            });
+            preview.renames.push(renamed);
+        }
+
+        Ok(())
     }
 
     /// Tells apart what a round would hold: new items and what the plan
@@ -260,6 +316,7 @@ impl<S: CopyStore> Run<'_, S> {
 
         for _ in 0..pieces {
             let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
+            self.find_new_names()?;
             for record in read.records {
                 feed.unread.remove(&record.record_id);
                 let wanted = off
@@ -350,6 +407,7 @@ fn preview_of(
         stays_here: Vec::new(),
         unreadable,
         space_id: None,
+        renames: Vec::new(),
     }
 }
 
@@ -377,7 +435,12 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
         .notices
         .iter()
         .filter_map(|notice| match notice {
-            Notice::Conflict { collection, id, .. } => {
+            Notice::Conflict {
+                collection,
+                id,
+                copy_name,
+                ..
+            } => {
                 let mine = here.get(&(*collection, id.as_str()))?;
                 let record = account.get(&(collection.name(), id.as_str()))?;
                 let body = record.body.as_ref()?;
@@ -390,6 +453,7 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
                     collection: *collection,
                     here: name(mine),
                     account: name(&theirs),
+                    here_becomes: copy_name.clone(),
                 })
             }
             Notice::PrefixRenamed { id, from, to } => {
@@ -398,6 +462,9 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
                 Some(Difference::Prefix {
                     kept: holders.get(&slot).map(|name| (*name).to_string()),
                     renamed: snippet.name.clone(),
+                    renamed_here: planned.batch.operations.iter().any(|operation| {
+                        matches!(operation, RemoteOp::Add { id: added, .. } if added == id)
+                    }),
                     from: from.clone(),
                     to: to.clone(),
                 })
@@ -487,6 +554,23 @@ fn snippets_after<'a>(
     }
 
     after
+}
+
+/// The saved queries the account holds, as far as they are understood.
+fn queries_of(records: &BTreeMap<(&str, &str), &Record>) -> Vec<SavedQueryContent> {
+    let query = SyncCollection::SavedSqlQuery.name();
+
+    records
+        .iter()
+        .filter(|((collection, _), _)| *collection == query)
+        .filter_map(|(_, record)| {
+            let body = record.body.as_ref()?;
+            match Body::decode(query, record.header.format, body) {
+                Ok(Body::Item(RecordContent::SavedSqlQuery(content))) => Some(content),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 fn name(content: &RecordContent) -> String {

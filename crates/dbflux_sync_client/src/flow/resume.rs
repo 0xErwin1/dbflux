@@ -71,12 +71,12 @@ pub fn resume<S: CopyStore>(host: Host, copy: &S) -> Result<Resumed, FlowError> 
                 host, *record, running,
             ))))
         }
-        Enrolling::Joining { device_id } => {
-            let notice = Notice::JoinDropped {
+        Enrolling::Joining { device_id, shown } => {
+            let notice = shown.then_some(Notice::JoinDropped {
                 account_id: None,
                 device_id,
-            };
-            drop_unconfirmed(&host, device_id, copy, Some(notice))?;
+            });
+            drop_unconfirmed(&host, device_id, copy, notice)?;
 
             Ok(Resumed::JoinDropped { device_id })
         }

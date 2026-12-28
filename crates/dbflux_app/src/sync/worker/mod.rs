@@ -4,7 +4,9 @@
 //! the engine. The application holds a [`Worker`]: it sends requests, reads the
 //! state and stops it. What happens is told to [`WorkerConfig::events`].
 
+mod answer;
 mod failure;
+mod request;
 mod run;
 mod schedule;
 mod state;
@@ -18,6 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -30,7 +33,13 @@ use dbflux_sync_client::Keyring;
 
 use self::run::{Clock, Message, Runner};
 
-pub use self::state::{FlowKind, Revocation, Status, StoppedReason, SyncEvent, SyncState};
+pub use self::answer::{Answer, Reason, Refused};
+pub use self::request::{Request, RequestId, Secret, Step};
+pub use self::state::{
+    AccountInfo, DeviceInfo, FlowKind, FlowStep, KindInfo, PreviewView, Revocation, Status,
+    StoppedReason, SyncEvent, SyncState,
+};
+pub use dbflux_sync::Choice;
 
 /// What the worker is given.
 pub struct WorkerConfig {
@@ -46,11 +55,6 @@ pub struct WorkerConfig {
     pub events: Box<dyn Fn(SyncEvent) + Send>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Request {
-    SyncNow,
-}
-
 /// The worker is stopped: the request was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the sync worker is not running")]
@@ -64,6 +68,7 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 /// Dropping it asks the thread to end without waiting.
 pub struct Worker {
     queue: Sender<Message>,
+    requests: AtomicU64,
     state: Arc<Mutex<SyncState>>,
     /// Disconnects when the thread ends.
     ended: Receiver<()>,
@@ -96,6 +101,7 @@ impl Worker {
 
         Ok(Self {
             queue,
+            requests: AtomicU64::new(1),
             state,
             ended,
             #[cfg(test)]
@@ -103,11 +109,15 @@ impl Worker {
         })
     }
 
-    /// Returns at once: what comes of the request is told as an event.
-    pub fn send(&self, request: Request) -> Result<(), WorkerGone> {
+    /// Returns at once: what comes of the request is told as events that name
+    /// it.
+    pub fn send(&self, request: Request) -> Result<RequestId, WorkerGone> {
+        let id = RequestId(self.requests.fetch_add(1, Ordering::Relaxed));
         self.queue
-            .send(Message::Request(request))
-            .map_err(|_| WorkerGone)
+            .send(Message::Request(id, request))
+            .map_err(|_| WorkerGone)?;
+
+        Ok(id)
     }
 
     pub fn state(&self) -> SyncState {

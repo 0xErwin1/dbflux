@@ -75,7 +75,7 @@ use dbflux_storage::{
     ChangeTracking, EnabledCollection, PendingChange, SyncCollection, error::StorageError,
 };
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
-use dbflux_sync_protocol::{CollectionName, LocalId, RecordHeader, RecordId, SpaceId};
+use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId, SpaceId};
 
 use crate::body::FORMAT;
 use crate::choice::{Preferences, being_deleted};
@@ -112,6 +112,8 @@ pub struct Engine {
     refused_deletions: Vec<PendingChange>,
     /// What the name records said when they were last read, by record id.
     names: BTreeMap<RecordId, SeenName>,
+    /// The record of the name of each device, as the last call found them.
+    name_ids: BTreeMap<DeviceId, RecordId>,
 }
 
 /// What a round did, and what the person has to be told.
@@ -206,7 +208,13 @@ impl Engine {
             device_name: device_name.into(),
             refused_deletions: Vec::new(),
             names: BTreeMap::new(),
+            name_ids: BTreeMap::new(),
         })
+    }
+
+    /// The name that the conflict copies made from now on carry.
+    pub fn set_device_name(&mut self, name: impl Into<String>) {
+        self.device_name = name.into();
     }
 
     pub fn round<S: CopyStore>(
@@ -272,6 +280,7 @@ impl Engine {
             new_id,
             choice_id: None,
             name_records: BTreeSet::new(),
+            name_ids: &mut self.name_ids,
             choice_understood: false,
             choice_rewritten: false,
             choice_withheld: false,
@@ -302,6 +311,8 @@ struct Run<'a, S> {
     /// Of the names of the devices. They are not records of a kind: nothing
     /// here tells of them, lists them as unread or counts them.
     name_records: BTreeSet<RecordId>,
+    /// The same by device, kept by the engine.
+    name_ids: &'a mut BTreeMap<DeviceId, RecordId>,
     /// Whether the last answer about the account's choice could be used.
     choice_understood: bool,
     /// It was being written each time it was last read.
@@ -362,9 +373,29 @@ impl<S: CopyStore> Run<'_, S> {
         self.tracking
             .choose(&self.space_id.to_string(), &[], None)?;
 
+        self.find_record_ids()
+    }
+
+    fn find_record_ids(&mut self) -> Result<(), RoundError> {
         let (choice_id, names) = find_records(self.records, self.replica, self.session)?;
         self.choice_id = Some(choice_id);
-        self.name_records = names.into_values().collect();
+        self.name_records = names.values().copied().collect();
+        *self.name_ids = names;
+
+        Ok(())
+    }
+
+    /// Finds the names again once a pull has brought a device that they were
+    /// not found for. Without one it asks the server nothing.
+    fn find_new_names(&mut self) -> Result<(), RoundError> {
+        let brought = self.replica.identity().is_some_and(|identity| {
+            identity
+                .active_devices()
+                .any(|device| !self.name_ids.contains_key(&device.device_id))
+        });
+        if brought {
+            self.find_record_ids()?;
+        }
 
         Ok(())
     }

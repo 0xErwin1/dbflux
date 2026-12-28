@@ -55,7 +55,10 @@ pub fn start(
 
     let running = Running::claim(device_id).ok_or(FlowError::InProgress)?;
 
-    host.begin(Enrolling::Joining { device_id })?;
+    host.begin(Enrolling::Joining {
+        device_id,
+        shown: false,
+    })?;
     let key = host.joining_key(device_id);
     if let Err(error) = host.keep_keys(&key, &keys) {
         // If this fails too, the record stays and the next start drops it.
@@ -80,18 +83,14 @@ pub fn start(
 /// A join that nothing runs any more has lost its code: it is dropped before
 /// another one starts.
 fn drop_left_over(host: &Host, copy: &impl CopyStore) -> Result<(), FlowError> {
-    if let Some(Enrolling::Joining { device_id }) = host.saved()?.enrolling
+    if let Some(Enrolling::Joining { device_id, shown }) = host.saved()?.enrolling
         && let Some(_running) = Running::claim(device_id)
     {
-        drop_unconfirmed(
-            host,
+        let notice = shown.then_some(Notice::JoinDropped {
+            account_id: None,
             device_id,
-            copy,
-            Some(Notice::JoinDropped {
-                account_id: None,
-                device_id,
-            }),
-        )?;
+        });
+        drop_unconfirmed(host, device_id, copy, notice)?;
     }
 
     Ok(())
@@ -109,9 +108,9 @@ pub(super) fn drop_unconfirmed(
     let _step = Running::claim_step(device_id).ok_or(FlowError::InProgress)?;
 
     match host.saved()?.enrolling {
-        Some(Enrolling::Joining { device_id: held }) if held == device_id => {
-            host.forget(&host.joining_key(device_id), copy, notice)
-        }
+        Some(Enrolling::Joining {
+            device_id: held, ..
+        }) if held == device_id => host.forget(&host.joining_key(device_id), copy, notice),
         _ => Err(FlowError::InProgress),
     }
 }
@@ -154,6 +153,11 @@ impl JoinRequest {
             Err(ApiError::Refused(Refusal::AlreadyExists)) => return Err(FlowError::CodeTaken),
             Err(error) => return Err(error.into()),
         }
+        // Saved before the codes are given.
+        self.host.advance(Enrolling::Joining {
+            device_id: self.device.device_id,
+            shown: true,
+        })?;
         self.sent = true;
 
         Ok(())
@@ -226,14 +230,27 @@ impl JoinRequest {
         })))
     }
 
-    /// Drops everything made here. A join that was confirmed meanwhile, or
-    /// is not there any more, is left as it is: [`FlowError::InProgress`]. It
-    /// never waits for a [`Finishing::run`].
+    /// The person stops. Drops everything made here. A join that was confirmed
+    /// meanwhile, or is not there any more, is left as it is:
+    /// [`FlowError::InProgress`]. It never waits for a [`Finishing::run`].
     ///
-    /// Gives this device. No notice is left: only if the person already
-    /// confirmed the code on another device may that one have added it, and it
-    /// is revoked there.
+    /// Gives this device. If the request was sent, the person may already have
+    /// approved it on another device, so a [`Notice::JoinDropped`] is left.
     pub fn cancel(self, copy: &impl CopyStore) -> Result<DeviceId, FlowError> {
+        let device_id = self.device.device_id;
+        let notice = self.sent.then_some(Notice::JoinDropped {
+            account_id: None,
+            device_id,
+        });
+        drop_unconfirmed(&self.host, device_id, copy, notice)?;
+
+        Ok(device_id)
+    }
+
+    /// As [`JoinRequest::cancel`], for a request that ended by itself, as with
+    /// a code that expired: no notice is left, although another device may have
+    /// approved it while this one could not reach the server.
+    pub fn discard(self, copy: &impl CopyStore) -> Result<DeviceId, FlowError> {
         let device_id = self.device.device_id;
         drop_unconfirmed(&self.host, device_id, copy, None)?;
 

@@ -1,8 +1,11 @@
 //! What one read of the feed does to the local items.
 
 mod items;
+mod names;
 mod prefixes;
 mod read;
+
+pub(crate) use names::equal_names;
 
 use std::fmt;
 
@@ -175,7 +178,10 @@ impl fmt::Debug for Plan {
 /// A `Raise` leaves a pending change pending. A pending item is unedited when it
 /// holds `S` again, or when it is a snippet that holds `S` once the `-N` of a
 /// prefix renamed by sync is taken off; a rename from `p` to `p-2` that a person
-/// made and that did not go up reads the same, and loses too. While the choice
+/// made and that did not go up reads the same, and loses too. Without
+/// an `S`, a snippet that differs from the incoming one only by such a `-N`, on
+/// either side, takes the incoming one with no copy if another snippet holds
+/// the shorter prefix once the batch is applied. While the choice
 /// of kinds is not understood the deletion column does not apply: see
 /// `Incoming::choice_understood`.
 ///

@@ -3427,6 +3427,7 @@ dependencies = [
  "dbflux_storage",
  "dbflux_sync",
  "dbflux_sync_client",
+ "dbflux_sync_crypto",
  "dbflux_sync_protocol",
  "dbflux_telemetry",
  "futures",

@@ -8,30 +8,31 @@ use dbflux_sync_client::{
     ApiError, Client, FlowError, FlowStore, Host, Member, Notice, Replica, Session, StoreError,
     flow::{Resumed, change, resume, revoke, rotate},
 };
-use dbflux_sync_protocol::{Origin, SpaceId};
+use dbflux_sync_protocol::{DeviceId, Origin, SpaceId};
 
-use super::Runner;
+use super::{Runner, flow::kind_of};
 use crate::sync::{
     channel,
     worker::{
         failure::{Failure, Fault, waits_for_the_person},
-        state::{FlowKind, Status, StoppedReason, SyncEvent},
+        state::{FlowKind, Status, StoppedReason, SyncEvent, SyncState},
     },
 };
 
 /// What rounds are run with, kept between them: opening a replica takes a time
 /// that grows with the copy.
 pub(super) struct Account {
+    pub(super) server: String,
     pub(super) host: Host,
-    member: Member,
+    pub(super) member: Member,
     pub(super) replica: Replica<SyncStore>,
-    session: Session,
+    pub(super) session: Session,
     pub(super) engine: Engine,
     pub(super) space_id: SpaceId,
 }
 
 impl Account {
-    fn head(&self) -> u64 {
+    pub(super) fn head(&self) -> u64 {
         self.replica
             .space(&self.space_id)
             .map_or(0, |(_, feed)| feed.head().seq)
@@ -65,10 +66,17 @@ impl Runner {
         };
 
         self.tell_what_another_process_wrote();
+        if self.enrolling() {
+            self.schedule.halt();
+            return Ok(());
+        }
 
         // Without an account or a flow there is no server to build a client for
         // and nothing to ask the keyring.
         let saved = FlowStore::load(&store)?;
+        if let Some(name) = saved.device_name() {
+            self.naming.typed(name.clone());
+        }
         if saved.lacks_origin() {
             return Err(StoreError::Unreadable("an account on no server".to_owned()).into());
         }
@@ -79,19 +87,108 @@ impl Runner {
         };
 
         self.flows_due |= self.schedule.flows_are_due(self.clock.now());
-        if (self.account.is_none() || self.flows_due) && !self.open_account(&store, origin)? {
+        let taken_up = self.take_up(&store, origin);
+        if taken_up.is_err() {
+            // What is unfinished is saved here: no server has to say it.
+            self.tell_saved_unfinished(&store, origin);
+        }
+        if !taken_up? {
             return Ok(());
+        }
+
+        self.round()
+    }
+
+    /// Opens the account and runs what was cut, if that is due. `false` if this
+    /// device is part of no account.
+    fn take_up(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
+        if (self.account.is_none() || self.flows_due) && !self.open_account(store, origin)? {
+            return Ok(false);
         }
         if self.flows_due {
             self.finish_what_was_cut()?;
             self.flows_due = false;
         }
 
-        self.round()
+        Ok(true)
+    }
+
+    fn tell_saved_unfinished(&mut self, store: &SyncStore, origin: &Origin) {
+        let Ok(host) = self.host(store, origin) else {
+            return;
+        };
+        match self.saved_unfinished(&host) {
+            Ok((unfinished, approval)) => self.publish(|state| {
+                state.unfinished = unfinished;
+                state.unfinished_approval = approval;
+            }),
+            Err(error) => log::warn!("sync: what is unfinished could not be read: {error}"),
+        }
+    }
+
+    /// What is saved and not finished, but for what the open flow holds.
+    fn saved_unfinished(
+        &self,
+        host: &Host,
+    ) -> Result<(Vec<FlowKind>, Option<DeviceId>), FlowError> {
+        let saved = host.saved()?;
+        if saved.member().is_none() {
+            let enrolment = saved.enrolment().map(kind_of);
+            return Ok((enrolment.into_iter().collect(), None));
+        }
+        let mut unfinished = Vec::new();
+        if matches!(
+            revoke::resumed(host.clone())?,
+            revoke::Pending::Revocation(_)
+        ) {
+            unfinished.push(FlowKind::Revocation);
+        }
+        if rotate::resumed(host.clone())?.is_some() {
+            unfinished.push(FlowKind::Rotation);
+        }
+        if matches!(change::resumed(host.clone())?, change::Pending::Change(_)) {
+            unfinished.push(FlowKind::ChangingWords);
+        }
+        let approval = saved.approval().map(|(_, device)| device);
+        let approval = approval.filter(|_| !self.approving());
+        if approval.is_some() {
+            unfinished.push(FlowKind::Approval);
+        }
+
+        Ok((unfinished, approval))
+    }
+
+    /// The notices that are saved, but for the revocation of `member` itself,
+    /// which is told once the device has left.
+    pub(super) fn tell_notices_of(
+        &mut self,
+        host: &Host,
+        member: Option<DeviceId>,
+    ) -> Result<(), FlowError> {
+        let mut notices = host.saved()?.notices().to_vec();
+        notices.retain(|notice| {
+            !matches!(notice, Notice::Revoked { device_id, .. } if Some(*device_id) == member)
+        });
+        // A leave that was cut may have taken back some that were told.
+        self.tell_dropped_notices(&notices);
+        self.tell_account_notices(&notices);
+
+        Ok(())
+    }
+
+    /// What a step of an open account saved for the person.
+    pub(super) fn tell_saved_notices(&mut self) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        let (host, member) = (account.host.clone(), account.member.device_id);
+        if let Err(error) = self.tell_notices_of(&host, Some(member)) {
+            log::warn!("sync: what there is to tell could not be read: {error}");
+        }
     }
 
     /// Opens the connections that need no lock and write nothing.
-    fn open(&mut self) -> Result<(), Fault> {
+    pub(super) fn open(&mut self) -> Result<(), Fault> {
         if self.runtime.is_none() {
             self.runtime = Some(StorageRuntime::for_path(self.config.database.clone())?);
         }
@@ -105,7 +202,7 @@ impl Runner {
     }
 
     /// The stores, with the lock. `None` while another process holds it.
-    fn lock(&mut self) -> Result<Option<SyncStore>, Fault> {
+    pub(super) fn lock(&mut self) -> Result<Option<SyncStore>, Fault> {
         if let Some(store) = &self.store {
             return Ok(Some(store.clone()));
         }
@@ -121,7 +218,7 @@ impl Runner {
         Ok(Some(store))
     }
 
-    fn host(&mut self, store: &SyncStore, origin: &Origin) -> Result<Host, Fault> {
+    pub(super) fn host(&mut self, store: &SyncStore, origin: &Origin) -> Result<Host, Fault> {
         let client = match &self.client {
             Some(client) if client.origin() == origin => client.clone(),
             _ => {
@@ -152,14 +249,11 @@ impl Runner {
     fn open_account(&mut self, store: &SyncStore, origin: &Origin) -> Result<bool, Fault> {
         let host = self.host(store, origin)?;
         let resumed = resume(host.clone(), store)?;
-        let mut notices = host.saved()?.notices().to_vec();
-        // Its own revocation is told once the device has left.
-        if let Resumed::Member(member) = &resumed {
-            notices.retain(|notice| {
-                !matches!(notice, Notice::Revoked { device_id, .. } if *device_id == member.device_id)
-            });
-        }
-        self.tell_account_notices(&notices);
+        let member = match &resumed {
+            Resumed::Member(member) => Some(member.device_id),
+            _ => None,
+        };
+        self.tell_notices_of(&host, member)?;
 
         // A flow that makes this device a member waits for the person: it is
         // told and dropped, which changes nothing.
@@ -169,16 +263,21 @@ impl Runner {
                 self.off(Vec::new());
                 return Ok(false);
             }
-            Resumed::Create(_) => {
+            Resumed::Create(creating) => {
                 self.off(vec![FlowKind::Creating]);
+                let may_exist = creating.may_exist();
+                self.publish(|state| state.unfinished_may_exist = may_exist);
                 return Ok(false);
             }
             Resumed::Join(_) => {
                 self.off(vec![FlowKind::Joining]);
+                self.publish(|state| state.unfinished_may_exist = true);
                 return Ok(false);
             }
-            Resumed::Recover(_) => {
+            Resumed::Recover(recovering) => {
                 self.off(vec![FlowKind::Recovering]);
+                let may_exist = recovering.may_be_added();
+                self.publish(|state| state.unfinished_may_exist = may_exist);
                 return Ok(false);
             }
             Resumed::Running => return Err(FlowError::InProgress.into()),
@@ -197,8 +296,11 @@ impl Runner {
             .space_ids()
             .next()
             .ok_or_else(|| Fault::stop(StoppedReason::BadData, "the account has no space"))?;
-        let engine = Engine::of(host.clone(), space_id, self.config.device_name.clone())?;
+        let name = self.view.names.get(&member.device_id).cloned();
+        let name = name.unwrap_or_else(|| self.own_name());
+        let engine = Engine::of(host.clone(), space_id, name)?;
         self.account = Some(Account {
+            server: origin.as_str().to_owned(),
             host,
             member,
             replica,
@@ -227,10 +329,14 @@ impl Runner {
         }
         self.open_gate();
         let status = self.revoked.clone().map_or(Status::Off, Status::Revoked);
+        self.view = Default::default();
         self.publish(|state| {
-            state.status = status;
-            state.unfinished = unfinished;
-            state.space_full = false;
+            *state = SyncState {
+                status,
+                last_sync: state.last_sync,
+                unfinished,
+                ..SyncState::default()
+            };
         });
     }
 
@@ -241,24 +347,39 @@ impl Runner {
         };
         let mut waiting = Vec::new();
 
-        // Before the rotation, which a revocation leaves due.
-        if let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())?
-            && let Some(account) = &mut self.account
-        {
+        // Before the rotation, which a revocation leaves due. One decision can
+        // name several devices: the end of each saves the next.
+        let mut failed = None;
+        while let revoke::Pending::Revocation(mut revoking) = revoke::resumed(host.clone())? {
+            let Some(account) = &mut self.account else {
+                break;
+            };
             match revoking.run(&mut account.replica, &mut account.session) {
-                Ok(_) => {}
+                Ok(_) => {
+                    self.tell_saved_notices();
+                    // At once: what follows may fail before a round runs.
+                    self.tell_view(false);
+                }
                 // One the server refuses keeps no round back.
                 Err(error)
                     if waits_for_the_person(&error)
                         || matches!(error, FlowError::Api(ApiError::Refused(_))) =>
                 {
                     waiting.push(FlowKind::Revocation);
+                    break;
                 }
-                Err(error) => return Err(error.into()),
+                // The rotation that a device before it left due goes first.
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
             }
         }
         if let Some(rotating) = rotate::resumed(host.clone())? {
             waiting.extend(self.run_rotation(rotating)?);
+        }
+        if let Some(error) = failed {
+            return Err(error.into());
         }
         // What waits here is run again later.
         self.schedule
@@ -266,10 +387,19 @@ impl Runner {
         if matches!(change::resumed(host.clone())?, change::Pending::Change(_)) {
             waiting.push(FlowKind::ChangingWords);
         }
-        if host.saved()?.approval().is_some() {
+        let approval = host
+            .saved()?
+            .approval()
+            .map(|(_, device)| device)
+            .filter(|_| !self.approving());
+        if approval.is_some() {
             waiting.push(FlowKind::Approval);
         }
-        self.publish(|state| state.unfinished = waiting);
+        self.publish(|state| {
+            state.unfinished = waiting;
+            state.unfinished_approval = approval;
+            state.unfinished_may_exist = false;
+        });
 
         Ok(())
     }
@@ -313,6 +443,7 @@ impl Runner {
     }
 
     fn round(&mut self) -> Result<(), Fault> {
+        self.read_names_first();
         let Some(tracking) = &self.tracking else {
             return Ok(());
         };
@@ -343,9 +474,11 @@ impl Runner {
             };
         let moved = account.head() > head || !round.changed.is_empty();
         let (left, full) = (round.left, round.space_full);
+        self.view.waiting.clone_from(&round.waiting);
         let (unreadable, withheld) = (round.choice_unreadable, round.choice_withheld);
         // Before anything else can fail: what it changed is not told again.
         self.tell_round(round);
+        self.tell_view(error.is_none());
         if let Some(error) = error {
             return Err(error.into());
         }
@@ -369,6 +502,12 @@ impl Runner {
             });
         }
 
+        // The round pulled the chain and verified it.
+        self.drop_settled_notices();
+        // The head was reached.
+        if !left {
+            self.write_name();
+        }
         self.schedule.ran(self.clock.now(), left, progressed);
         self.audited = None;
         self.open_gate();

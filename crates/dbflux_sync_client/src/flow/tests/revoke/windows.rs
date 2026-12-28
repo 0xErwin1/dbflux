@@ -91,10 +91,12 @@ fn a_decision_after_the_account_was_forgotten_saves_nothing() {
         .finish(&laptop.copy)
         .unwrap();
 
+    let before = laptop.host(&world).saved().unwrap();
+
     let error = asking.revoke(true).map(drop).unwrap_err();
 
     assert_eq!(error, FlowError::NotMember);
-    assert_eq!(laptop.host(&world).saved().unwrap(), Saved::default());
+    assert_eq!(laptop.host(&world).saved().unwrap(), before);
 }
 
 #[test]
@@ -123,10 +125,12 @@ fn a_change_closed_after_forgetting_leaves_no_rotation() {
         .finish(&laptop.copy)
         .unwrap();
 
+    let before = laptop.host(&world).saved().unwrap();
+
     let error = changing.close().unwrap_err();
 
     assert_eq!(error, FlowError::NotMember);
-    assert_eq!(laptop.host(&world).saved().unwrap(), Saved::default());
+    assert_eq!(laptop.host(&world).saved().unwrap(), before);
     let other = World::empty();
     create(&other, &laptop);
     turn_off(

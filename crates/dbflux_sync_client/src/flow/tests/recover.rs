@@ -757,3 +757,21 @@ fn a_resumed_recovery_given_other_words_can_start_over() {
         .unwrap();
     assert_eq!(new.keyring.names().len(), 1);
 }
+
+#[test]
+fn a_cut_recovery_says_whether_the_device_may_be_added() {
+    let (world, _, words) = account();
+    let new = Machine::default();
+    let mut flow = begin(&world, &new, &words).unwrap();
+    assert!(!flow.may_be_added());
+
+    // The challenge, the login and two pages of the chain come first.
+    world.cut_after(4, false);
+    flow.run(&new.copy).map(|_| ()).unwrap_err();
+    drop(flow);
+
+    let Resumed::Recover(flow) = resume(new.host(&world), &new.copy).unwrap() else {
+        panic!("expected a recovery to resume");
+    };
+    assert!(flow.may_be_added());
+}

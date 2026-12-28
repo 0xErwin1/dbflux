@@ -174,6 +174,36 @@ impl Runner {
         }
     }
 
+    /// Takes back what was told and is not among `saved` any more.
+    pub(super) fn tell_dropped_notices(&mut self, saved: &[dbflux_sync_client::Notice]) {
+        let dropped: Vec<_> = self
+            .told
+            .account
+            .iter()
+            .filter(|held| !saved.contains(held))
+            .cloned()
+            .collect();
+        if !dropped.is_empty() {
+            self.told.account.retain(|held| saved.contains(held));
+            (self.config.events)(SyncEvent::AccountNoticesDropped(dropped));
+        }
+    }
+
+    /// Takes back the notices that the chain of the last pull settles.
+    pub(super) fn drop_settled_notices(&mut self) {
+        let Some(account) = &self.account else {
+            return;
+        };
+        match account.host.drop_settled_notices(&account.replica) {
+            Ok(dropped) if !dropped.is_empty() => {
+                self.told.account.retain(|held| !dropped.contains(held));
+                (self.config.events)(SyncEvent::AccountNoticesDropped(dropped));
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("sync: what there is to tell could not be updated: {error}"),
+        }
+    }
+
     /// Ends a thread that was asked to: nothing keeps synced items in step
     /// from now on.
     pub(in crate::sync::worker) fn ended(&mut self) {
@@ -199,7 +229,13 @@ impl Runner {
 
 /// The revocation a notice of the client is about, if it is about one.
 fn revocation(notice: &dbflux_sync_client::Notice) -> Option<Revocation> {
-    let dbflux_sync_client::Notice::Revoked { by, deleted, .. } = notice else {
+    let dbflux_sync_client::Notice::Revoked {
+        by,
+        by_name,
+        deleted,
+        ..
+    } = notice
+    else {
         return None;
     };
     let deleted = SyncCollection::ALL
@@ -214,6 +250,9 @@ fn revocation(notice: &dbflux_sync_client::Notice) -> Option<Revocation> {
 
     Some(Revocation {
         by: by.clone(),
+        by_name: by_name
+            .as_ref()
+            .map(|stored| stored.name().as_str().to_owned()),
         deleted,
     })
 }

@@ -25,6 +25,8 @@ pub(super) enum Wake {
     Poll,
     /// Look whether another process wrote, while sync is off here.
     Look,
+    /// Ask whether the other device answered the join.
+    Join,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,6 +43,8 @@ pub(super) struct Schedule {
     poll: Option<Instant>,
     writes: Option<Writes>,
     look: Option<Instant>,
+    /// The next poll of a join, which only its flow sets and clears.
+    join: Option<Instant>,
     /// When a flow that waits is run again.
     again: Option<Instant>,
     waits: u32,
@@ -58,6 +62,24 @@ impl Schedule {
 
     /// What to do next and when. A round comes before a check due with it.
     pub(super) fn next(&self) -> Option<(Instant, Wake)> {
+        let rounds = self.next_of_rounds();
+        match (self.join, rounds) {
+            (Some(join), Some((at, _))) if at < join => rounds,
+            (Some(join), _) => Some((join, Wake::Join)),
+            (None, _) => rounds,
+        }
+    }
+
+    pub(super) fn poll_join(&mut self, at: Option<Instant>) {
+        self.join = at;
+    }
+
+    /// The person waits: a poll that is due goes before rounds that are.
+    pub(super) fn join_is_due(&self, now: Instant) -> bool {
+        self.join.is_some_and(|join| join <= now)
+    }
+
+    fn next_of_rounds(&self) -> Option<(Instant, Wake)> {
         let written = self.writes.map(|writes| writes.due);
         // Only between rounds that end well: a failure has its own wait.
         let again = self.again.filter(|_| self.poll.is_some());

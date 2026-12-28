@@ -122,7 +122,7 @@ fn turning_off_and_forgetting_the_account_forget_the_server() {
         leaving.unwrap().finish(&machine.copy).unwrap();
 
         let (_other, host) = elsewhere(&machine);
-        assert_eq!(host.saved(), Ok(Saved::default()), "orderly {orderly}");
+        assert_eq!(forgotten(&host), Saved::default(), "orderly {orderly}");
     }
 }
 

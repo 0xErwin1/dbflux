@@ -17,6 +17,7 @@ dbflux_telemetry = { workspace = true, optional = true }
 dbflux_storage.workspace = true
 dbflux_sync = { path = "../dbflux_sync" }
 dbflux_sync_client.workspace = true
+dbflux_sync_crypto.workspace = true
 dbflux_sync_protocol.workspace = true
 dbflux_ssh.workspace = true
 dbflux_machine_link = { path = "../dbflux_machine_link" }

@@ -1,6 +1,8 @@
 //! The choice of which kinds are synced, and the record that holds it for the
 //! account.
 
+use std::fmt;
+
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
@@ -24,6 +26,24 @@ pub enum KindChoice {
     Disable {
         collection: SyncCollection,
     },
+}
+
+/// A saved query that is to take another name, if it still has `from`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct QueryRename {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// The names are text of the person, so they are not printed.
+impl fmt::Debug for QueryRename {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("QueryRename")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The record that holds the choice of kinds, as last synced.
@@ -74,6 +94,20 @@ impl ChangeTracking {
         choices: &[KindChoice],
         preferences: Option<PreferencesState>,
     ) -> Result<(), StorageError> {
+        self.choose_renaming(space_id, choices, preferences, &[])
+    }
+
+    /// [`Self::choose`], which in the same transaction renames saved queries
+    /// once the choices are made, so that a kind they turn on records each
+    /// rename as a local change. One that is gone or has another name than
+    /// `from` is left as it is.
+    pub fn choose_renaming(
+        &self,
+        space_id: &str,
+        choices: &[KindChoice],
+        preferences: Option<PreferencesState>,
+        renames: &[QueryRename],
+    ) -> Result<(), StorageError> {
         self.change_kinds(|conn| {
             if is_on(conn)? {
                 require_space(conn, space_id)?;
@@ -102,6 +136,13 @@ impl ChangeTracking {
                     }
                     KindChoice::Disable { collection } => disable(conn, collection)?,
                 }
+            }
+
+            for rename in renames {
+                conn.execute(
+                    "UPDATE st_saved_queries SET name = ?3 WHERE id = ?1 AND name = ?2",
+                    params![rename.id, rename.from, rename.to],
+                )?;
             }
 
             match &preferences {

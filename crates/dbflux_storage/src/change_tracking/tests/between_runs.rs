@@ -962,3 +962,231 @@ fn only_what_others_write_changes_the_number_of_the_database() {
     assert_ne!(after, start);
     assert_eq!(number(), after);
 }
+
+fn renaming(id: &str, from: &str, to: &str) -> QueryRename {
+    QueryRename {
+        id: id.into(),
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+fn query_names(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .tracking
+        .rows(QUERY)
+        .expect("rows")
+        .into_iter()
+        .filter_map(|record| match record.content {
+            RecordContent::SavedSqlQuery(query) => Some(query.name),
+            RecordContent::Snippet(_) => None,
+        })
+        .collect()
+}
+
+/// While the gate of the interface is closed too, as the engine writes.
+#[test]
+fn a_choice_renames_what_still_has_the_name_and_records_it() {
+    let fixture = Fixture::new();
+    let kept = fixture.query();
+    let renamed = fixture.query();
+    fixture.runtime.sync_gate().set(GateState::Closed {
+        reason: crate::sync_gate::GateReason::Offline,
+        open_kinds: Vec::new(),
+    });
+
+    fixture
+        .tracking
+        .choose_renaming(
+            "space-a",
+            &[KindChoice::Enable {
+                collection: QUERY,
+                generation: 0,
+            }],
+            None,
+            &[
+                renaming(&renamed.id, "name", "name (desk)"),
+                renaming(&kept.id, "another", "another (desk)"),
+                renaming("gone", "name", "name (desk)"),
+            ],
+        )
+        .expect("choose");
+
+    let mut names = query_names(&fixture);
+    names.sort();
+    assert_eq!(names, ["name", "name (desk)"]);
+    let pending: Vec<String> = fixture
+        .pending()
+        .into_iter()
+        .map(|change| change.record_id)
+        .collect();
+    assert!(pending.contains(&renamed.id), "{pending:?}");
+}
+
+#[test]
+fn a_rename_that_fails_leaves_the_names_and_the_kinds_as_they_were() {
+    let fixture = Fixture::new();
+    let query = fixture.query();
+    fixture.sql(
+        "CREATE TRIGGER refuses BEFORE UPDATE OF name ON st_saved_queries
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+
+    let written = fixture.tracking.choose_renaming(
+        "space-a",
+        &[KindChoice::Enable {
+            collection: QUERY,
+            generation: 0,
+        }],
+        None,
+        &[renaming(&query.id, "name", "name (desk)")],
+    );
+
+    assert!(written.is_err());
+    assert_eq!(query_names(&fixture), ["name"]);
+    assert_eq!(generations(&fixture), []);
+}
+
+#[test]
+fn a_rename_prints_no_name() {
+    let printed = format!("{:?}", renaming("q1", "salaries", "salaries (desk)"));
+
+    assert!(!printed.contains("salaries"), "{printed}");
+    assert!(printed.contains("q1"), "{printed}");
+}
+
+/// What the database and its log hold on disk.
+fn on_disk(path: &std::path::Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(path).expect("database");
+    let mut log = path.to_path_buf().into_os_string();
+    log.push("-wal");
+    bytes.extend(std::fs::read(log).unwrap_or_default());
+    bytes
+}
+
+fn found(bytes: &[u8], what: &str) -> usize {
+    bytes
+        .windows(what.len())
+        .filter(|at| *at == what.as_bytes())
+        .count()
+}
+
+fn delete_queries(fixture: &Fixture, ids: Vec<String>) {
+    fixture
+        .tracking
+        .apply(&RemoteBatch {
+            space_id: "space-a".into(),
+            operations: ids
+                .into_iter()
+                .map(|id| RemoteOp::Delete {
+                    collection: QUERY,
+                    id,
+                    version: 2,
+                })
+                .collect(),
+            resolved: fixture.pending(),
+            ..RemoteBatch::default()
+        })
+        .expect("deleted");
+}
+
+/// Rows of different sizes, inserted out of order, some kept: a delete alone
+/// leaves copies of them inside pages.
+#[test]
+fn what_is_erased_is_left_nowhere_in_the_database_files() {
+    for (total, kept, edited) in [
+        (400_usize, 80_usize, false),
+        (400, 80, true),
+        (400, 0, false),
+        (400, 1, false),
+        (100, 1, false),
+        (40, 1, false),
+        (40, 8, false),
+    ] {
+        let fixture = Fixture::enabled();
+        let id = |n: usize| {
+            let kind = if n < kept { "keep" } else { "gone" };
+            format!("{:04}-{n}-{kind}", (n * 193) % total)
+        };
+        for n in 0..total {
+            let kind = if n < kept { "keep" } else { "gone" };
+            let pad = "x".repeat((n * 37) % 700);
+            fixture.sql(&format!(
+                "INSERT INTO st_saved_queries (id, name, sql) VALUES ('{}', 'n', 'zq-{kind}-old-{pad}')",
+                id(n)
+            ));
+        }
+        if edited {
+            fixture.sql("UPDATE st_saved_queries SET sql = replace(sql, '-old-', '-new-longer-')");
+            fixture.sql("UPDATE st_saved_queries SET sql = substr(sql, 1, 25)");
+        }
+        fixture.settle();
+        delete_queries(&fixture, (kept..total).map(id).collect());
+
+        fixture.tracking.erase_free_space().expect("erased");
+
+        let left = found(&on_disk(fixture.runtime.dbflux_db_path()), "zq-gone");
+        assert_eq!(left, 0, "{total} rows, {kept} kept, edited {edited}");
+    }
+}
+
+/// An earlier version of a row is in free space before anything is wiped.
+#[test]
+fn what_was_edited_away_is_erased_too() {
+    let fixture = Fixture::enabled();
+    fixture.sql("INSERT INTO st_saved_queries (id, name, sql) VALUES ('a', 'n', 'keep')");
+    fixture.sql(
+        "INSERT INTO st_saved_queries (id, name, sql) VALUES ('b', 'n', 'zq-first-version of it')",
+    );
+    fixture.sql("UPDATE st_saved_queries SET sql = 'short' WHERE id = 'b'");
+    fixture.settle();
+    delete_queries(&fixture, vec!["b".into()]);
+
+    fixture.tracking.erase_free_space().expect("erased");
+
+    let bytes = on_disk(fixture.runtime.dbflux_db_path());
+    assert_eq!(found(&bytes, "zq-first-version"), 0);
+}
+
+#[test]
+fn a_reader_fails_the_erasing_quickly_and_it_can_be_tried_again() {
+    let fixture = Fixture::enabled();
+    fixture.sql(
+        "INSERT INTO st_saved_queries (id, name, sql) VALUES ('a', 'n', 'keep'), ('b', 'n', 'zq-gone')",
+    );
+    fixture.settle();
+    let reader = fixture.runtime.change_tracking().expect("reader");
+    reader.hold_read().expect("held");
+    delete_queries(&fixture, vec!["b".into()]);
+    let busy_timeout = || {
+        fixture
+            .tracking
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .expect("pragma")
+    };
+    let before = busy_timeout();
+    let started = std::time::Instant::now();
+
+    let erased = fixture.tracking.erase_free_space();
+
+    assert!(erased.is_err());
+    // The write lock is not held for the wait of other writes.
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(busy_timeout(), before);
+    drop(reader);
+    fixture.tracking.erase_free_space().expect("erased");
+    let bytes = on_disk(fixture.runtime.dbflux_db_path());
+    assert_eq!(found(&bytes, "zq-gone"), 0);
+}
+
+#[test]
+fn the_space_is_told_while_tracking_is_on() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.tracking.space_id().expect("space"), None);
+
+    fixture.enable("space-a").expect("enable");
+
+    let space = fixture.tracking.space_id().expect("space");
+    assert_eq!(space.as_deref(), Some("space-a"));
+}

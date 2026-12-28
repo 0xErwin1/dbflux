@@ -6,7 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dbflux_storage::{ChangeTracking, SyncCollection, error::StorageError};
+use dbflux_storage::{
+    ChangeTracking, SyncCollection, change_tracking::QueryRename, error::StorageError,
+};
 use dbflux_sync_client::{CopyStore, Replica, Session};
 use dbflux_sync_protocol::SpaceId;
 
@@ -53,7 +55,8 @@ pub enum KindState {
 }
 
 /// What a first sync of the kinds that wait would do. A promise of kind and not
-/// of number: accepting plans everything again.
+/// of number: accepting plans everything again, but for the renames of queries,
+/// which are those listed here.
 #[derive(Debug, Default)]
 pub struct Preview {
     /// One entry for each kind that waits. Accepting takes these, so a caller
@@ -68,6 +71,9 @@ pub struct Preview {
     pub unreadable: Vec<Notice>,
     /// Of the account it was made for, which [`Engine::accept`] requires.
     space_id: Option<SpaceId>,
+    /// The queries of this device that accepting renames, each a row of
+    /// [`Preview::differences`] too.
+    renames: Vec<QueryRename>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,17 +87,23 @@ pub struct KindPreview {
 /// What a first sync would not simply add. Its names and prefixes are content.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Difference {
-    /// One record, changed on both sides: both are kept.
+    /// One record changed on both sides, or two queries with one name: both are
+    /// kept.
     Both {
         collection: SyncCollection,
         here: String,
         account: String,
+        /// What the one of this device will be called.
+        here_becomes: String,
     },
     /// Two snippets with one prefix: `renamed` gets `to`, and `kept` is the one
     /// that has `from` afterwards.
     Prefix {
         kept: Option<String>,
         renamed: String,
+        /// Whether `renamed` is the copy of this device, and not the snippet of
+        /// the account.
+        renamed_here: bool,
         from: String,
         to: String,
     },

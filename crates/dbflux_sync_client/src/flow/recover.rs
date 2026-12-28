@@ -135,6 +135,14 @@ impl Recovering {
         }
     }
 
+    /// Whether this device may be in the account although the recovery did not
+    /// end: it is revoked from another one then.
+    pub fn may_be_added(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|record| record.entry.is_some())
+    }
+
     #[cfg(test)]
     pub(crate) fn holds_phrase(&self) -> bool {
         self.phrase.is_some()

@@ -186,7 +186,9 @@ pub fn close(host: &Host) -> Result<Option<DeviceId>, FlowError> {
 /// The person did not decide to revoke `device` meanwhile.
 fn not_revoking(saved: &Saved, device: &DeviceEntry) -> Result<(), FlowError> {
     match &saved.revocation {
-        Some(held) if held.target == device.device_id => Err(FlowError::RevocationPending),
+        Some(held) if held.target == device.device_id || held.then.contains(&device.device_id) => {
+            Err(FlowError::RevocationPending)
+        }
         _ => Ok(()),
     }
 }

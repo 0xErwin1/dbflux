@@ -5,10 +5,24 @@
 // The doubles implement traits whose methods return a `Result`.
 #![allow(clippy::unwrap_in_result)]
 
+mod afterwards;
+mod approving;
+mod changing;
+mod create;
 mod failures;
+mod first_sync;
 mod flows;
+mod interrupted;
+mod joining;
+mod kinds;
+mod naming;
+mod recovering;
+mod redaction;
+mod refusals;
+mod revoking;
 mod rounds;
 mod stop;
+mod turning_off;
 
 use std::{
     collections::BTreeMap,
@@ -38,7 +52,63 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::{DeviceId, DeviceName, DeviceSystem};
 use zeroize::Zeroizing;
 
-use super::{Request, Status, SyncEvent, SyncState, Worker, WorkerConfig};
+use super::{
+    Answer, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent, SyncState, Worker,
+    WorkerConfig,
+};
+
+pub(super) const INVITE: &str = "DBF-7Q2M-XKLD";
+pub(super) const EMAIL: &str = "bo@example.com";
+
+/// What was told since a request was sent, once nothing is due.
+pub(super) struct Told {
+    pub(super) id: RequestId,
+    pub(super) events: Vec<SyncEvent>,
+}
+
+impl Told {
+    /// The one answer of the request.
+    pub(super) fn answer(&self) -> Answer {
+        let answers: Vec<&Answer> = self
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                SyncEvent::Answer(id, answer) if *id == self.id => Some(answer),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers.len(), 1, "one answer: {:?}", self.events);
+
+        answers[0].clone()
+    }
+
+    /// The steps told of `flow`, in order.
+    pub(super) fn steps(&self, flow: RequestId) -> Vec<FlowStep> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                SyncEvent::Flow(id, step) if *id == flow => Some(step.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last step told of `flow`.
+    pub(super) fn step(&self, flow: RequestId) -> FlowStep {
+        self.steps(flow).pop().expect("a step")
+    }
+
+    pub(super) fn closed(&self, flow: RequestId) -> bool {
+        matches!(self.steps(flow).last(), Some(FlowStep::Closed))
+    }
+}
+
+pub(super) fn words_at(words: &Secret, positions: [usize; 3]) -> [Secret; 3] {
+    positions.map(|position| {
+        let word = words.expose().split_ascii_whitespace().nth(position - 1);
+        Secret::new(word.expect("word"))
+    })
+}
 
 pub(super) const QUERY: SyncCollection = SyncCollection::SavedSqlQuery;
 pub(super) const SNIPPET: SyncCollection = SyncCollection::Snippet;
@@ -232,6 +302,30 @@ impl Rig {
     pub(super) fn sync_now(&self) {
         self.worker().send(Request::SyncNow).expect("running");
         self.settle();
+    }
+
+    pub(super) fn ask(&self, request: Request) -> Told {
+        let id = self.worker().send(request).expect("running");
+        self.settle();
+
+        Told {
+            id,
+            events: self.events(),
+        }
+    }
+
+    pub(super) fn say(&self, flow: RequestId, step: Step) -> Told {
+        self.ask(Request::Step(flow, step))
+    }
+
+    pub(super) fn server(&self) -> String {
+        self.world.origin().as_str().to_owned()
+    }
+
+    /// Stops the worker as a cut does, and starts it again.
+    pub(super) fn restart(&mut self) {
+        self.stop();
+        self.start();
     }
 
     pub(super) fn state(&self) -> SyncState {

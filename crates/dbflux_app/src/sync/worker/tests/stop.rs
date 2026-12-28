@@ -5,6 +5,12 @@ use dbflux_storage::GateReason;
 use super::*;
 use crate::sync::worker::{StoppedReason, WorkerGone};
 
+/// A panic closes the queue, which settles it, before it is told as a crash.
+fn until_it_ended(worker: &Worker) {
+    let ended = worker.ended.recv_timeout(secs(60));
+    assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
+}
+
 struct Panics;
 
 impl EventSink for Panics {
@@ -53,6 +59,7 @@ fn a_panic_in_a_round_does_not_leave_the_gate_open() {
     rig.keyring.panic_from_now();
 
     rig.sync_now();
+    until_it_ended(rig.worker());
 
     assert_eq!(rig.status(), Status::Stopped(StoppedReason::Crashed));
     assert_eq!(rig.gate().closes(QUERY), Some(GateReason::Stopped));
@@ -114,6 +121,7 @@ fn a_crash_is_told_also_when_the_audit_log_panics() {
     rig.keyring.panic_from_now();
     worker.send(Request::SyncNow).expect("running");
     worker.settle();
+    until_it_ended(&worker);
 
     assert_eq!(
         worker.state().status,

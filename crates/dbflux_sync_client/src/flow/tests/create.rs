@@ -846,6 +846,7 @@ fn a_step_computed_from_a_state_that_changed_is_not_saved() {
         );
         host.begin(crate::flow::Enrolling::Joining {
             device_id: DeviceId::new(uuid::Uuid::new_v4()),
+            shown: false,
         })
         .unwrap();
     });
@@ -883,4 +884,18 @@ fn a_creation_that_lost_its_record_does_not_make_a_member() {
 
     assert_eq!(error, FlowError::InProgress);
     assert!(machine.host(&world).saved().unwrap().member().is_none());
+}
+
+#[test]
+fn a_cut_creation_says_whether_the_account_may_exist() {
+    let world = World::empty();
+    let machine = Machine::default();
+    let (mut creating, _) = confirmed(machine.host(&world)).unwrap();
+    assert!(!creating.may_exist());
+
+    world.cut_after(0, true);
+    creating.run(&machine.copy).map(drop).unwrap_err();
+    drop(creating);
+
+    assert!(resumed_create(&world, &machine).may_exist());
 }

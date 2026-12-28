@@ -61,22 +61,23 @@ impl<S: CopyStore> Run<'_, S> {
         let mut targets = known(self.tracking, kind)?;
         let mut unread_later = false;
         let mut after: Option<String> = None;
-        let mut counted_already = Vec::new();
+        let mut settled = Vec::new();
 
         loop {
             let ids = self.tracking.unread(after.as_deref(), AT_ONCE)?;
             let Some(last) = ids.last() else {
-                self.forget_unread(counted_already)?;
+                self.forget_unread(settled)?;
                 return Ok((targets, unread_later));
             };
             after = Some(last.clone());
-            let ids: Vec<RecordId> = ids
+            let (names, ids): (Vec<RecordId>, Vec<RecordId>) = ids
                 .iter()
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
                 // The choice and the names are not records of a kind.
-                .filter(|id| Some(*id) != self.choice_id && !self.name_records.contains(id))
-                .collect();
+                .filter(|id| Some(*id) != self.choice_id)
+                .partition(|id| self.name_records.contains(id));
+            settled.extend(names.iter().map(RecordId::to_string));
             let (records, unread) =
                 again_for_keys(|| self.records.again(self.replica, self.session, &ids))?;
 
@@ -101,7 +102,7 @@ impl<S: CopyStore> Run<'_, S> {
                         .entry(header.local_id.as_str().to_string())
                         .or_insert(target);
                     if known.tracked {
-                        counted_already.push(record.record_id.to_string());
+                        settled.push(record.record_id.to_string());
                     }
                 }
             }
@@ -227,8 +228,9 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(later)
     }
 
-    /// Takes records off the unread ones that this device also keeps a state
-    /// of: the state says enough to delete them, and each is counted once.
+    /// Takes records off the unread ones that are not to be counted: names, and
+    /// those this device also keeps a state of, which says enough to delete
+    /// them.
     fn forget_unread(&mut self, record_ids: Vec<String>) -> Result<(), RoundError> {
         if record_ids.is_empty() {
             return Ok(());

@@ -42,7 +42,7 @@ use dbflux_sync_verify::IdentityChain;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FlowError, Host, LostKey, Member, Notice, Running,
+    FlowError, Host, LostKey, Member, Notice, Running, Saved,
     build::identity_entry,
     change::by_space,
     pull,
@@ -71,6 +71,26 @@ pub(crate) struct RevocationRecord {
     given_up: Vec<LostKey>,
     /// The seq of an entry that was sent and may still be stored.
     pub(crate) sent: Option<u64>,
+    /// Devices to revoke after the target, one at a time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) then: Vec<DeviceId>,
+    /// The devices of the account when the person was asked, and those told as
+    /// added since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    known: Vec<DeviceId>,
+}
+
+impl RevocationRecord {
+    fn new(target: DeviceId, wipe: bool, then: Vec<DeviceId>, known: Vec<DeviceId>) -> Self {
+        Self {
+            target,
+            wipe,
+            given_up: Vec::new(),
+            sent: None,
+            then,
+            known,
+        }
+    }
 }
 
 /// What a device leaves behind that revoking it does not undo.
@@ -99,6 +119,9 @@ pub struct Revoked {
     /// What the chain orders, which another device may have decided.
     pub wipe: bool,
     pub left: Left,
+    /// Active devices the target added after the person was asked, so that the
+    /// question did not show them.
+    pub added_since: Vec<DeviceId>,
     /// Keys that are not retired and this device cannot open. Also saved as a
     /// [`Notice::KeysNotOpened`].
     pub unopened: Vec<LostKey>,
@@ -111,6 +134,8 @@ pub struct Asking {
     member: Member,
     target: DeviceId,
     left: Left,
+    /// The devices that are active, as the question was made.
+    active: Vec<DeviceId>,
 }
 
 impl Asking {
@@ -121,19 +146,34 @@ impl Asking {
     /// The person decided. An approval of this device that is still saved is
     /// over.
     pub fn revoke(self, wipe: bool) -> Result<Revoking, FlowError> {
+        self.revoke_then(wipe, Vec::new())
+    }
+
+    /// As [`Asking::revoke`], and `then` are revoked after the target, one at a
+    /// time and with the same `wipe`. What is not an active device of the
+    /// account is dropped from `then`.
+    pub fn revoke_then(self, wipe: bool, then: Vec<DeviceId>) -> Result<Revoking, FlowError> {
+        let mut next = Vec::new();
+        for device in then {
+            if device != self.target
+                && device != self.member.device_id
+                && self.active.contains(&device)
+                && !next.contains(&device)
+            {
+                next.push(device);
+            }
+        }
         let running =
             Running::claim_revocation(self.member.device_id).ok_or(FlowError::RevocationPending)?;
-        let record = RevocationRecord {
-            target: self.target,
-            wipe,
-            given_up: Vec::new(),
-            sent: None,
-        };
+        let record = RevocationRecord::new(self.target, wipe, next, self.active);
         self.host.update_member(self.member, |saved| {
             if saved.revocation.is_some() {
                 return Err(FlowError::RevocationPending);
             }
-            saved.end_approval(|approval| approval.device.device_id == record.target);
+            saved.end_approval(|approval| {
+                let device = approval.device.device_id;
+                device == record.target || record.then.contains(&device)
+            });
             saved.revocation = Some(record.clone());
             Ok(())
         })?;
@@ -173,12 +213,17 @@ pub fn start<S: CopyStore>(
         return Err(FlowError::AlreadyRevoked);
     }
     let left = left_by(identity, target);
+    let active = identity
+        .active_devices()
+        .map(|device| device.device_id)
+        .collect();
 
     Ok(Asking {
         host,
         member,
         target,
         left,
+        active,
     })
 }
 
@@ -477,9 +522,46 @@ impl Revoking {
         };
         let seq = revocation.seq;
         let unopened = held_keys(replica, session, self.member.device_id, keys)?.lost;
+        let left = left_by(identity, target);
+        let added_since: Vec<DeviceId> = left
+            .added
+            .iter()
+            .copied()
+            .filter(|device| !self.record.known.contains(device))
+            .collect();
+        // Who set the words, not who was revoked: one change of them is told
+        // once, however many devices of a decision it descends from.
+        let setter = match identity.recovery_set_by() {
+            Some(Signer::Device { device_id }) if left.set_words => Some(device_id),
+            _ => None,
+        };
         self.host.update_member(self.member, |saved| {
-            saved.revocation.take_if(|held| held.target == target);
+            // The next device of the decision is saved with the end of this one.
+            if let Some(held) = saved.revocation.take_if(|held| held.target == target)
+                && let Some((next, rest)) = held.then.split_first()
+            {
+                // The next one does not tell again what this one tells.
+                let mut known = held.known;
+                known.extend(&added_since);
+                let record = RevocationRecord::new(*next, held.wipe, rest.to_vec(), known);
+                saved.revocation = Some(record);
+            }
             saved.rotation.get_or_insert_default().account(seq);
+            // With this save, so that no cut loses who was added.
+            for device_id in &added_since {
+                saved.tell(Notice::AddedMeanwhile {
+                    account_id: self.member.account_id,
+                    device_id: *device_id,
+                });
+            }
+            // Also when the question did not say so: the words may have been
+            // set since, and a cut leaves no question to look back at.
+            if let Some(device_id) = setter {
+                saved.tell(Notice::WordsSetByRevoked {
+                    account_id: self.member.account_id,
+                    device_id,
+                });
+            }
             if !unopened.is_empty() {
                 saved.tell(Notice::KeysNotOpened {
                     account_id: self.member.account_id,
@@ -493,7 +575,8 @@ impl Revoking {
         Ok(Some(Revoked {
             device_id: target,
             wipe: revocation.wipe,
-            left: left_by(identity, target),
+            left,
+            added_since,
             unopened,
         }))
     }
@@ -505,7 +588,7 @@ impl Revoking {
 
     /// Cancels the revocation, if it cannot happen any more without a new run:
     /// nothing that was sent may still be stored, or the chain is past its
-    /// place. `false` if it stays saved, also when another device revoked the
+    /// place. The devices that were to follow it are dropped in either case. `false` if it stays saved, also when another device revoked the
     /// target meanwhile: [`Revoking::run`] then ends it.
     ///
     /// The target stays a device of the account, so it is first given the keys
@@ -525,6 +608,12 @@ impl Revoking {
         };
         pull(replica, session)?;
         if !cancellable(replica, target)?(held.sent) {
+            if !held.then.is_empty() {
+                self.host.update_member(self.member, |saved| {
+                    drop_next(saved, target);
+                    Ok(())
+                })?;
+            }
             return Ok(false);
         }
         let keys = self.host.member_keys(self.member)?;
@@ -538,15 +627,23 @@ impl Revoking {
             saved
                 .revocation
                 .take_if(|held| held.target == target && over(held.sent));
-            stays = saved
-                .revocation
-                .as_ref()
-                .is_some_and(|held| held.target == target);
+            stays = drop_next(saved, target);
             Ok(())
         })?;
 
         Ok(!stays)
     }
+}
+
+/// Drops the devices that were to be revoked after `target`, which did not
+/// begin. `true` if its revocation is saved.
+fn drop_next(saved: &mut Saved, target: DeviceId) -> bool {
+    let held = saved
+        .revocation
+        .as_mut()
+        .filter(|held| held.target == target);
+
+    held.map(|held| held.then.clear()).is_some()
 }
 
 /// By the chain of `replica`: whether it does not revoke `target` and, for an

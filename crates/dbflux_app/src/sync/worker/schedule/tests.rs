@@ -19,6 +19,7 @@ fn next_run(schedule: &mut Schedule, from: Instant) -> Option<Instant> {
             (at, Wake::Run) => return Some(at),
             (at, Wake::Poll) => schedule.polled(at.max(from)),
             (at, Wake::Look) => schedule.looked(at.max(from)),
+            (_, Wake::Join) => schedule.poll_join(None),
         }
     }
 }
@@ -236,4 +237,22 @@ fn a_flow_that_waits_does_not_hurry_the_try_after_a_failure() {
     schedule.failed(now, Some(secs(600)));
 
     assert_eq!(schedule.next(), Some((now + secs(600), Wake::Run)));
+}
+
+#[test]
+fn a_join_poll_is_kept_through_a_halt_and_goes_before_due_rounds() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+    schedule.poll_join(Some(start + Duration::from_secs(2)));
+    schedule.halt();
+
+    assert_eq!(
+        schedule.next(),
+        Some((start + Duration::from_secs(2), Wake::Join))
+    );
+    assert!(!schedule.join_is_due(start));
+    schedule.asked(start);
+    assert!(schedule.join_is_due(start + Duration::from_secs(5)));
+    schedule.poll_join(None);
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
 }

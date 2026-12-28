@@ -25,13 +25,17 @@
 
 use std::collections::BTreeMap;
 
-use dbflux_sync_protocol::{CollectionName, DeviceId, IdentityOp, Signer};
+use dbflux_sync_protocol::{CollectionName, DeviceId, DeviceName, IdentityOp, Signer};
 use serde::{Deserialize, Serialize};
 
 use super::{
     FlowError, Host, LostKey, Member, Notice, Running, Saved, change::in_chain, wrap::wrap_missing,
 };
-use crate::{copy::CopyStore, replica::Replica, session::Session};
+use crate::{
+    copy::{CopyStore, Messages},
+    replica::Replica,
+    session::Session,
+};
 
 /// What is saved of other flows and is forgotten with the account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,9 +76,15 @@ pub struct Leaving {
     /// Keys this device cannot open, and so did not pass on.
     pub unopened: Vec<LostKey>,
     pub unfinished: Unfinished,
+    /// What the person is to be told once this device is gone: that it stays
+    /// listed, and what that leaves undone.
+    left_behind: Vec<Notice>,
     /// Who revoked this device and when, by the entry of the verified chain.
     /// The time is what its signer wrote. Only [`revoked`] gives it.
     pub revoked_by: Option<RevokedBy>,
+    /// What the application knows the device of [`Leaving::revoked_by`] to be
+    /// called. It is saved with the notice of the revocation.
+    pub revoked_by_name: Option<DeviceName>,
 }
 
 /// Passes the keys on. It changes nothing else, and after an error it is run
@@ -104,6 +114,13 @@ pub fn turn_off<S: CopyStore>(
     let unopened = wrap_missing(&host, replica, session)?;
     let identity = replica.identity().ok_or(FlowError::NotMember)?;
     let only_words_left = identity.active_devices().count() == 1;
+    // It passes keys on and revokes nothing, so the account still lists this
+    // device.
+    let listed = identity.revocation(&member.device_id).is_none();
+    let left_behind = listed.then_some(Notice::LeftListed {
+        account_id: member.account_id,
+        device_id: member.device_id,
+    });
 
     Ok(Leaving {
         host,
@@ -113,7 +130,9 @@ pub fn turn_off<S: CopyStore>(
         only_words_left,
         unopened,
         unfinished,
+        left_behind: left_behind.into_iter().collect(),
         revoked_by: None,
+        revoked_by_name: None,
     })
 }
 
@@ -123,17 +142,60 @@ pub fn forget(host: Host, copy: &impl CopyStore) -> Result<Leaving, FlowError> {
     let saved = host.saved()?;
     let member = saved.member.ok_or(FlowError::NotMember)?;
     let unfinished = Unfinished::of(&saved);
+    let messages = copy.load().ok();
+    let messages = messages.as_ref();
+    let revoked = |device| messages.is_some_and(|held| revokes(held, device));
 
     Ok(Leaving {
         host,
         member,
         wipe: false,
-        listed: listed(copy, member.device_id),
+        // What is read here is not verified, so it takes back a "listed" and
+        // never claims the opposite.
+        listed: messages
+            .is_some_and(|held| !revokes(held, member.device_id))
+            .then_some(true),
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
+        left_behind: left_behind(&saved, member, revoked),
         revoked_by: None,
+        revoked_by_name: None,
     })
+}
+
+/// What leaving without the server has to say afterwards. A device that the
+/// copy has as revoked is not named.
+fn left_behind(saved: &Saved, member: Member, revoked: impl Fn(DeviceId) -> bool) -> Vec<Notice> {
+    let account_id = member.account_id;
+    let mut notices = Vec::new();
+
+    // Also when the copy cannot be read: it is listed as far as anyone knows.
+    if !revoked(member.device_id) {
+        notices.push(Notice::LeftListed {
+            account_id,
+            device_id: member.device_id,
+        });
+    }
+    if let Some(record) = &saved.revocation {
+        let decided = std::iter::once(record.target).chain(record.then.iter().copied());
+        notices.extend(decided.filter(|device| !revoked(*device)).map(|device_id| {
+            Notice::RevocationLeft {
+                account_id,
+                device_id,
+            }
+        }));
+    }
+    if let Some((_, device_id)) = saved.approval()
+        && !revoked(device_id)
+    {
+        notices.push(Notice::ApprovalLeft {
+            account_id,
+            device_id,
+        });
+    }
+
+    notices
 }
 
 /// After a pull that gave [`Pulled::Revoked`](crate::Pulled::Revoked): the
@@ -166,21 +228,17 @@ pub fn revoked<S: CopyStore>(host: Host, replica: &Replica<S>) -> Result<Leaving
         only_words_left: false,
         unopened: Vec::new(),
         unfinished,
+        left_behind: Vec::new(),
         revoked_by,
+        revoked_by_name: None,
     })
 }
 
-/// Whether the copy still has this device in the list. What is read here is not
-/// verified, so it takes back a "listed" and never claims the opposite.
-fn listed(copy: &impl CopyStore, own: DeviceId) -> Option<bool> {
-    let Ok(messages) = copy.load() else {
-        return None;
-    };
-    let revoked = messages.identity.iter().any(|entry| {
-        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == own)
-    });
-
-    (!revoked).then_some(true)
+/// Whether the copy has the revocation of `device`.
+fn revokes(messages: &Messages, device: DeviceId) -> bool {
+    messages.identity.iter().any(|entry| {
+        matches!(&entry.op, IdentityOp::RevokeDevice { device_id, .. } if *device_id == device)
+    })
 }
 
 /// Takes back a [`Leaving::finish`] that did not end. `false` if the keys are
@@ -207,6 +265,8 @@ pub fn cancel(host: &Host) -> Result<bool, FlowError> {
             return Err(FlowError::NotMember);
         }
         saved.leaving = false;
+        let added = std::mem::take(&mut saved.told_leaving);
+        saved.notices.retain(|notice| !added.contains(notice));
         Ok(())
     })?;
 
@@ -247,10 +307,15 @@ impl Leaving {
                     *told = deleted;
                 }
             } else {
+                // Nothing else is left to say about this device.
+                saved
+                    .notices
+                    .retain(|notice| !notice.is_only_about(member.device_id));
                 saved.tell(Notice::Revoked {
                     account_id: member.account_id,
                     device_id: member.device_id,
                     by: self.revoked_by.clone(),
+                    by_name: self.revoked_by_name.clone().map(Into::into),
                     deleted,
                 });
             }
@@ -275,6 +340,13 @@ impl Leaving {
                 return Err(FlowError::LeavingChanged);
             }
             saved.leaving = true;
+            // With the first save of the leaving, so that no cut loses it.
+            for notice in &self.left_behind {
+                if !saved.notices.contains(notice) {
+                    saved.told_leaving.push(notice.clone());
+                }
+                saved.tell(notice.clone());
+            }
             Ok(())
         })?;
 

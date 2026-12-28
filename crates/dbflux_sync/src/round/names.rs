@@ -65,16 +65,54 @@ impl Engine {
         session: &mut Session,
     ) -> Result<BTreeMap<DeviceId, DeviceInfo>, RoundError> {
         let (_, ids) = find_records(&mut self.records, replica, session)?;
-        let wanted: Vec<(DeviceId, RecordId)> = ids.into_iter().collect();
+        self.name_ids = ids;
+
+        self.names_of_round(replica, session)
+    }
+
+    /// As [`Engine::device_names`], for the devices that the last round or call
+    /// found, from what `replica` pulled since: it asks the server nothing
+    /// while no name record changed.
+    pub fn names_of_round<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+    ) -> Result<BTreeMap<DeviceId, DeviceInfo>, RoundError> {
+        let wanted: Vec<(DeviceId, RecordId)> = self
+            .name_ids
+            .iter()
+            .map(|(device_id, record_id)| (*device_id, *record_id))
+            .collect();
         self.read_names(replica, session, &wanted)?;
 
         Ok(wanted
             .iter()
             .filter_map(|(device_id, record_id)| {
-                let info = self.names.get(record_id)?.info.clone()?;
-                Some((*device_id, info))
+                let seen = self.names.get(record_id)?;
+                // A request for another name may have pulled a newer version.
+                if seen.version != self.version_of(replica, *record_id) {
+                    return None;
+                }
+                Some((*device_id, seen.info.clone()?))
             })
             .collect())
+    }
+
+    /// Whether the account is known to give `device` no name: no record of it
+    /// was written, or the current one says none. `false` also while the
+    /// current one was not read, when a name that [`Engine::device_names`]
+    /// leaves out may well be there.
+    pub fn has_no_name<S: CopyStore>(&self, replica: &Replica<S>, device: DeviceId) -> bool {
+        let Some(&record_id) = self.name_ids.get(&device) else {
+            return false;
+        };
+        let version = self.version_of(replica, record_id);
+
+        version == 0
+            || self
+                .names
+                .get(&record_id)
+                .is_some_and(|seen| seen.version == version && seen.info.is_none())
     }
 
     fn write_name<S: CopyStore>(
@@ -87,20 +125,26 @@ impl Engine {
         let own = self.records.device_id();
         let (_, ids) = find_records(&mut self.records, replica, session)?;
         let record_id = *ids.get(&own).ok_or(FlowError::NotMember)?;
+        self.name_ids = ids;
         self.read_names(replica, session, &[(own, record_id)])?;
         let wanted = DeviceInfo {
             name: name.clone(),
             system,
         };
-        let seen = self.names.get(&record_id);
-        if seen.is_some_and(|seen| seen.info.as_ref() == Some(&wanted)) {
+        let base = self.version_of(replica, record_id);
+        let answered = self
+            .names
+            .get(&record_id)
+            .filter(|seen| seen.version == base);
+        // A record that the server did not answer is not known to differ.
+        if base > 0 && answered.is_none_or(|seen| seen.info.as_ref() == Some(&wanted)) {
             return Ok(());
         }
 
         let changes = [Change {
             header: header(DEVICE_INFO, &own.to_string())?,
             body: Some(wanted.encode()?),
-            base: self.version_of(replica, record_id),
+            base,
         }];
         let prepared = again_for_keys(|| self.records.prepare(replica, session, &changes))?;
         // What it refuses is for a later call, or is not to be written over.

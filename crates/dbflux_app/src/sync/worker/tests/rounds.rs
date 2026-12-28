@@ -1,3 +1,8 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use dbflux_storage::{GateReason, GateState};
 use dbflux_sync::Notice;
 use dbflux_sync_client::{flow::leave, test_support::account};
@@ -375,4 +380,48 @@ fn what_another_process_wrote_is_told_when_it_turned_sync_off() {
         .filter(|event| matches!(event, SyncEvent::ItemsChanged(_)))
         .count();
     assert_eq!(told, 1);
+}
+
+/// What a round that changes nothing costs, the period after period.
+#[test]
+fn ten_quiet_rounds_make_few_requests() {
+    let (rig, _peer, _) = up_to_date();
+    rig.sync_now();
+    rig.sync_now();
+    let before = rig.world.requests();
+
+    for _ in 0..10 {
+        rig.advance(secs(30));
+    }
+
+    // Six for each round, and one for when the devices were last seen, which
+    // falls due once in five minutes. Nothing for their names.
+    assert_eq!(rig.world.requests() - before, 61);
+}
+
+#[test]
+fn the_devices_are_asked_for_every_five_minutes_and_when_the_person_does_something() {
+    let (rig, _peer, _) = up_to_date();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    rig.world.before_each_request(move |request| {
+        if request.path == "/v1/devices" {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let since = || asked.swap(0, Ordering::SeqCst);
+
+    rig.sync_now();
+    assert_eq!(since(), 1);
+    for _ in 0..9 {
+        rig.advance(secs(30));
+    }
+    assert_eq!(since(), 0);
+    rig.advance(secs(30));
+    assert_eq!(since(), 1);
+    rig.ask(Request::SetKind {
+        kind: SNIPPET,
+        choice: crate::sync::worker::Choice::Off,
+    });
+    assert_eq!(since(), 1);
 }

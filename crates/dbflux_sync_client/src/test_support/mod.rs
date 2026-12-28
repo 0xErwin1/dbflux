@@ -18,6 +18,7 @@ mod http;
 mod keyring;
 mod machines;
 mod store;
+mod unopenable;
 
 pub(crate) use enrolling::{Enrolling, INVITE};
 pub use honest::World;

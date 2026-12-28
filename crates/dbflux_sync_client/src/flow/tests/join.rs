@@ -567,7 +567,7 @@ fn a_request_is_not_sent_without_the_keys_it_names() {
 
 fn joining_device(machine: &Machine) -> DeviceId {
     match crate::FlowStore::load(&*machine.flows).unwrap().enrolling {
-        Some(crate::flow::Enrolling::Joining { device_id }) => device_id,
+        Some(crate::flow::Enrolling::Joining { device_id, .. }) => device_id,
         other => panic!("{other:?}"),
     }
 }
@@ -759,4 +759,108 @@ fn a_first_pull_behind_the_reply_is_fetched_again() {
     finishing.run(&new.copy).unwrap();
 
     assert_eq!(new.open_all(&world), (3, 0));
+}
+
+/// The name typed for the device is saved with the flow and not printed, and a
+/// state written before it was saved still opens.
+#[test]
+fn a_saved_join_keeps_the_typed_name_until_it_ends() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    let name = || DeviceName::new("thinkpad").unwrap();
+    let mut request = start(
+        new.host(&world).with_device_name(name()),
+        name(),
+        DeviceSystem::Linux,
+        Instant::now(),
+        &new.copy,
+    )
+    .unwrap();
+    let saved = new.flows.load().unwrap();
+    assert_eq!(saved.device_name(), Some(&name()));
+    assert!(!format!("{saved:?}").contains("thinkpad"));
+
+    let mut before = serde_json::to_value(&saved).unwrap();
+    before.as_object_mut().unwrap().remove("device_name");
+    let before: Saved = serde_json::from_value(before).unwrap();
+    assert_eq!(before.device_name(), None);
+    assert_eq!(before.enrolment(), saved.enrolment());
+
+    request.send(Instant::now()).unwrap();
+    request.cancel(&new.copy).unwrap();
+    assert_eq!(new.flows.load().unwrap().device_name(), None);
+}
+
+#[test]
+fn a_request_that_was_sent_and_is_cancelled_says_that_it_may_have_been_added() {
+    let (world, ..) = account();
+    for sent in [false, true] {
+        let new = Machine::default();
+        let mut request = new_request(&world, &new, Instant::now());
+        if sent {
+            request.send(Instant::now()).unwrap();
+        }
+
+        let device_id = request.cancel(&new.copy).unwrap();
+
+        let told: Vec<crate::Notice> = sent
+            .then_some(crate::Notice::JoinDropped {
+                account_id: None,
+                device_id,
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(new.flows.load().unwrap().notices(), told, "{sent}");
+    }
+}
+
+/// A state saved before it said whether the code was shown: it may have been.
+#[test]
+fn a_saved_join_that_does_not_say_whether_its_code_was_shown_is_told_as_shown() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    drop(requesting(&world, &new));
+    let base = new.flows.load().unwrap();
+    let mut json = serde_json::to_value(&base).unwrap();
+    let joining = json["enrolling"]["Joining"].as_object_mut().unwrap();
+    assert!(joining.remove("shown").is_some());
+    let old: Saved = serde_json::from_value(json).unwrap();
+    new.flows.save(&base, &old).unwrap();
+
+    resume(new.host(&world), &new.copy).unwrap();
+
+    let notices = new.flows.load().unwrap().notices().to_vec();
+    assert!(
+        matches!(notices[..], [crate::Notice::JoinDropped { .. }]),
+        "{notices:?}"
+    );
+}
+
+/// The entry it writes to ask the keyring has one name, so that a keyring that
+/// does not take it away again holds one and not one for each time.
+#[test]
+fn the_keyring_is_asked_under_one_name() {
+    let (world, ..) = account();
+    let new = Machine::default();
+
+    for _ in 0..3 {
+        // Stored and read back, and then not deleted.
+        new.keyring.fail_after(2, Fault::Locked);
+        new.host(&world).check_keyring().unwrap_err();
+        new.keyring.heal();
+    }
+
+    assert_eq!(new.keyring.names().len(), 1, "{:?}", new.keyring.names());
+}
+
+#[test]
+fn a_keyring_that_gives_back_another_text_keeps_nothing_of_the_question() {
+    let (world, ..) = account();
+    let new = Machine::default();
+    new.keyring.fail_after(0, Fault::Garbles);
+
+    let refused = new.host(&world).check_keyring().unwrap_err();
+
+    assert!(matches!(refused, FlowError::KeyringNotKept), "{refused:?}");
+    assert_eq!(new.keyring.names(), Vec::<String>::new());
 }

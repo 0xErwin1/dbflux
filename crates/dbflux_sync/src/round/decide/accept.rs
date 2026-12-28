@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use dbflux_storage::{KindChoice, PreferencesState, SyncCollection};
+use dbflux_storage::{KindChoice, PreferencesState, SyncCollection, change_tracking::QueryRename};
 use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
@@ -70,8 +70,15 @@ impl<S: CopyStore> Run<'_, S> {
             None => None,
         };
 
+        // In the write that turns the kinds on, so that no query goes up under
+        // a name that the review said it would lose.
+        let renames: &[QueryRename] = if turned_on.contains(&SyncCollection::SavedSqlQuery) {
+            &preview.renames
+        } else {
+            &[]
+        };
         self.tracking
-            .choose(&self.space_id.to_string(), &choices, record)
+            .choose_renaming(&self.space_id.to_string(), &choices, record, renames)
             .map_err(|source| ChoiceError::NotTurnedOn {
                 backup: backup.to_path_buf(),
                 source: Box::new(source),
