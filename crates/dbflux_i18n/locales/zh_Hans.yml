@@ -5826,7 +5826,9 @@ settings:
     cancel: 取消
     mirror_label_fallback: 只读 — 由外部管理
     conflict_message: "此配置文件在您打开后已在磁盘上被修改（%{label}）。请先重新加载查看当前值再保存。"
+    save_refused: "未保存"
     partial_saved_message: "%{written_label} 已成功保存，但 %{conflicted_label} 在您打开表单后已在磁盘上被修改。请重新加载以刷新并重新应用您的更改。"
+    partial_save_failed: "%{written_label} 已保存，但 %{failed_label} 未保存：%{reason}"
     login_required_hint: 需要登录 — 点击 登录 加载下拉选项。
     session_expired_hint: 会话已过期 — 请重新登录以重新加载选项
     session_expired_click_hint: 会话已过期 — 点击 登录 刷新下拉选项。

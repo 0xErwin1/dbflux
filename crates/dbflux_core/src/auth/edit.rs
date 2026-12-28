@@ -81,6 +81,14 @@ pub enum AuthSaveOutcome {
         target: AuthEditTarget,
     },
 
+    /// The provider did not make the edit: the resource cannot be edited safely
+    /// as it is written, or could not be read or written. It is unchanged, and
+    /// reloading does not help.
+    Refused {
+        /// Names the resource and what the user has to change.
+        reason: String,
+    },
+
     /// An edit spanning two resources where one succeeded and the other
     /// conflicted. The successful write is NOT rolled back. The UI should
     /// surface which resource was written and which needs reload.
@@ -89,6 +97,9 @@ pub enum AuthSaveOutcome {
         written: AuthEditTarget,
         /// The resource whose section hash did not match the snapshot.
         conflicted: AuthEditTarget,
+        /// Why the second write was not made, when it was not a change on
+        /// disk.
+        reason: Option<String>,
     },
 }
 
@@ -160,10 +171,12 @@ mod tests {
                 id: "credentials".to_string(),
                 label: "path/to/secondary".to_string(),
             },
+            reason: None,
         };
         let AuthSaveOutcome::PartialSaved {
             written,
             conflicted,
+            ..
         } = outcome
         else {
             panic!("expected PartialSaved variant");
@@ -189,6 +202,7 @@ mod tests {
                     id: "credentials".to_string(),
                     label: "path/to/secondary".to_string(),
                 },
+                reason: None,
             },
         ];
 
