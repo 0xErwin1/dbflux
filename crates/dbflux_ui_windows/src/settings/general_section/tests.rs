@@ -1,5 +1,6 @@
 use super::super::appearance_section::{AccentEntry, AccentField, accent_entry_of};
 use super::{FontFamilyField, FontFamilyOption, GeneralFormRow, GeneralPage, GeneralSection};
+use dbflux_components::controls::{DropdownItem, DropdownSelectionChanged};
 use dbflux_core::AccentColor;
 use dbflux_core::{AppStyle, ScrollbarVisibility, ThemeSetting};
 use dbflux_storage::bootstrap::StorageRuntime;
@@ -458,12 +459,19 @@ fn error_toast_timeout_choices_round_trip_through_their_dropdown_index() {
 
 #[test]
 fn choosing_an_error_toast_timeout_marks_dirty_and_saves() {
-    with_general_section_saved(
-        |section, window, cx| {
+    with_general_section_phases(vec![
+        Box::new(|section, _window, cx| {
             assert_eq!(section.gen_settings.error_toast_auto_dismiss_secs, 0);
 
-            section.gen_settings.error_toast_auto_dismiss_secs =
-                GeneralSection::error_toast_timeout_for_index(2);
+            section.dropdown_error_toast_timeout.update(cx, |_, cx| {
+                cx.emit(DropdownSelectionChanged {
+                    index: 2,
+                    item: DropdownItem::new("30 seconds"),
+                });
+            });
+        }),
+        Box::new(|section, window, cx| {
+            assert_eq!(section.gen_settings.error_toast_auto_dismiss_secs, 30);
             assert_eq!(section.general_change_count(cx), 1);
 
             section.save_general_settings(window, cx);
@@ -476,8 +484,8 @@ fn choosing_an_error_toast_timeout_marks_dirty_and_saves() {
                     .error_toast_auto_dismiss_secs,
                 30
             );
-        },
-        |section, _window, cx| {
+        }),
+        Box::new(|section, _window, cx| {
             let stored = section
                 .app_state
                 .read(cx)
@@ -488,8 +496,8 @@ fn choosing_an_error_toast_timeout_marks_dirty_and_saves() {
                 .map(|settings| settings.error_toast_auto_dismiss_secs);
             assert_eq!(stored, Some(30));
             assert!(!section.has_unsaved_general_changes(cx));
-        },
-    );
+        }),
+    ]);
 }
 
 #[test]

@@ -99,8 +99,9 @@ va.
 Los avisos de error no siguen **Duración de los avisos**. Permanecen hasta que
 los descartes, salvo que **Duración de los avisos de error** fije un tiempo, que
 también cierra los que tienen botones como **Copiar**; los que tienen una barra
-de progreso permanecen. Un error que no quedó registrado en el registro de
-auditoría no se puede volver a leer una vez cerrado su aviso.
+de progreso permanecen. La mayoría de los errores quedan en el registro
+de auditoría o en el centro de notificaciones; uno que no esté en ninguno de los
+dos no se puede volver a leer una vez cerrado su aviso.
 
 Los avisos se apilan en la esquina superior derecha del área de documentos. Se
 muestran como máximo cuatro a la vez; los más antiguos se pliegan en una entrada

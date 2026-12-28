@@ -466,8 +466,8 @@ struct StoredToast {
     progress: Option<f32>,
     actions: Vec<ToastAction>,
     details_collapsible: bool,
-    /// Auto-dismiss delay this toast was stored with; `None` keeps it until
-    /// the user dismisses it.
+    /// How long the timer armed last runs, which after a hover is the time
+    /// that was left; `None` keeps the toast until the user dismisses it.
     delay: Option<Duration>,
     /// Time left on the timer while the pointer holds it, or `None` while the
     /// timer runs or the toast is persistent.
@@ -697,6 +697,7 @@ impl ToastHost {
 
         toast.timer_generation = toast.timer_generation.wrapping_add(1);
         let generation = toast.timer_generation;
+        toast.delay = Some(delay);
         toast.timer_armed_at = Some(Instant::now());
         toast.paused_remaining = None;
 
@@ -1326,7 +1327,7 @@ mod action_tests {
 #[cfg(test)]
 mod auto_dismiss_tests {
     use gpui::{AppContext as _, Entity, TestAppContext};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::{
         BUCKET_CAPACITY, Toast, ToastAction, ToastAutoDismiss, ToastHost, VISIBLE_TOAST_LIMIT,
@@ -1523,6 +1524,34 @@ mod auto_dismiss_tests {
             Some(Duration::from_secs(16)),
             "the error delay does not reach a warning"
         );
+    }
+
+    /// Each hover keeps the time that is left, not the one the toast started
+    /// with, so hovering again and again does not extend it.
+    #[gpui::test]
+    fn a_second_hover_keeps_the_time_left_after_the_first(cx: &mut TestAppContext) {
+        let host = new_host(cx);
+        let run_for = |host: &mut ToastHost, secs| {
+            host.toasts[0].timer_armed_at = Instant::now().checked_sub(Duration::from_secs(secs));
+        };
+
+        host.update(cx, |host, cx| {
+            host.set_error_auto_dismiss(ToastAutoDismiss::from_secs(60));
+            host.push_rich(Toast::error("boom"), cx);
+
+            run_for(host, 40);
+            host.pause_timer(1, cx);
+            host.resume_timer(1, cx);
+
+            run_for(host, 10);
+            host.pause_timer(1, cx);
+
+            let left = host.toasts[0].paused_remaining.expect("a held timer");
+            assert!(
+                left <= Duration::from_secs(10),
+                "50 of 60 seconds ran, but {left:?} are left"
+            );
+        });
     }
 
     #[gpui::test]
