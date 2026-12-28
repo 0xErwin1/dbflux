@@ -5,7 +5,6 @@
 //! reaches a network or a real `~/.aws`.
 
 use std::net::TcpListener;
-use std::process::Command;
 use std::time::Duration;
 
 use dbflux_core::auth::aws_profile_uuid;
@@ -410,6 +409,17 @@ async fn removing_the_connection_ends_its_tunnel() {
     assert_gone(&cli.groups()).await;
 }
 
+/// Kills a tunnel this test started and waits for it to be gone.
+async fn kill_tunnel(group: i32) {
+    // Not `kill -9 -- -group`: the `sh` of Debian and Ubuntu refuses the `--`.
+    let killed = std::process::Command::new("sh")
+        .args(["-c", &format!("kill -9 -{group}")])
+        .status()
+        .expect("kill the tunnel");
+    assert!(killed.success());
+    assert_gone(&[group]).await;
+}
+
 #[tokio::test]
 async fn a_tunnel_that_dies_is_reported_and_the_next_use_opens_another() {
     let Some(home) = isolated(SIGNED_IN) else {
@@ -421,12 +431,7 @@ async fn a_tunnel_that_dies_is_reported_and_the_next_use_opens_another() {
     let (session_id, reply) = connect(&harness, &mut peer).await;
     assert_connected(&reply);
     let group = *cli.groups().first().expect("a tunnel");
-    let killed = Command::new("sh")
-        .args(["-c", &format!("kill -9 -- -{group}")])
-        .status()
-        .expect("kill the tunnel this test started");
-    assert!(killed.success());
-    assert_gone(&[group]).await;
+    kill_tunnel(group).await;
 
     let failed = peer.call(browse(&session_id)).await;
 
@@ -451,12 +456,7 @@ async fn a_write_still_gets_its_challenge_when_the_tunnel_has_died() {
     let (session_id, reply) = connect(&harness, &mut peer).await;
     assert_connected(&reply);
     let group = *cli.groups().first().expect("a tunnel");
-    let killed = Command::new("sh")
-        .args(["-c", &format!("kill -9 -- -{group}")])
-        .status()
-        .expect("kill the tunnel this test started");
-    assert!(killed.success());
-    assert_gone(&[group]).await;
+    kill_tunnel(group).await;
 
     let (_, write, _) = mutations().remove(0);
     let reply = peer.call(tunnel_op(&session_id, &write)).await;
