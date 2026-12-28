@@ -7,8 +7,8 @@ use crate::connection::ssh_tunnel_manager::SshTunnelManager;
 use crate::connection::tree_manager::ConnectionTreeManager;
 use crate::storage::secret_manager::SecretManager;
 use crate::{
-    ConnectionProfile, DangerousQueryKind, DbDriver, ShutdownCoordinator, ShutdownPhase,
-    TaskManager, create_secret_store,
+    ConnectionProfile, DangerousQueryKind, DbDriver, SecretStore, ShutdownCoordinator,
+    ShutdownPhase, TaskManager,
 };
 use log::info;
 use std::collections::HashMap;
@@ -100,80 +100,11 @@ pub struct SessionFacade {
 }
 
 impl SessionFacade {
-    pub fn new(drivers: HashMap<String, Arc<dyn DbDriver>>) -> Self {
-        Self::with_custom_managers(
-            drivers,
-            ProfileManager::new(),
-            SshTunnelManager::default(),
-            ProxyManager::default(),
-            AuthProfileManager::default(),
-        )
-    }
-
-    /// Creates a facade with caller-supplied managers (profiles, SSH tunnels, proxies, auth).
-    pub fn with_custom_managers(
-        drivers: HashMap<String, Arc<dyn DbDriver>>,
-        profile_manager: ProfileManager,
-        ssh_manager: SshTunnelManager,
-        proxy_manager: ProxyManager,
-        auth_manager: AuthProfileManager,
-    ) -> Self {
-        let secret_store = create_secret_store();
-        info!("Secret store available: {}", secret_store.is_available());
-
-        let secrets = SecretManager::new(secret_store);
-        let mut tree = ConnectionTreeManager::new();
-
-        tree.sync_with_profiles(&profile_manager.profile_ids());
-
-        Self {
-            connections: ConnectionManager::new(drivers),
-            profiles: profile_manager,
-            secrets,
-            ssh_tunnels: ssh_manager,
-            proxies: proxy_manager,
-            auth_profiles: auth_manager,
-            tree,
-            tasks: TaskManager::new(),
-            shutdown: ShutdownCoordinator::new(),
-            dangerous_query_suppressions: DangerousQuerySuppressions::default(),
-        }
-    }
-
-    /// Creates a facade with caller-supplied managers.
-    pub fn with_all_custom_managers(
-        drivers: HashMap<String, Arc<dyn DbDriver>>,
-        profile_manager: ProfileManager,
-        ssh_manager: SshTunnelManager,
-        proxy_manager: ProxyManager,
-        auth_manager: AuthProfileManager,
-    ) -> Self {
-        let secret_store = create_secret_store();
-        info!("Secret store available: {}", secret_store.is_available());
-
-        let secrets = SecretManager::new(secret_store);
-        let mut tree = ConnectionTreeManager::new();
-
-        tree.sync_with_profiles(&profile_manager.profile_ids());
-
-        Self {
-            connections: ConnectionManager::new(drivers),
-            profiles: profile_manager,
-            secrets,
-            ssh_tunnels: ssh_manager,
-            proxies: proxy_manager,
-            auth_profiles: auth_manager,
-            tree,
-            tasks: TaskManager::new(),
-            shutdown: ShutdownCoordinator::new(),
-            dangerous_query_suppressions: DangerousQuerySuppressions::default(),
-        }
-    }
-
-    /// Creates a facade with caller-supplied managers AND a tree store.
+    /// Creates a facade over caller-supplied managers, tree store and secret
+    /// store.
     ///
-    /// This allows the app crate to inject a SQLite-backed tree store
-    /// via `SqliteTreeStore`, replacing the default JSON file store.
+    /// The facade never opens the system keyring itself: production passes
+    /// [`crate::create_secret_store`].
     pub fn with_all_custom_managers_and_tree_store(
         drivers: HashMap<String, Arc<dyn DbDriver>>,
         profile_manager: ProfileManager,
@@ -181,8 +112,8 @@ impl SessionFacade {
         proxy_manager: ProxyManager,
         auth_manager: AuthProfileManager,
         tree_store: Box<dyn TreeStore>,
+        secret_store: Box<dyn SecretStore>,
     ) -> Self {
-        let secret_store = create_secret_store();
         info!("Secret store available: {}", secret_store.is_available());
 
         let secrets = SecretManager::new(secret_store);

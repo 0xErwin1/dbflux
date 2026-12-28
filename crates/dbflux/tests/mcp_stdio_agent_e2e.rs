@@ -55,11 +55,17 @@ impl StdioAgent {
         let home = tempfile::tempdir().expect("create the isolated home");
         seed_settings_database(home.path());
 
+        // `dbflux mcp` probes the keyring at startup, so the child gets a session
+        // bus that does not exist. This covers the Linux Secret Service only.
         let child = Command::new(env!("CARGO_BIN_EXE_dbflux"))
             .args(["mcp", "--client-id", AGENT])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/no-session-bus",
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

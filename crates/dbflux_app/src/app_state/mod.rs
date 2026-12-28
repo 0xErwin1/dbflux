@@ -4670,6 +4670,8 @@ mod tests {
 
     mod remote_profiles;
 
+    mod system_secret_store;
+
     #[test]
     fn profile_session_generation_absent_profile_is_none() {
         let runtime = dbflux_storage::bootstrap::StorageRuntime::in_memory()
@@ -4835,6 +4837,7 @@ mod tests {
             auth_profiles,
             Vec::new(),
             Vec::new(),
+            Box::new(dbflux_core::NoopSecretStore),
         )
         .expect("test storage setup")
     }

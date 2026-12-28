@@ -366,6 +366,61 @@ def check_config_audit_events(root: Path) -> list[str]:
     return violations
 
 
+USE_STATEMENT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\s[^;]*;", re.MULTILINE)
+SYSTEM_KEYRING_CALLS = {
+    name: re.compile(pattern)
+    for name, pattern in {
+        "create_secret_store": r"\bcreate_secret_store\b",
+        "KeyringSecretStore::new": r"\bKeyringSecretStore::(?:new|with_timeout|default)\b",
+        "new_with_system_secret_store": r"\bnew_with_system_secret_store\b",
+        "AppState::new": r"\bAppState::new\b",
+        "AppStateEntity::new": r"\bAppStateEntity::new\b",
+        "open_app_state": r"\bopen_app_state\b",
+        "ServerState::new": r"\bServerState::new\b",
+        "ServerState::for_daemon": r"\bServerState::for_daemon\b",
+    }.items()
+}
+# The production places that ask for the system keyring, and what each one calls.
+SYSTEM_KEYRING_SITES = {
+    "crates/dbflux_core/src/storage/secrets.rs": ("create_secret_store", "KeyringSecretStore::new"),
+    "crates/dbflux_app/src/app_state/bootstrap.rs": ("create_secret_store", "new_with_system_secret_store"),
+    "crates/dbflux_app/src/headless/open.rs": ("new_with_system_secret_store", "open_app_state"),
+    "crates/dbflux_ui_base/src/app_state_entity.rs": ("AppState::new",),
+    "crates/dbflux/src/main.rs": ("AppStateEntity::new",),
+    "crates/dbflux_cli/src/commands/headless/run.rs": ("open_app_state",),
+    "crates/dbflux_mcp_server/src/state/mod.rs": ("KeyringSecretStore::new",),
+    "crates/dbflux_mcp_server/src/lib.rs": ("ServerState::new",),
+    "crates/dbflux_server/src/daemon/mod.rs": ("ServerState::for_daemon",),
+}
+# This test replaces the system keyring with a stand-in before it asks for it.
+SYSTEM_KEYRING_STAND_IN_TESTS = {
+    "crates/dbflux_app/src/app_state/tests/system_secret_store.rs": ("new_with_system_secret_store",),
+}
+
+
+def check_system_keyring(root: Path) -> list[str]:
+    violations = []
+    for path in sorted((root / "crates").rglob("*.rs")):
+        name = relative(root, path)
+        code = USE_STATEMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), blank_literals(path.read_text()))
+        allowed = SYSTEM_KEYRING_SITES.get(name, ()) + SYSTEM_KEYRING_STAND_IN_TESTS.get(name, ())
+        for call, pattern in SYSTEM_KEYRING_CALLS.items():
+            found = pattern.search(code)
+            if found and call not in allowed:
+                line = code.count("\n", 0, found.start()) + 1
+                violations.append(
+                    f"{name}:{line}: `{call}` reaches the system keyring; in a test, build the state with "
+                    "new_with_storage_runtime(StorageRuntime::in_memory()?) and put an in-memory SecretStore "
+                    "into secret_store(). A new production entry point is listed in SYSTEM_KEYRING_SITES"
+                )
+            if not found and call in SYSTEM_KEYRING_SITES.get(name, ()):
+                violations.append(
+                    f"{name}: this production entry point no longer calls `{call}`, so it would run without "
+                    "the system keyring; restore the call or update SYSTEM_KEYRING_SITES"
+                )
+    return violations
+
+
 CHECKS: dict[str, Callable[[Path], list[str]]] = {
     "driver-features": check_driver_features,
     "ui-automation-default": check_ui_automation_default,
@@ -377,6 +432,7 @@ CHECKS: dict[str, Callable[[Path], list[str]]] = {
     "docs-repo-links": check_docs_repo_links,
     "channel-literals": check_channel_literals,
     "config-audit-events": check_config_audit_events,
+    "system-keyring": check_system_keyring,
 }
 
 

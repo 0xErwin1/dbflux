@@ -7,10 +7,11 @@ use crate::AppState;
 /// builds, returning a storage failure instead of aborting.
 pub fn open_app_state() -> Result<AppState, HeadlessError> {
     let runtime = dbflux_storage::bootstrap::initialize().map_err(storage_error)?;
-    open_app_state_with_runtime(runtime)
+    AppState::new_with_system_secret_store(runtime).map_err(storage_error)
 }
 
-/// Builds an `AppState` over an already opened storage runtime.
+/// Builds an `AppState` over an already opened storage runtime, without the
+/// system keyring.
 pub fn open_app_state_with_runtime(runtime: StorageRuntime) -> Result<AppState, HeadlessError> {
     AppState::new_with_storage_runtime(runtime).map_err(storage_error)
 }

@@ -312,7 +312,41 @@ pub fn auth_field_secret_ref(profile_id: &uuid::Uuid, field_id: &str) -> String 
     format!("dbflux:auth:{}:{}", profile_id, field_id)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(super) mod stand_in {
+    use super::SecretStore;
+    use std::cell::Cell;
+
+    type StandInBuilder = fn() -> Box<dyn SecretStore>;
+
+    thread_local! {
+        pub(super) static SYSTEM_STORE_STAND_IN: Cell<Option<StandInBuilder>> =
+            const { Cell::new(None) };
+    }
+
+    /// Makes [`super::create_secret_store`] return `stand_in()` on this thread,
+    /// without touching the system keyring, until the returned guard drops. It
+    /// lets a test observe who asks for the system store.
+    pub fn stand_in_system_secret_store(stand_in: StandInBuilder) -> SystemSecretStoreStandIn {
+        SYSTEM_STORE_STAND_IN.set(Some(stand_in));
+        SystemSecretStoreStandIn
+    }
+
+    pub struct SystemSecretStoreStandIn;
+
+    impl Drop for SystemSecretStoreStandIn {
+        fn drop(&mut self) {
+            SYSTEM_STORE_STAND_IN.set(None);
+        }
+    }
+}
+
 pub fn create_secret_store() -> Box<dyn SecretStore> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(stand_in) = stand_in::SYSTEM_STORE_STAND_IN.get() {
+        return stand_in();
+    }
+
     let keyring_store = KeyringSecretStore::new();
     if keyring_store.is_available() {
         Box::new(keyring_store)
