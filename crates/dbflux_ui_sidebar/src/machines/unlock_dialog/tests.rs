@@ -425,3 +425,77 @@ fn the_count_the_machine_gave_while_locked_survives_the_report_that_it_opened(
         assert_eq!(dialog.prompt().waiting_while_locked(), Some(3));
     });
 }
+
+#[gpui::test]
+fn enter_right_after_opening_sends_what_was_typed_once(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(
+        cx,
+        StoreState::Locked,
+        vec![refused(error_code::WRONG_PASSPHRASE, 2, 0)],
+    );
+
+    window.simulate_input("nope");
+    window.simulate_keystrokes("enter");
+    wait_until(window, |window| {
+        matches!(
+            phase(&opened, window),
+            UnlockPhase::WrongPassphrase { attempts_left: 2 }
+        )
+    });
+
+    assert_eq!(unlock_requests(&opened.machine), 1);
+}
+
+#[gpui::test]
+fn a_store_that_appears_takes_the_focus_to_the_passphrase(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(cx, StoreState::NotInitialized, vec![]);
+
+    opened.machine.push(OperatorEvent::StoreStatusChanged {
+        state: StoreState::Locked,
+        unavailable_profiles: 3,
+        agent_calls_refused: 0,
+    });
+    wait_until(window, |window| {
+        opened.dialog.read_with(window, |dialog, _| {
+            dialog.store_kind() == Some(crate::machines::model::StoreKind::Locked)
+        })
+    });
+    window.simulate_input("now");
+
+    opened.dialog.read_with(window, |dialog, cx| {
+        assert_eq!(dialog.passphrase.read(cx).value().as_ref(), "now");
+    });
+}
+
+#[gpui::test]
+fn escape_closes_the_prompt_with_and_without_a_store(cx: &mut TestAppContext) {
+    for store in [StoreState::Locked, StoreState::NotInitialized] {
+        let (opened, window) = open_dialog(cx, store, vec![]);
+
+        window.simulate_keystrokes("escape");
+
+        assert!(
+            !opened
+                .dialog
+                .read_with(window, |dialog, _| dialog.is_visible()),
+            "{store:?}"
+        );
+        assert_eq!(unlock_requests(&opened.machine), 0);
+    }
+}
+
+#[gpui::test]
+fn the_typed_passphrase_stays_out_of_the_element_tree_even_when_shown(cx: &mut TestAppContext) {
+    let (opened, window) = open_dialog(cx, StoreState::Locked, vec![]);
+    let capture = FrameCapture::observe(window);
+    type_passphrase(&opened, window, "correct-horse-battery");
+
+    opened.dialog.update_in(window, |dialog, window, cx| {
+        dialog.toggle_reveal(window, cx)
+    });
+    window.run_until_parked();
+
+    let frame = format!("{:?}", capture.frame(window));
+    assert!(frame.contains("unlock-machine-passphrase"), "{frame}");
+    assert!(!frame.contains("correct-horse-battery"));
+}
