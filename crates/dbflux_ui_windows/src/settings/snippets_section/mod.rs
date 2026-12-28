@@ -566,7 +566,11 @@ impl Render for SnippetsSection {
         self.open_delete_confirmation(cx);
         self.open_discard_confirmation(cx);
 
-        self.read_only_shown = self.read_only_reason(cx).is_some();
+        // As the banner, which some reasons do not have.
+        self.read_only_shown = self
+            .read_only_reason(cx)
+            .and_then(dbflux_ui_base::sync::read_only_line)
+            .is_some();
         if !self.read_only_shown && self.form_field == SnippetFormField::ReadOnlyHelp {
             self.form_field = SnippetFormField::Name;
         }

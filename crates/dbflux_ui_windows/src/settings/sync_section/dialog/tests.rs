@@ -1722,6 +1722,7 @@ fn the_words_and_their_box_do_not_move_while_a_change_runs(cx: &mut TestAppConte
     rig.click("sync-primary");
     rig.settle();
 
+    assert_ne!(rig.last_id(), flow, "it was sent again");
     assert!(matches!(
         rig.sent().last(),
         Some(Request::ChangeWords { words, seen_by_others: false }) if words.expose() == phrase()

@@ -82,6 +82,9 @@ pub(super) enum DialogEvent {
 pub(in crate::settings) struct FlowDialog {
     sync: Entity<SyncHandle>,
     kind: DialogKind,
+    /// The kinds the person ticked for a first sync, `None` if every kind that
+    /// waits was asked for. No other kind is accepted without its review.
+    pub(super) ticked: Option<Vec<SyncCollection>>,
     screen: Screen,
     /// Names the flow: the request that opened it.
     flow: Option<RequestId>,
@@ -173,6 +176,10 @@ impl FlowDialog {
         let mut dialog = Self {
             sync,
             kind,
+            ticked: match kind {
+                DialogKind::FirstSync(kind) => kind.map(|kind| vec![kind]),
+                _ => None,
+            },
             screen: Screen::Waiting,
             flow: None,
             alive: false,

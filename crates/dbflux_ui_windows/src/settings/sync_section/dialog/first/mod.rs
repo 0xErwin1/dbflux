@@ -37,6 +37,17 @@ impl FlowDialog {
         self.kind == DialogKind::FirstSync(None)
     }
 
+    /// Adds what the first sync that this one replaces was asked for.
+    pub(in super::super) fn ask_also(&mut self, before: Option<Vec<SyncCollection>>) {
+        self.ticked = match (self.ticked.take(), before) {
+            (Some(mut ticked), Some(before)) => {
+                ticked.extend(before);
+                Some(ticked)
+            }
+            _ => None,
+        };
+    }
+
     /// Asks for the preview, after turning the kind on if the account has it
     /// off.
     pub(super) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -89,7 +100,11 @@ impl FlowDialog {
         if form.shown {
             return;
         }
-        if !form.tried && !needs_review(view) {
+        let asked_for = self
+            .ticked
+            .as_ref()
+            .is_none_or(|ticked| view.kinds.iter().all(|(kind, _)| ticked.contains(kind)));
+        if !form.tried && asked_for && !needs_review(view) {
             form.tried = true;
             self.step(Step::Accept, window, cx);
         } else if !form.tried {

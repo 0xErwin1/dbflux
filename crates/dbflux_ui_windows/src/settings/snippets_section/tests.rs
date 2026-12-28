@@ -1934,3 +1934,24 @@ fn the_help_of_the_read_only_line_is_reached_by_the_keyboard(cx: &mut TestAppCon
 
     assert!(gated.drawn("snippet-read-only-help-help-body".to_owned()));
 }
+
+#[gpui::test]
+fn without_a_read_only_line_its_help_is_no_stop_of_the_form(cx: &mut TestAppContext) {
+    use crate::settings::form_section::FormSection;
+
+    let mut gated = gated(cx, true);
+    // It closes the form and says nothing: it is over in a moment.
+    gated.gate(Some(GateReason::NotStarted));
+    let section = gated.harness.section.clone();
+    assert!(!gated.banner());
+
+    let at = gated.window.update(|window, cx| {
+        section.update(cx, |section, cx| {
+            section.enter_form(window, cx);
+            section.move_up();
+            section.form_field
+        })
+    });
+
+    assert_eq!(at, SnippetFormField::Name);
+}

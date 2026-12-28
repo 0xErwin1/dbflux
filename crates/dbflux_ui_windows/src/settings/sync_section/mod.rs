@@ -300,11 +300,14 @@ impl SyncSection {
     ) {
         // What the person asks for comes before a first sync that draws
         // nothing, which must be over for the worker to take it.
+        let mut replaced = None;
         if let Some(open) = self.dialog.clone() {
             if !open.read(cx).is_silent() {
                 return;
             }
             self.review_due |= open.read(cx).is_automatic();
+            // Only a first sync draws nothing.
+            replaced = Some(open.read(cx).ticked.clone());
             open.update(cx, |dialog, cx| dialog.abandon(cx));
             self.dialog = None;
             self._dialog_events.clear();
@@ -318,6 +321,10 @@ impl SyncSection {
         }
 
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
+        // What was asked for and had no review yet is asked for still.
+        if let (DialogKind::FirstSync(_), Some(before)) = (kind, replaced) {
+            dialog.update(cx, |dialog, _| dialog.ask_also(before));
+        }
         // One that could not send was closed as it was made, before anyone
         // listened.
         if dialog.read(cx).closed {

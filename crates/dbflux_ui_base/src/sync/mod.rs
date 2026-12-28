@@ -176,6 +176,8 @@ pub struct SyncHandle {
     /// What the last review promised, with its flow.
     previewed: Option<(RequestId, Promised)>,
     accepted: Vec<Accepted>,
+    /// The kinds being turned off, by their request.
+    stopping: BTreeMap<RequestId, SyncCollection>,
     sent_for: BTreeMap<RequestId, IfItFails>,
     /// Devices that have left the list, to name them in what is still told.
     departed: Vec<DeviceInfo>,
@@ -298,8 +300,9 @@ impl SyncHandle {
         let at = match part {
             FirstSyncRequest::Stops(kind) => {
                 self.first_syncs.retain(|first| first.kind != Some(kind));
-                self.accepted
-                    .retain(|accepted| !accepted.promised.kinds.contains(&kind));
+                if let Some(id) = sent {
+                    self.stopping.insert(id, kind);
+                }
                 return;
             }
             FirstSyncRequest::TurnsOn(kind) => self
@@ -370,6 +373,12 @@ impl SyncHandle {
     /// failed ends it.
     fn answered_first_sync(&mut self, id: RequestId, answer: &Answer) -> bool {
         let done = *answer == Answer::Done;
+        if let Some(stopped) = self.stopping.remove(&id)
+            && done
+        {
+            self.accepted
+                .retain(|accepted| !accepted.promised.kinds.contains(&stopped));
+        }
         self.accepted
             .retain(|accepted| done || accepted.request != Some(id));
         for accepted in &mut self.accepted {
@@ -467,12 +476,16 @@ impl SyncHandle {
     fn tell_finished(&mut self, cx: &mut App) {
         let stopped = self.is_stopped();
         let state = &self.state;
+        let stopping = &self.stopping;
 
         self.accepted.retain(|accepted| {
             if stopped {
                 return false;
             }
-            if accepted.request.is_some() {
+            let turning_off = stopping
+                .values()
+                .any(|kind| accepted.promised.kinds.contains(kind));
+            if accepted.request.is_some() || turning_off {
                 return true;
             }
             let is = |kind: &SyncCollection, wanted: KindState| {
@@ -679,6 +692,7 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         first_syncs: Vec::new(),
         previewed: None,
         accepted: Vec::new(),
+        stopping: BTreeMap::new(),
         sent_for: BTreeMap::new(),
         departed: Vec::new(),
         #[cfg(any(test, feature = "test-support"))]

@@ -1044,3 +1044,116 @@ fn what_fails_after_the_section_went_is_told(cx: &mut TestAppContext) {
         assert_eq!(reported.len(), 1, "{button}: {reported:?}");
     }
 }
+
+/// Both kinds are on for the account and wait here: "Not now" was answered.
+fn both_waiting() -> SyncState {
+    let mut state = waiting();
+    for kind in &mut state.kinds {
+        kind.state = KindState::Off;
+        kind.waiting = true;
+    }
+
+    state
+}
+
+/// A preview of both kinds with nothing to review.
+fn both_to_add() -> FlowStep {
+    let FlowStep::Preview(mut preview) = view(12, 0, Vec::new()) else {
+        unreachable!("a preview");
+    };
+    let counts = preview.kinds[0].1;
+    preview.kinds.push((SyncCollection::SavedSqlQuery, counts));
+
+    FlowStep::Preview(preview)
+}
+
+#[gpui::test]
+fn ticking_one_kind_does_not_start_another_that_waits_without_a_review(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(both_waiting());
+    rig.click(BOX);
+    rig.settle();
+    let flow = rig.last_id();
+
+    rig.flow(flow, both_to_add());
+
+    assert!(accepted(&mut rig).is_empty(), "the other was not ticked");
+    rig.assert_drawn(&["sync-dialog"], &[]);
+}
+
+#[gpui::test]
+fn kinds_ticked_one_after_the_other_are_accepted_without_a_review(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(both_waiting());
+    rig.click(BOX);
+    rig.settle();
+    // While the preview of the first one is under way.
+    rig.click(QUERY_BOX);
+    rig.settle();
+    let flow = rig.last_id();
+
+    rig.flow(flow, both_to_add());
+
+    assert_eq!(accepted(&mut rig).len(), 1);
+    rig.assert_drawn(&[], &["sync-dialog"]);
+}
+
+#[gpui::test]
+fn review_for_all_accepts_every_kind_without_a_review(cx: &mut TestAppContext) {
+    // Asked with the button, and then a box ticked while it is under way.
+    for tick in [false, true] {
+        let mut rig = open(cx);
+        rig.state(both_waiting());
+        rig.click("sync-review");
+        rig.settle();
+        if tick {
+            rig.click(BOX);
+            rig.settle();
+        }
+        let flow = rig.last_id();
+
+        rig.flow(flow, both_to_add());
+
+        assert_eq!(accepted(&mut rig).len(), 1, "ticked: {tick}");
+        rig.assert_drawn(&[], &["sync-dialog"]);
+    }
+}
+
+/// Accepts the review of snippets and asks to stop them before it ends.
+fn stopped_while_it_syncs(rig: &mut Rig<'_>) -> RequestId {
+    let flow = reviewing(rig);
+    let accept = answer_again(rig);
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(accept, Answer::Done);
+    rig.state(synced_snippets(KindState::FirstSync));
+    rig.click(BOX);
+    rig.settle();
+    rig.click("sync-primary");
+    rig.settle();
+
+    rig.last_id()
+}
+
+#[gpui::test]
+fn a_first_sync_whose_turning_off_failed_is_still_told(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let stop = stopped_while_it_syncs(&mut rig);
+
+    rig.answer(stop, Answer::Failed(Reason::Offline));
+    rig.state(synced_snippets(KindState::On));
+
+    assert_eq!(toast(&mut rig).as_deref(), Some("First sync finished"));
+}
+
+#[gpui::test]
+fn a_first_sync_whose_kind_was_turned_off_is_not_told(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let stop = stopped_while_it_syncs(&mut rig);
+
+    rig.state(synced_snippets(KindState::On));
+    assert_eq!(toast(&mut rig), None, "not while it is being turned off");
+    rig.answer(stop, Answer::Done);
+    rig.state(synced_snippets(KindState::On));
+
+    assert_eq!(toast(&mut rig), None);
+}
