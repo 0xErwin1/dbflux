@@ -191,9 +191,9 @@ class ServiceUnitIsHardened(unittest.TestCase):
         for command in self.service["ExecStartPre"]:
             self.assertTrue(command.startswith("/"), command)
 
-    def test_the_stop_timeout_covers_the_daemons_worst_case_teardown(self):
+    def worst_case_teardown(self):
         # The teardown waits CLIENT_SHUTDOWN_TIMEOUT once per stage and the
-        # audit drain once; systemd must not kill the daemon inside that sum.
+        # audit drain once.
         source = DAEMON_SOURCE.read_text()
         client = int(re.search(r"const CLIENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
         drain = int(re.search(r"const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs\((\d+)\)", source).group(1))
@@ -201,7 +201,11 @@ class ServiceUnitIsHardened(unittest.TestCase):
         teardown = teardown[: teardown.index("\n}\n")]
         stages = len(re.findall(r"\(CLIENT_SHUTDOWN_TIMEOUT\)", teardown))
         self.assertEqual(stages, 4, "the teardown gained or lost a bounded stage; update this test and the unit comment")
-        worst_case = stages * client + drain
+        return stages * client + drain
+
+    def test_the_stop_timeout_covers_the_daemons_worst_case_teardown(self):
+        # systemd must not kill the daemon inside that sum.
+        worst_case = self.worst_case_teardown()
         timeout = self.service["TimeoutStopSec"]
         self.assertEqual(len(timeout), 1)
         seconds = int(re.fullmatch(r"(\d+)s?", timeout[0]).group(1))
@@ -216,7 +220,7 @@ class ServiceUnitIsHardened(unittest.TestCase):
         grace = int(re.search(r"const END_GRACE: Duration = Duration::from_secs\((\d+)\)", source).group(1))
         refusal_rows = 6
         seconds = int(re.fullmatch(r"(\d+)s?", self.service["TimeoutStopSec"][0]).group(1))
-        self.assertGreaterEqual(seconds, 55 + refusal_rows + grace + 5)
+        self.assertGreaterEqual(seconds, self.worst_case_teardown() + refusal_rows + grace + 5)
         self.assertIn(f"{grace} s to close", SERVICE.read_text())
 
     def test_stop_signals_only_the_daemon_so_it_can_end_the_plugin(self):
@@ -1035,7 +1039,7 @@ main --server-binary "{server}" --server-sha256 {digests[server]} \
         calls = log.read_text().splitlines() if log.exists() else []
         return result, [call for call in calls if call.startswith("restart ")]
 
-    def report_aws_tools(self, scratch, present):
+    def report_aws_tools(self, scratch, present, snippet=""):
         """The script's AWS check against a unit whose PATH holds `present`."""
         tools = Path(scratch, "tools")
         tools.mkdir()
@@ -1047,7 +1051,7 @@ main --server-binary "{server}" --server-sha256 {digests[server]} \
         units.mkdir(parents=True)
         (units / "dbflux-server.service").write_text(f"[Service]\nEnvironment=PATH={tools}\n")
         result = self.source_and_run(
-            "report_missing_aws_tools", scratch, {"DBFLUX_PACKAGING_DIR": str(units.parent)}
+            f"{snippet}\nreport_missing_aws_tools", scratch, {"DBFLUX_PACKAGING_DIR": str(units.parent)}
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
@@ -1066,6 +1070,17 @@ main --server-binary "{server}" --server-sha256 {digests[server]} \
             self.assertEqual(len(output.splitlines()), 1, output)
             for need in (aws_need, plugin_need):
                 self.assertEqual(need in output, need in named, output)
+
+    def test_aws_tools_the_unit_hides_are_reported_as_missing(self):
+        # A link on the daemon's PATH into a directory ProtectHome=yes empties.
+        for target in ("/root/aws-cli/aws", "/home/me/bin/aws", "/run/user/0/aws"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as scratch:
+                output = self.report_aws_tools(
+                    scratch, ("aws", "session-manager-plugin"), f"readlink() {{ echo {target}; }}"
+                )
+            self.assertIn("`aws`", output)
+            self.assertIn("`session-manager-plugin`", output)
+            self.assertIn("/home", output)
 
     def test_present_aws_tools_are_not_mentioned(self):
         with tempfile.TemporaryDirectory() as scratch:

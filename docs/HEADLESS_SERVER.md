@@ -1987,8 +1987,8 @@ and running the script again once the store exists enables them. `--no-enable`
 leaves the sockets alone in every case.
 
 The script does not install the [AWS tools](#what-aws-connections-need). When the
-daemon's `PATH` has no `aws` or no `session-manager-plugin`, it says so in one
-line and carries on.
+daemon's `PATH` has no `aws` or no `session-manager-plugin`, or one of them is really
+under `/home` or `/root`, it says so in one line and carries on.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
 `daemon.toml`; the daemon refuses a configuration with no agent. When the user was

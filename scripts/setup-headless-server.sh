@@ -562,18 +562,29 @@ install_units() {
     note "created /run/dbflux-carried for the TLS files a connection carries"
 }
 
+# Whether the daemon finds a command on `path`: its unit's ProtectHome=yes hides
+# the home directories, even behind a link.
+daemon_finds() {
+    local tool="$1" path="$2" found
+    found="$(PATH="$path" command -v "$tool")" || return 1
+    case "$(readlink -f -- "$found")" in
+        /home/* | /root/* | /run/user/*) return 1 ;;
+    esac
+}
+
 # AWS connections need two commands this script does not install. They are
 # looked for where the daemon will look: the PATH of its unit.
 report_missing_aws_tools() {
     local unit_path
     local -a missing=()
     unit_path="$(sed -n 's/^Environment=PATH=//p' "${PACKAGING_DIRECTORY}/systemd/dbflux-server.service")"
-    PATH="$unit_path" command -v aws >/dev/null || missing+=("\`aws\` (AWS SSO sign-in and SSM connections)")
-    PATH="$unit_path" command -v session-manager-plugin >/dev/null \
+    daemon_finds aws "$unit_path" || missing+=("\`aws\` (AWS SSO sign-in and SSM connections)")
+    daemon_finds session-manager-plugin "$unit_path" \
         || missing+=("\`session-manager-plugin\` (SSM connections)")
     [[ ${#missing[@]} -gt 0 ]] || return 0
     local list="${missing[0]}${missing[1]:+ and ${missing[1]}}"
-    note "not found on the daemon's PATH: $list; other connections work without them"
+    note "the daemon cannot find $list on its PATH, or they are in /home or /root, which it cannot read;" \
+        "other connections work without them"
 }
 
 operator_uid() {
