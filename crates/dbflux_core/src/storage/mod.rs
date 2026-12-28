@@ -12,6 +12,8 @@ pub use saved_query::SavedQuery;
 pub use secret_manager::{
     HasSecretRef, SecretManager, keyring_password_for_connect, password_lives_in_keyring,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use secrets::stand_in::stand_in_system_secret_store;
 pub use secrets::{
     KeyringSecretStore, NoopSecretStore, SecretStore, auth_field_secret_ref, connection_secret_ref,
     create_secret_store, proxy_secret_ref, ssh_tunnel_secret_ref,

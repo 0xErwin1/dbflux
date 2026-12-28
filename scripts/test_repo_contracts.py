@@ -322,6 +322,44 @@ class RepoContractsTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_a_test_asking_for_the_system_keyring_fails(self):
+        for call in (
+            "create_secret_store()",
+            "KeyringSecretStore::new()",
+            "AppState::new()",
+            "AppStateEntity::new()",
+            "AppState::new_with_system_secret_store(runtime)",
+            "open_app_state()",
+            "ServerState::new(id, None)",
+        ):
+            with self.subTest(call=call):
+                result = run_contracts(
+                    {"crates/dbflux_ui/src/lib.rs": f"#[cfg(test)]\nmod tests {{\n    fn t() {{ {call}; }}\n}}\n"},
+                    "system-keyring",
+                )
+
+                self.assert_fails_with(
+                    result, "system-keyring", "crates/dbflux_ui/src/lib.rs:3", "new_with_storage_runtime"
+                )
+
+    def test_in_memory_state_and_imports_pass_the_keyring_check(self):
+        source = (
+            "use dbflux_core::create_secret_store;\n"
+            "/// Production calls `AppState::new()`.\n"
+            "fn t() { AppState::new_with_storage_runtime(runtime); }\n"
+        )
+        result = run_contracts({"crates/dbflux_app/src/lib.rs": source}, "system-keyring")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_production_entry_point_that_stops_asking_fails(self):
+        source = "fn open() { AppState::new_with_storage_runtime(runtime); }\n"
+        result = run_contracts({"crates/dbflux_app/src/headless/open.rs": source}, "system-keyring")
+
+        self.assert_fails_with(
+            result, "system-keyring", "headless/open.rs", "no longer calls `new_with_system_secret_store`"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

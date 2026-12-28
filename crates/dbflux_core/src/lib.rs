@@ -347,6 +347,8 @@ pub use values::{
 
 pub use chrono;
 pub use secrecy;
+#[cfg(any(test, feature = "test-support"))]
+pub use storage::stand_in_system_secret_store;
 pub use storage::{
     HasSecretRef, HistoryEntry, KeyringSecretStore, NoopSecretStore, RecentFile, SavedQuery,
     SecretManager, SecretStore, SessionManifest, SessionStore, SessionTab, SessionTabKind, UiState,

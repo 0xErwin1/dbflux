@@ -10,7 +10,7 @@ use dbflux_core::observability::{
 };
 use dbflux_core::{
     AuthProfile, ConnectionProfile, DbDriver, DriverKey, ExternalScriptRoot, FormValues,
-    GeneralSettings, GlobalOverrides, ProfileManager, ProxyProfile, ScriptsDirectory,
+    GeneralSettings, GlobalOverrides, ProfileManager, ProxyProfile, ScriptsDirectory, SecretStore,
     ServiceConfig, SessionFacade, SshTunnelProfile,
 };
 
@@ -120,30 +120,41 @@ pub(super) struct BuiltDrivers {
 }
 
 impl AppState {
+    /// Opens the user's storage and the system keyring.
     pub fn new() -> Result<Self, dbflux_storage::error::StorageError> {
-        let (built, storage_runtime, profiles, auth_profiles, proxies, ssh_tunnels) =
-            Self::build_default_drivers()?;
+        #[expect(
+            clippy::expect_used,
+            clippy::unwrap_in_result,
+            reason = "internal storage bootstrap failure is unrecoverable: the \
+                      application cannot start without its database, so \
+                      aborting here is the intended behavior rather than \
+                      propagating a `StorageError`"
+        )]
+        let runtime = dbflux_storage::bootstrap::initialize()
+            .expect("failed to initialize internal storage — cannot continue");
 
-        Self::new_with_drivers_and_settings(
-            built.drivers,
-            built.external_driver_diagnostics,
-            built.general_settings,
-            built.driver_overrides,
-            built.driver_settings,
-            built.hook_definitions,
-            built.hook_load_diagnostics,
-            built.protected_hook_rows,
-            built.services,
-            storage_runtime,
-            profiles,
-            auth_profiles,
-            proxies,
-            ssh_tunnels,
-        )
+        Self::new_with_system_secret_store(runtime)
     }
 
+    /// Builds the production state over an already opened storage runtime, with
+    /// secrets kept in the system keyring.
+    pub fn new_with_system_secret_store(
+        storage_runtime: StorageRuntime,
+    ) -> Result<Self, dbflux_storage::error::StorageError> {
+        Self::from_storage_runtime(storage_runtime, dbflux_core::create_secret_store())
+    }
+
+    /// Builds a state that stores no secrets and never touches the system
+    /// keyring. A test that needs a store puts its own into [`Self::secret_store`].
     pub fn new_with_storage_runtime(
         storage_runtime: StorageRuntime,
+    ) -> Result<Self, dbflux_storage::error::StorageError> {
+        Self::from_storage_runtime(storage_runtime, Box::new(dbflux_core::NoopSecretStore))
+    }
+
+    fn from_storage_runtime(
+        storage_runtime: StorageRuntime,
+        secret_store: Box<dyn SecretStore>,
     ) -> Result<Self, dbflux_storage::error::StorageError> {
         let (built, storage_runtime, profiles, auth_profiles, proxies, ssh_tunnels) =
             Self::build_default_drivers_with_runtime(storage_runtime)?;
@@ -163,6 +174,7 @@ impl AppState {
             auth_profiles,
             proxies,
             ssh_tunnels,
+            secret_store,
         )
     }
 
@@ -186,6 +198,7 @@ impl AppState {
         auth_profiles: Vec<dbflux_core::AuthProfile>,
         proxies: Vec<dbflux_core::ProxyProfile>,
         ssh_tunnels: Vec<SshTunnelProfile>,
+        secret_store: Box<dyn SecretStore>,
     ) -> Result<Self, dbflux_storage::error::StorageError> {
         let mut scripts_directory_diagnostics = Vec::new();
         // An in-memory runtime keeps its scripts inside its own temporary
@@ -237,6 +250,7 @@ impl AppState {
             proxies,
             ssh_tunnels,
             &storage_runtime,
+            secret_store,
         );
 
         let mut history_manager =
@@ -443,6 +457,7 @@ impl AppState {
         proxies: Vec<dbflux_core::ProxyProfile>,
         ssh_tunnels: Vec<SshTunnelProfile>,
         storage_runtime: &dbflux_storage::bootstrap::StorageRuntime,
+        secret_store: Box<dyn SecretStore>,
     ) -> SessionFacade {
         let profile_manager = ProfileManager::with_profiles(profiles, None);
         let ssh_manager =
@@ -463,6 +478,7 @@ impl AppState {
             proxy_manager,
             auth_manager,
             tree_store,
+            secret_store,
         )
     }
 
@@ -946,22 +962,6 @@ impl AppState {
         }
 
         Ok(())
-    }
-
-    #[allow(clippy::result_large_err)]
-    fn build_default_drivers() -> Result<DefaultDriverBuild, dbflux_storage::error::StorageError> {
-        #[expect(
-            clippy::expect_used,
-            clippy::unwrap_in_result,
-            reason = "internal storage bootstrap failure is unrecoverable: the \
-                      application cannot start without its database, so \
-                      aborting here is the intended behavior rather than \
-                      propagating a `StorageError`"
-        )]
-        let runtime = dbflux_storage::bootstrap::initialize()
-            .expect("failed to initialize internal storage — cannot continue");
-
-        Self::build_default_drivers_with_runtime(runtime)
     }
 
     #[allow(clippy::result_large_err)]

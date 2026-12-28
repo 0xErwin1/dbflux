@@ -14,12 +14,15 @@
               the test cannot run, and aborting is the intended signal"
 )]
 
+mod support;
+
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use dbflux_audit::AuditEventDto;
 use dbflux_storage::StorageRuntime;
 use dbflux_storage::repositories::governance_settings::TrustedClientDto;
+use support::server_command;
 
 struct Host {
     data_home: tempfile::TempDir,
@@ -40,7 +43,7 @@ impl Host {
     }
 
     fn run(&self, arguments: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_dbflux-server"))
+        server_command()
             .arg("trust-client")
             .args(arguments)
             .env("XDG_DATA_HOME", self.data_home.path())

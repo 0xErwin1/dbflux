@@ -18,7 +18,7 @@
 
 mod support;
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use dbflux_storage::StorageRuntime;
 use dbflux_storage::repositories::connection_driver_configs::ConnectionDriverConfigDto;
@@ -29,7 +29,9 @@ use dbflux_storage::repositories::connection_profile_value_refs::ConnectionProfi
 use dbflux_storage::repositories::connection_profiles::ConnectionProfileDto;
 use dbflux_storage::repositories::governance_settings::GovernanceSettingsDto;
 use rmcp::model::CallToolRequestParams;
-use support::{AGENT_CLIENT_ID, DaemonProcess, client_info, current_uid, seed_trusted_client};
+use support::{
+    AGENT_CLIENT_ID, DaemonProcess, client_info, current_uid, seed_trusted_client, server_command,
+};
 
 /// The passphrase the unit provides through its credentials directory.
 const UNIT_PASSPHRASE: &[u8] = b"the unit passphrase";
@@ -169,7 +171,7 @@ fn seed_profile_with_password(runtime: &StorageRuntime, source: PasswordSource) 
 /// Runs the binary with `arguments` and stdin piped, so no prompt can ever read
 /// a terminal, and returns (status, stderr).
 fn run_without_terminal(arguments: &[&str]) -> (std::process::ExitStatus, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_dbflux-server"))
+    let output = server_command()
         .args(arguments)
         .stdin(Stdio::piped())
         .output()

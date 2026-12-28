@@ -37,6 +37,18 @@ use rmcp::service::RunningService;
 /// The trusted client the daemon's database knows in these tests.
 pub(crate) const AGENT_CLIENT_ID: &str = "test-agent";
 
+/// The server binary with a session bus that does not exist: the daemon probes
+/// the keyring at startup, and a test must not reach the keyring of whoever runs
+/// it. This covers the Linux Secret Service only, not macOS or Windows.
+pub(crate) fn server_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dbflux-server"));
+    command.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        "unix:path=/nonexistent/no-session-bus",
+    );
+    command
+}
+
 /// One daemon process with its own data directory, socket directory and
 /// configuration.
 pub(crate) struct DaemonProcess {
@@ -122,7 +134,7 @@ impl DaemonProcess {
         std::fs::write(&config, body).expect("write the daemon configuration");
 
         let stderr = directory.path().join("daemon.stderr");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dbflux-server"));
+        let mut command = server_command();
         command
             .arg("daemon")
             .arg("--config")
