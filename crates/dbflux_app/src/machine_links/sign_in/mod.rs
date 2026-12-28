@@ -8,13 +8,13 @@
 //!
 //! The address is held as a [`SecretValue`], so no `Debug` shows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use dbflux_core::CancelToken;
-use dbflux_driver_remote::sanitize_machine_text;
+use dbflux_driver_remote::{AuditNoticeSink, AuditUnavailable, sanitize_machine_text};
 use dbflux_ipc::daemon_socket::{
     OperatorCapability, OperatorEvent, OperatorReply, SecretValue, SsoLoginOutcome,
     is_aws_verification_url,
@@ -70,11 +70,41 @@ struct Shared {
 }
 
 #[derive(Default)]
-pub(super) struct SignIns(Mutex<HashMap<Key, Shared>>);
+pub(super) struct SignIns {
+    running: Mutex<HashMap<Key, Shared>>,
+    /// The machine and login id of each finished login already reported as
+    /// unaudited: two auth profiles of one SSO session both hear its result.
+    reported: Mutex<HashSet<(String, String)>>,
+}
 
 impl SignIns {
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Shared>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn first_report(&self, machine_id: &str, login_id: &str) -> bool {
+        self.reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((machine_id.to_string(), login_id.to_string()))
+    }
+}
+
+/// Where a login says that the machine could not write its audit row.
+pub struct SignInAudit {
+    pub machine_name: String,
+    pub notices: Arc<dyn AuditNoticeSink>,
+}
+
+impl SignInAudit {
+    fn report(&self, auth_profile: &str, notice: Option<String>) {
+        if let Some(detail) = notice {
+            self.notices.audit_unavailable(AuditUnavailable {
+                machine: self.machine_name.clone(),
+                profile_name: auth_profile.to_string(),
+                detail,
+            });
+        }
     }
 }
 
@@ -147,6 +177,7 @@ impl MachinesHost {
         machine_id: &str,
         auth_profile: &str,
         profile_id: Uuid,
+        audit: SignInAudit,
     ) -> (SignInWait, Option<SignInRun>) {
         let key = (machine_id.to_string(), auth_profile.to_string());
         let mut run: Option<SignInRun> = None;
@@ -160,6 +191,7 @@ impl MachinesHost {
                     key.clone(),
                     cancel.clone(),
                     sender,
+                    audit,
                 )));
                 Shared {
                     progress,
@@ -214,8 +246,9 @@ async fn drive(
     key: Key,
     cancel: CancelToken,
     progress: watch::Sender<SignInProgress>,
+    audit: SignInAudit,
 ) {
-    let end = run_login(&host, &key, &cancel, &progress).await;
+    let end = run_login(&host, &key, &cancel, &progress, &audit).await;
     {
         let mut sign_ins = host.sign_ins.lock();
         if sign_ins
@@ -251,6 +284,7 @@ async fn run_login(
     key: &Key,
     cancel: &CancelToken,
     progress: &watch::Sender<SignInProgress>,
+    audit: &SignInAudit,
 ) -> SignInProgress {
     let (machine_id, auth_profile) = key;
     // Subscribed before the request, so the result cannot arrive unheard.
@@ -259,28 +293,33 @@ async fn run_login(
         return SignInProgress::Failed(SignInFailure::LinkLost);
     };
 
-    let start = host.request(machine_id, start_sso_login_op(auth_profile));
+    let start = host.request_noticed(machine_id, start_sso_login_op(auth_profile));
     let cancelled = std::pin::pin!(cancel.cancelled());
     let reply = match select(start, cancelled).await {
         Either::Left((reply, _)) => reply,
         Either::Right(((), start)) => {
             cancel_login(host, key).await;
             // The cancel may have reached the machine before the start did.
-            if let Ok(Ok(OperatorReply::SsoLoginStarted { .. })) = start.await
-                && !host.sign_ins.lock().contains_key(key)
-            {
-                cancel_login(host, key).await;
+            if let Ok(Ok((reply, notice))) = start.await {
+                audit.report(auth_profile, notice);
+                if matches!(reply, OperatorReply::SsoLoginStarted { .. })
+                    && !host.sign_ins.lock().contains_key(key)
+                {
+                    cancel_login(host, key).await;
+                }
             }
             return SignInProgress::Cancelled;
         }
     };
-    let reply = match reply {
-        Ok(Ok(reply)) => reply,
+    let (reply, notice) = match reply {
+        Ok(Ok(answer)) => answer,
         Ok(Err(error)) => return SignInProgress::Failed(request_failure(error)),
         Err(error) => {
             return SignInProgress::Failed(SignInFailure::Refused(error.to_string()));
         }
     };
+
+    audit.report(auth_profile, notice);
 
     let prompt = match read_sso_login_start(reply) {
         Ok(SsoLoginStart::SignedIn) => return SignInProgress::SignedIn,
@@ -319,9 +358,18 @@ async fn run_login(
             }
             event = events.next() => match event {
                 Some(LinkEvent::Frame(frame)) => {
-                    if let OperatorEvent::SsoLoginFinished { login_id, outcome } = frame.event
+                    if let OperatorEvent::SsoLoginFinished {
+                        login_id,
+                        outcome,
+                        audit_unavailable,
+                    } = frame.event
                         && login_id == prompt.login_id
                     {
+                        if audit_unavailable.is_some()
+                            && host.sign_ins.first_report(machine_id, &login_id)
+                        {
+                            audit.report(auth_profile, audit_unavailable);
+                        }
                         return finished(outcome);
                     }
                 }

@@ -9,8 +9,9 @@ mod tests;
 
 use std::sync::{Arc, OnceLock};
 
-use dbflux_app::machine_links::{MachinesHost, SignInFailure, SignInProgress};
+use dbflux_app::machine_links::{MachinesHost, SignInAudit, SignInFailure, SignInProgress};
 use dbflux_core::PipelineState;
+use dbflux_driver_remote::AuditNoticeSink;
 use dbflux_ui_base::user_error::ErrorKind;
 
 use crate::SidebarEvent;
@@ -35,6 +36,7 @@ pub(super) struct SigningMachine {
     host: Arc<MachinesHost>,
     machine_id: String,
     machine_name: String,
+    audit_notices: Arc<dyn AuditNoticeSink>,
 }
 
 fn failure_text(failure: SignInFailure, machine: &str) -> String {
@@ -66,6 +68,7 @@ impl ConnectRun {
                     host,
                     machine_id: entry.machine_id.clone(),
                     machine_name: entry.machine_name.clone(),
+                    audit_notices: state.remote_audit_notices().clone(),
                 })
         })
     }
@@ -78,10 +81,14 @@ impl ConnectRun {
         auth_profile: &str,
         cx: &mut gpui::AsyncApp,
     ) -> Option<()> {
+        let audit = SignInAudit {
+            machine_name: machine.machine_name.clone(),
+            notices: machine.audit_notices.clone(),
+        };
         let (mut wait, run) =
             machine
                 .host
-                .join_sign_in(&machine.machine_id, auth_profile, self.profile_id);
+                .join_sign_in(&machine.machine_id, auth_profile, self.profile_id, audit);
         if let Some(run) = run {
             cx.background_executor().spawn(run).detach();
         }

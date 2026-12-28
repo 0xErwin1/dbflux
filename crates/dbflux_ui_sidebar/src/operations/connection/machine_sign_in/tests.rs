@@ -1,16 +1,22 @@
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dbflux_core::PipelineState;
+use dbflux_driver_remote::AuditUnavailable;
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, OperatorCapability, OperatorEvent, OperatorOp, OperatorReply, ProfileSummary,
     SecretValue, SsoLoginOutcome, error_code,
 };
 use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
-use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
+use dbflux_machine_link::scripted::{ScriptedConnector, ScriptedMachine, unscripted};
+use dbflux_machine_link::{Connector, MachineRecord, Transport};
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_ui_base::app_state_entity::AppStateEntity;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt as _, BufReader, DuplexStream};
 use uuid::Uuid;
 
 use crate::Sidebar;
@@ -115,6 +121,63 @@ fn responder(
     }
 }
 
+const NOTICE: &str = "the audit row was not written";
+
+/// The scripted machine sends no audit notice with a reply, so this adds the
+/// daemon's to every finished sign-in and refused start that passes through.
+struct NoticingConnector {
+    inner: Arc<ScriptedConnector>,
+    unaudited: Arc<AtomicBool>,
+}
+
+impl Connector for NoticingConnector {
+    fn open<'a, 'b, 'c, 'out>(
+        &'a self,
+        machine: &'b MachineRecord,
+        pin_file: &'c Path,
+    ) -> Pin<Box<dyn Future<Output = Result<Transport, String>> + Send + 'out>>
+    where
+        'a: 'out,
+        'b: 'out,
+        'c: 'out,
+        Self: 'out,
+    {
+        Box::pin(async move {
+            let inner = self.inner.open(machine, pin_file).await?;
+            let (noticed, feed) = tokio::io::duplex(1024 * 1024);
+            tokio::spawn(add_notices(inner.reader, feed, self.unaudited.clone()));
+            Ok(Transport {
+                reader: Box::new(noticed),
+                writer: inner.writer,
+                process: inner.process,
+            })
+        })
+    }
+}
+
+async fn add_notices(
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    mut feed: DuplexStream,
+    unaudited: Arc<AtomicBool>,
+) {
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let mut frame: serde_json::Value = serde_json::from_str(&line).expect("a frame");
+        let ends_a_start =
+            frame["type"] == "sso_login_signed_in" || frame["code"] == error_code::SSO_LOGIN_FAILED;
+        if ends_a_start && unaudited.load(Ordering::SeqCst) {
+            frame["audit_unavailable"] = NOTICE.into();
+        }
+        if feed
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
 struct Started {
     profile_id: Uuid,
     profile_name: String,
@@ -128,6 +191,9 @@ struct Fixture {
     sidebar: Entity<Sidebar>,
     profiles: Vec<Uuid>,
     started: Arc<Mutex<Vec<Started>>>,
+    audit_notices: Box<dyn FnMut() -> Vec<AuditUnavailable>>,
+    /// While set, sign-in replies arrive with the daemon's audit notice.
+    unaudited_replies: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
 }
 
@@ -161,7 +227,11 @@ fn fixture_with(
         capabilities,
         responder(signed_in.clone(), started(URL)),
     );
-    let (host, directory, _keyring) = test_host_with_connector(machine.connector());
+    let unaudited_replies = Arc::new(AtomicBool::new(false));
+    let (host, directory, _keyring) = test_host_with_connector(Arc::new(NoticingConnector {
+        inner: machine.connector(),
+        unaudited: unaudited_replies.clone(),
+    }));
     let state = cx.update(|cx| {
         cx.new(|_| {
             let runtime = StorageRuntime::in_memory().expect("storage");
@@ -215,8 +285,16 @@ fn fixture_with(
         .detach();
     });
 
+    let mut receiver = state.read_with(window, |state, _| {
+        state.remote_audit_notices().take().expect("the notices")
+    });
+    let audit_notices: Box<dyn FnMut() -> Vec<AuditUnavailable>> =
+        Box::new(move || std::iter::from_fn(|| receiver.try_recv().ok()).collect());
+
     (
         Fixture {
+            audit_notices,
+            unaudited_replies,
             machine,
             signed_in,
             state,
@@ -305,7 +383,24 @@ impl Fixture {
         self.machine.push(OperatorEvent::SsoLoginFinished {
             login_id: "login-1".to_string(),
             outcome,
+            audit_unavailable: None,
         });
+    }
+
+    fn finish_login_unaudited(&self, outcome: SsoLoginOutcome) {
+        self.machine.push(OperatorEvent::SsoLoginFinished {
+            login_id: "login-1".to_string(),
+            outcome,
+            audit_unavailable: Some(NOTICE.to_string()),
+        });
+    }
+
+    /// The audit notices reported since the last call, as machine and words.
+    fn notices(&mut self) -> Vec<(String, String)> {
+        (self.audit_notices)()
+            .into_iter()
+            .map(|notice| (notice.machine, notice.detail))
+            .collect()
     }
 
     /// What closing the sign-in dialog of the `index`th profile does.
@@ -630,4 +725,129 @@ fn closing_the_dialog_ends_every_auth_profile_waiting_on_the_login(cx: &mut Test
     });
     assert_eq!(fixture.failure(0, window), None);
     assert_eq!(fixture.failure(2, window), None);
+}
+
+fn unaudited() -> Vec<(String, String)> {
+    vec![("vps-agents".to_string(), NOTICE.to_string())]
+}
+
+#[gpui::test]
+fn an_unaudited_result_is_reported_once_and_the_connects_still_open(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.connect(1, window);
+    wait_until(window, |_| fixture.shows_url(1));
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login_unaudited(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| {
+        fixture.connected(0, window) && fixture.connected(1, window)
+    });
+    assert_eq!(fixture.notices(), unaudited());
+}
+
+#[gpui::test]
+fn two_auth_profiles_of_an_unaudited_login_report_it_once(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+    fixture.connect(2, window);
+    wait_until(window, |_| fixture.shows_url(1));
+
+    fixture.signed_in.store(true, Ordering::SeqCst);
+    fixture.finish_login_unaudited(SsoLoginOutcome::SignedIn);
+
+    wait_until(window, |window| {
+        fixture.connected(0, window) && fixture.connected(2, window)
+    });
+    assert_eq!(fixture.notices(), unaudited());
+}
+
+#[gpui::test]
+fn an_unaudited_failed_login_is_reported_and_still_fails(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.shows_url(0));
+
+    fixture.finish_login_unaudited(SsoLoginOutcome::Denied);
+
+    wait_until(window, |window| fixture.settled(0, window));
+    assert_eq!(
+        fixture.failure(0, window).as_deref(),
+        Some("The sign-in was refused in the browser.")
+    );
+    assert_eq!(fixture.notices(), unaudited());
+}
+
+#[gpui::test]
+fn an_unaudited_signed_in_reply_is_reported_and_the_connect_opens(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    let signed_in = fixture.signed_in.clone();
+    let respond = responder(signed_in.clone(), OperatorReply::SsoLoginSignedIn);
+    fixture.machine.answer_with(move |op| {
+        if matches!(op, OperatorOp::StartSsoLogin { .. }) {
+            signed_in.store(true, Ordering::SeqCst);
+        }
+        respond(op)
+    });
+
+    fixture.connect(0, window);
+    wait_until(window, |window| fixture.connected(0, window));
+    assert_eq!(fixture.notices(), []);
+
+    fixture.signed_in.store(false, Ordering::SeqCst);
+    fixture.unaudited_replies.store(true, Ordering::SeqCst);
+    fixture.connect(1, window);
+    wait_until(window, |window| fixture.connected(1, window));
+    assert_eq!(fixture.notices(), unaudited());
+}
+
+#[gpui::test]
+fn an_unaudited_refused_start_is_reported_and_still_fails(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    fixture.machine.answer_with(responder(
+        fixture.signed_in.clone(),
+        error(error_code::SSO_LOGIN_FAILED, "the daemon's reason"),
+    ));
+    fixture.unaudited_replies.store(true, Ordering::SeqCst);
+
+    fixture.connect(0, window);
+    wait_until(window, |window| {
+        fixture.shown(0).is_some() && fixture.settled(0, window)
+    });
+
+    assert_eq!(
+        fixture.failure(0, window).as_deref(),
+        Some("the daemon's reason")
+    );
+    assert_eq!(fixture.notices(), unaudited());
+}
+
+#[gpui::test]
+fn a_cancelled_login_reports_the_notice_of_its_late_refusal(cx: &mut TestAppContext) {
+    let (mut fixture, window) = fixture(cx);
+    fixture
+        .machine
+        .hold(|op| matches!(op, OperatorOp::StartSsoLogin { .. }));
+    fixture.unaudited_replies.store(true, Ordering::SeqCst);
+
+    fixture.connect(0, window);
+    wait_until(window, |_| fixture.starts() == 1);
+    fixture.dismiss(0, window);
+    wait_until(window, |_| fixture.cancels() == 1);
+    fixture
+        .machine
+        .release(error(error_code::SSO_LOGIN_FAILED, "cancelled"));
+
+    let mut notices = Vec::new();
+    wait_until(window, |_| {
+        notices.extend(fixture.notices());
+        !notices.is_empty()
+    });
+    assert_eq!(notices, unaudited());
+    wait_until(window, |window| fixture.settled(0, window));
+    assert_eq!(fixture.shown_text(0).as_deref(), Some("Cancelled"));
+    assert_eq!(fixture.failure(0, window), None);
 }

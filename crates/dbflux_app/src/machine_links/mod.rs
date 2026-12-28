@@ -19,7 +19,7 @@ use dbflux_machine_link::{
     EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
     Noticed, PendingEnrollment,
 };
-pub use sign_in::{SignInFailure, SignInProgress, SignInRun, SignInWait};
+pub use sign_in::{SignInAudit, SignInFailure, SignInProgress, SignInRun, SignInWait};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
