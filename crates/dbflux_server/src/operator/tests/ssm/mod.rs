@@ -458,11 +458,23 @@ async fn a_write_still_gets_its_challenge_when_the_tunnel_has_died() {
     let group = *cli.groups().first().expect("a tunnel");
     kill_tunnel(group).await;
 
-    let (_, write, _) = mutations().remove(0);
-    let reply = peer.call(tunnel_op(&session_id, &write)).await;
+    let (_, write, call) = mutations().remove(0);
+    let written = || harness.database.calls().iter().any(|made| made == call);
+    let mut write = tunnel_op(&session_id, &write);
+    let reply = peer.call(write.clone()).await;
 
     assert_eq!(reply["code"], "confirmation_required", "{reply}");
-    assert!(reply["confirmation"].is_object(), "{reply}");
+    assert!(!written(), "it ran unconfirmed");
+
+    write["confirmation"] = json!({
+        "token": reply["confirmation"]["token"],
+        "phrase": reply["confirmation"]["phrase"],
+    });
+    let reply = peer.call(write).await;
+
+    assert_ne!(reply["type"], "error", "{reply}");
+    assert!(written());
+    assert_eq!(cli.groups().len(), 2, "the confirmed write opens a tunnel");
 }
 
 #[tokio::test]

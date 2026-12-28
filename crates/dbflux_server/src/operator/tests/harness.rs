@@ -823,7 +823,7 @@ pub(super) struct Harness {
     pub(super) database: Arc<FakeDatabase>,
     pub(super) profile_id: String,
     /// What the daemon's shutdown ends its SSM tunnels with.
-    #[cfg(feature = "aws")]
+    #[cfg(all(target_os = "linux", feature = "aws"))]
     pub(super) ssm_tunnels: Arc<crate::daemon::transport::ssm::SsmTunnels>,
     _scratch: tempfile::TempDir,
 }
@@ -1125,7 +1125,7 @@ impl Harness {
             Some(table) => transports.with_ssm_socket_table(table),
             None => transports,
         };
-        #[cfg(feature = "aws")]
+        #[cfg(all(target_os = "linux", feature = "aws"))]
         let ssm_tunnels = transports.ssm_tunnels();
         let transports: Arc<dyn dbflux_core::EgressTransport> = match setup.egress_mode {
             dbflux_core::DaemonEgressMode::Strict => Arc::new(transports),
@@ -1162,7 +1162,7 @@ impl Harness {
             server,
             database,
             profile_id,
-            #[cfg(feature = "aws")]
+            #[cfg(all(target_os = "linux", feature = "aws"))]
             ssm_tunnels,
             _scratch: scratch,
         }

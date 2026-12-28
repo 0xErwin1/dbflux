@@ -30,7 +30,7 @@ impl SocketTable {
 
     #[cfg(not(target_os = "linux"))]
     pub(super) fn is_owned_by(self, _port: u16, _group: Option<i32>) -> Result<bool, String> {
-        Ok(false)
+        Err(format!("this system has no {}", self.0))
     }
 
     /// The socket inodes that listen on an address `127.0.0.1:port` reaches:
