@@ -362,7 +362,10 @@ fn drop_lease(session: &OperatorSession) {
 /// connection so the next request opens another one.
 pub(super) fn end_failed_hop(session: &OperatorSession) -> Option<ChannelError> {
     let reason = hop_failure(session)?;
-    if let Ok(mut slot) = session.connection.try_lock() {
+    // Read again under the lock: another request may have replaced both.
+    if let Ok(mut slot) = session.connection.try_lock()
+        && hop_failure(session).is_some()
+    {
         slot.take();
         drop_lease(session);
     }

@@ -515,11 +515,12 @@ impl OperatorServer {
             Err(failure) => Err(failure),
         };
 
-        // A request that failed because its tunnel died says so.
-        let failed = !matches!(
-            &outcome,
-            Ok(Answer { body, .. }) if !matches!(body, DriverResponseBody::Error(_))
-        );
+        // A request that failed because its tunnel died says so. One that only
+        // waits to be confirmed did not, and its challenge has to arrive.
+        let failed = match &outcome {
+            Ok(Answer { body, .. }) => matches!(body, DriverResponseBody::Error(_)),
+            Err(failure) => failure.confirmation.is_none(),
+        };
         let outcome = match failed.then(|| end_failed_hop(&session)).flatten() {
             Some(failure) => Err(failure),
             None => outcome,

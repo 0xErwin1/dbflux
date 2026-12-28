@@ -24,14 +24,15 @@ enum Seen {
 }
 
 /// Answers a PostgreSQL startup with an error that names this server, after a
-/// TLS handshake when the client asks for one.
-fn answer(stream: &mut (impl Read + Write)) -> bool {
+/// TLS handshake when the client asks for one. `first` is what was read of it.
+fn answer(first: &[u8], stream: &mut (impl Read + Write)) -> bool {
+    let mut input = first.chain(&mut *stream);
     let mut length = [0_u8; 4];
-    if stream.read_exact(&mut length).is_err() {
+    if input.read_exact(&mut length).is_err() {
         return false;
     }
     let mut rest = vec![0_u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
-    if stream.read_exact(&mut rest).is_err() {
+    if input.read_exact(&mut rest).is_err() {
         return false;
     }
     let fields = b"SFATAL\0VFATAL\0C28000\0Mthe fake database was reached\0\0";
@@ -89,19 +90,19 @@ fn fake_database(home: &Path, certificate_name: &str) -> (PathBuf, mpsc::Receive
         for mut client in listener.incoming().flatten() {
             client.set_read_timeout(Some(BOUND)).expect("a timeout");
             let mut first = [0_u8; 8];
-            if client.peek(&mut first).is_err() {
+            if client.read_exact(&mut first).is_err() {
                 continue;
             }
             let outcome = if first == SSL_REQUEST {
-                let ready = client.read_exact(&mut first).is_ok() && client.write_all(b"S").is_ok();
+                let ready = client.write_all(b"S").is_ok();
                 let mut tls = rustls::ServerConnection::new(Arc::clone(&config)).expect("TLS");
                 let mut stream = rustls::Stream::new(&mut tls, &mut client);
-                if ready && answer(&mut stream) {
+                if ready && answer(&[], &mut stream) {
                     Seen::Startup { tls: true }
                 } else {
                     Seen::HandshakeFailed
                 }
-            } else if answer(&mut client) {
+            } else if answer(&first, &mut client) {
                 Seen::Startup { tls: false }
             } else {
                 continue;

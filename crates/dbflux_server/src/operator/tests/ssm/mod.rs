@@ -9,12 +9,13 @@ use std::process::Command;
 use std::time::Duration;
 
 use dbflux_core::auth::aws_profile_uuid;
-use dbflux_core::{AccessKind, ConnectionProfile, DbConfig};
+use dbflux_core::{AccessKind, ConnectionProfile, DbConfig, EnvironmentRule};
 use dbflux_ipc::driver_protocol::DriverRequestBody;
 use serde_json::{Value, json};
 
 use self::fake_cli::{BOUND, Cli, SIGNED_IN, Start, assert_gone, assert_running, isolated};
 use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup, tunnel_op};
+use super::tunnel_policy::{environment, mutations};
 
 mod fake_cli;
 mod teardown;
@@ -437,6 +438,31 @@ async fn a_tunnel_that_dies_is_reported_and_the_next_use_opens_another() {
     );
     assert_connected(&peer.call(browse(&session_id)).await);
     assert_eq!(cli.groups().len(), 2);
+}
+
+#[tokio::test]
+async fn a_write_still_gets_its_challenge_when_the_tunnel_has_died() {
+    let Some(home) = isolated(SIGNED_IN) else {
+        return;
+    };
+    let cli = Cli::new(&home);
+    let harness = daemon(environment(EnvironmentRule::TypedConfirmation)).await;
+    let mut peer = harness.full_peer().await;
+    let (session_id, reply) = connect(&harness, &mut peer).await;
+    assert_connected(&reply);
+    let group = *cli.groups().first().expect("a tunnel");
+    let killed = Command::new("sh")
+        .args(["-c", &format!("kill -9 -- -{group}")])
+        .status()
+        .expect("kill the tunnel this test started");
+    assert!(killed.success());
+    assert_gone(&[group]).await;
+
+    let (_, write, _) = mutations().remove(0);
+    let reply = peer.call(tunnel_op(&session_id, &write)).await;
+
+    assert_eq!(reply["code"], "confirmation_required", "{reply}");
+    assert!(reply["confirmation"].is_object(), "{reply}");
 }
 
 #[tokio::test]
