@@ -14,6 +14,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Changed
 
+* **Shorter remove and unlink dialogs for linked machines** — **Remove from machine…** and **Unlink machine…** now use the delete-connection dialog, adding only what the server makes necessary
 * **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
 
 ### Fixed

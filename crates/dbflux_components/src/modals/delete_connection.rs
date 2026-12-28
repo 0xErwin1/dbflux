@@ -5,7 +5,7 @@ use crate::primitives::{Icon, SurfaceRole, Text, surface};
 use crate::tokens::{FontSizes, Heights, Spacing};
 use dbflux_core::LogErr;
 use gpui::prelude::*;
-use gpui::{Context, EventEmitter, Window, div, px};
+use gpui::{App, Context, Div, EventEmitter, Window, div, px};
 use gpui_component::ActiveTheme;
 
 /// Debug selector of the box that shows the connection name, for layout tests.
@@ -95,57 +95,17 @@ impl Render for ModalDeleteConnection {
             return div().into_any_element();
         };
 
-        let theme = cx.theme();
-        let connection_name = request.connection_name.clone();
-        let has_open_documents = request.has_open_documents;
-
-        // Body: warning icon + description + connection name badge + optional sub-line.
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(Spacing::MD)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(Spacing::SM)
-                    .child(
-                        Icon::new(AppIcon::TriangleAlert)
-                            .size(Heights::ICON_SM)
-                            .color(theme.danger),
-                    )
-                    .child(
-                        // flex_1 + min_w_0 lets the description wrap to the
-                        // modal's width instead of overflowing past the
-                        // card edge (same pattern as the toast/banner fix).
-                        div().flex_1().min_w_0().child(
-                            Text::body(dbflux_i18n::t!("modals.delete_connection.warning"))
-                                .into_any_element(),
-                        ),
-                    ),
-            )
-            .child(
-                surface(SurfaceRole::Raised, cx)
-                    .debug_selector(|| DELETE_CONNECTION_NAME_SELECTOR.to_string())
-                    .w_full()
-                    .px(Spacing::SM)
-                    .py(Spacing::XS)
-                    .child(
-                        div()
-                            .text_size(FontSizes::SM)
-                            .font_family(crate::fonts::editor_family(cx))
-                            .text_color(theme.foreground)
-                            .child(connection_name),
-                    ),
-            )
-            .when(has_open_documents, |el| {
-                el.child(
-                    div()
-                        .text_size(FontSizes::SM)
-                        .text_color(theme.muted_foreground)
-                        .child(dbflux_i18n::t!("modals.delete_connection.documents_closed")),
-                )
-            });
+        let body = delete_body(
+            dbflux_i18n::t!("modals.delete_connection.warning"),
+            request.connection_name.clone(),
+            cx,
+        )
+        .when(request.has_open_documents, |el| {
+            el.child(delete_note(
+                dbflux_i18n::t!("modals.delete_connection.documents_closed"),
+                cx,
+            ))
+        });
 
         let on_cancel = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
             this.cancel(cx);
@@ -155,10 +115,7 @@ impl Render for ModalDeleteConnection {
             this.confirm(cx);
         });
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(Spacing::SM)
+        let footer = delete_footer()
             .child(
                 Button::new(
                     "delete-conn-cancel",
@@ -175,27 +132,93 @@ impl Render for ModalDeleteConnection {
                 .on_click(on_confirm),
             );
 
-        Modal::new(dbflux_i18n::t!("modals.delete_connection.title"))
-            .body(body)
-            .footer(footer)
-            .icon(AppIcon::Delete)
-            .variant(ModalVariant::Danger)
-            .width(px(460.0))
-            .focus_handle(self.focus.handle())
-            .on_close({
-                let entity = cx.entity().downgrade();
-                move |_, cx| {
-                    entity.update(cx, |this, cx| this.cancel(cx)).log_err();
-                }
-            })
-            .on_confirm({
-                let entity = cx.entity().downgrade();
-                move |_, cx| {
-                    entity.update(cx, |this, cx| this.confirm(cx)).log_err();
-                }
-            })
-            .into_any_element()
+        delete_modal(
+            dbflux_i18n::t!("modals.delete_connection.title"),
+            body,
+            footer,
+        )
+        .focus_handle(self.focus.handle())
+        .on_close({
+            let entity = cx.entity().downgrade();
+            move |_, cx| {
+                entity.update(cx, |this, cx| this.cancel(cx)).log_err();
+            }
+        })
+        .on_confirm({
+            let entity = cx.entity().downgrade();
+            move |_, cx| {
+                entity.update(cx, |this, cx| this.confirm(cx)).log_err();
+            }
+        })
+        .into_any_element()
     }
+}
+
+/// The body of a delete confirmation: what is about to happen, and the name it
+/// happens to. Callers append what else they have to say.
+pub fn delete_body(warning: String, name: String, cx: &App) -> Div {
+    let theme = cx.theme();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(Spacing::MD)
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(Spacing::SM)
+                .child(
+                    Icon::new(AppIcon::TriangleAlert)
+                        .size(Heights::ICON_SM)
+                        .color(theme.danger),
+                )
+                .child(
+                    // flex_1 + min_w_0 lets the description wrap to the
+                    // modal's width instead of overflowing past the card edge.
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Text::body(warning).into_any_element()),
+                ),
+        )
+        .child(
+            surface(SurfaceRole::Raised, cx)
+                .debug_selector(|| DELETE_CONNECTION_NAME_SELECTOR.to_string())
+                .w_full()
+                .px(Spacing::SM)
+                .py(Spacing::XS)
+                .child(
+                    div()
+                        .text_size(FontSizes::SM)
+                        .font_family(crate::fonts::editor_family(cx))
+                        .text_color(theme.foreground)
+                        .child(name),
+                ),
+        )
+}
+
+/// A muted line under the name of a delete confirmation.
+pub fn delete_note(text: String, cx: &App) -> Div {
+    div()
+        .text_size(FontSizes::SM)
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+/// The button row of a delete confirmation.
+pub fn delete_footer() -> Div {
+    div().flex().items_center().gap(Spacing::SM)
+}
+
+/// The frame of a delete confirmation; the caller adds its focus and keys.
+pub fn delete_modal(title: String, body: Div, footer: Div) -> Modal {
+    Modal::new(title)
+        .body(body)
+        .footer(footer)
+        .icon(AppIcon::Delete)
+        .variant(ModalVariant::Danger)
+        .width(px(460.0))
 }
 
 // ---------------------------------------------------------------------------
