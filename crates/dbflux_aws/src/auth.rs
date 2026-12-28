@@ -1944,12 +1944,22 @@ pub(crate) struct SdkTokenFile {
 /// The SDK names the file after the `sso_session`, or else after the
 /// `sso_start_url`, exactly as the AWS config writes either one.
 pub(crate) async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
-    let sections = crate::egress::load_shared_config(
+    token_file_of(&shared_sections(profile_name).await?, profile_name)
+}
+
+async fn shared_sections(profile_name: &str) -> Result<aws_config::profile::ProfileSet, DbError> {
+    crate::egress::load_shared_config(
         &aws_types::os_shim_internal::Env::real(),
         &aws_types::os_shim_internal::Fs::real(),
         Some(profile_name),
     )
-    .await?;
+    .await
+}
+
+fn token_file_of(
+    sections: &aws_config::profile::ProfileSet,
+    profile_name: &str,
+) -> Result<SdkTokenFile, DbError> {
     let missing = |what: String| DbError::InvalidProfile(what);
 
     let profile = sections.get_profile(profile_name).ok_or_else(|| {
@@ -2017,6 +2027,39 @@ pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthS
     }
 
     (!token.renewable).then_some(AuthSessionState::Expired)
+}
+
+/// The profile whose SSO session the SDK would use for `profile_name`: itself,
+/// or the one its roles reach through `source_profile`. It follows the SDK's
+/// own order, where static keys of a source profile end the chain.
+fn sso_source<'a>(
+    sections: &'a aws_config::profile::ProfileSet,
+    profile_name: &'a str,
+) -> Option<&'a str> {
+    let mut visited = vec![profile_name];
+
+    loop {
+        let name = *visited.last()?;
+        let profile = sections.get_profile(name)?;
+        let has = |key: &str| profile.get(key).is_some();
+
+        if visited.len() > 1 && has("aws_access_key_id") && has("aws_secret_access_key") {
+            return None;
+        }
+        match profile.get("source_profile").filter(|_| has("role_arn")) {
+            Some(source) if source != name => {
+                if visited.contains(&source) {
+                    return None;
+                }
+                visited.push(source);
+            }
+            _ => {
+                let earlier = has("credential_source") || has("web_identity_token_file");
+                let sso = has("sso_session") || has("sso_start_url");
+                return (sso && !earlier).then_some(name);
+            }
+        }
+    }
 }
 
 /// Whether the SDK may renew the token while a connect that starts now reads
@@ -2183,6 +2226,8 @@ impl Drop for Renewing {
 
 /// What a daemon knows of a profile's SSO session before the SDK reads it.
 struct DaemonSession {
+    /// The AWS profile to sign in with when it is not the selected one.
+    source: Option<String>,
     token_file: PathBuf,
     /// Whether this connect may renew the token, see [`may_renew`].
     may_renew: bool,
@@ -2204,7 +2249,9 @@ async fn daemon_session(profile_name: &str) -> Option<DaemonSession> {
     static RENEWALS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<RenewalLock>>>> =
         std::sync::LazyLock::new(Mutex::default);
 
-    let token_file = sdk_token_file(profile_name).await.ok()?.path;
+    let sections = shared_sections(profile_name).await.ok()?;
+    let source = sso_source(&sections, profile_name)?;
+    let token_file = token_file_of(&sections, source).ok()?.path;
     let may_renew = may_renew(&token_file);
     let renewal = Arc::clone(
         RENEWALS
@@ -2215,6 +2262,7 @@ async fn daemon_session(profile_name: &str) -> Option<DaemonSession> {
     );
 
     Some(DaemonSession {
+        source: (source != profile_name).then(|| source.to_string()),
         token_file,
         may_renew,
         renewal,
@@ -2285,11 +2333,18 @@ fn resolve_aws_credentials_blocking(
         .await
     });
 
-    outcome.unwrap_or_else(|_elapsed| {
+    let outcome = outcome.unwrap_or_else(|_elapsed| {
         // A name lookup still running must not delay the answer.
         runtime.shutdown_background();
         Err(unreachable())
-    })
+    });
+    // Only the profile that has the SSO session can be signed in.
+    match (outcome, session.and_then(|session| session.source)) {
+        (Err(DbError::LoginRequired { .. }), Some(profile_name)) => {
+            Err(DbError::LoginRequired { profile_name })
+        }
+        (outcome, _) => outcome,
+    }
 }
 
 /// Asks the SDK for the credentials of `profile_name`. `signed_out` is a
@@ -5541,6 +5596,98 @@ sso_region = us-east-1
 
             resolve_aws_credentials(&profile).await
         })
+    }
+
+    /// What the SDK reads of an AWS config with these contents.
+    fn sections_of(config: &str, selected: &str) -> aws_config::profile::ProfileSet {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config");
+        std::fs::write(&file, config).unwrap();
+        let env = aws_types::os_shim_internal::Env::from_slice(&[
+            ("AWS_CONFIG_FILE", file.to_str().unwrap()),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                home.path().join("none").to_str().unwrap(),
+            ),
+        ]);
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::egress::load_shared_config(
+                &env,
+                &aws_types::os_shim_internal::Fs::real(),
+                Some(selected),
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_sso_session_is_found_down_the_chain_the_sdk_follows() {
+        let sso_source_of = |config: &str, selected: &str| {
+            sso_source(&sections_of(config, selected), selected).map(ToString::to_string)
+        };
+        let role = |name: &str, source: &str| {
+            format!(
+                "[profile {name}]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = {source}\n"
+            )
+        };
+        let keys = "aws_access_key_id = fake\naws_secret_access_key = fake\n";
+        let team = "[profile team]\nsso_session = corp\n";
+
+        let chain = format!(
+            "{}{}{team}",
+            role("admin", "middle"),
+            role("middle", "team")
+        );
+        assert_eq!(sso_source_of(&chain, "admin").as_deref(), Some("team"));
+        assert_eq!(sso_source_of(team, "team").as_deref(), Some("team"));
+
+        let own = format!("{}sso_session = corp\n", role("admin", "admin"));
+        assert_eq!(sso_source_of(&own, "admin").as_deref(), Some("admin"));
+
+        // Without a role the SDK never looks at the source profile.
+        let no_role = format!("[profile admin]\nsource_profile = team\n{team}");
+        assert_eq!(sso_source_of(&no_role, "admin"), None);
+
+        let with_keys = format!("{}{team}{keys}", role("admin", "team"));
+        assert_eq!(sso_source_of(&with_keys, "admin"), None);
+
+        let cycle = format!("{}{}", role("a", "b"), role("b", "a"));
+        assert_eq!(sso_source_of(&cycle, "a"), None);
+        assert_eq!(sso_source_of(&role("a", "gone"), "a"), None);
+    }
+
+    #[test]
+    fn an_assumed_role_without_a_login_names_the_profile_to_sign_in_with() {
+        if !in_daemon_child("an_assumed_role_without_a_login_names_the_profile_to_sign_in_with") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join("config"),
+            format!(
+                "{CORP_CONFIG}[profile admin]\nrole_arn = arn:aws:iam::111122223333:role/admin\n\
+                 source_profile = team\nregion = us-east-1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(home.join(".aws/sso/cache")).unwrap();
+        let (_, runtime) = answering_daemon(FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Credentials,
+        });
+        let admin = AuthProfile::new(
+            "admin",
+            "aws-shared-credentials",
+            HashMap::from([("profile_name".to_string(), "admin".to_string())]),
+        );
+
+        let result = runtime.block_on(resolve_aws_credentials(&admin));
+
+        assert!(
+            matches!(&result, Err(DbError::LoginRequired { profile_name }) if profile_name == "team"),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]

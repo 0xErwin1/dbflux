@@ -895,6 +895,9 @@ with `start_sso_login`:
  "message": "Login required for auth profile 'dev': …", "auth_profile": "dev"}
 ```
 
+When the connection's AWS profile takes a role through `source_profile`, the name is the
+profile that has the SSO session, because that is the one to sign in with.
+
 Any other client gets an `error` with the code `login_required` and the same message.
 When AWS SSO cannot be reached to check or renew the session, or does not answer within
 30 seconds, the connect is `connect_failed`. That limit includes the wait for another
