@@ -845,18 +845,26 @@ fn build_aws_value_providers_blocking(
     let region = sdk_region_provider(region, profile_name);
     let profile_name = profile_name.map(ToOwned::to_owned);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|err| {
-            DbError::ValueResolutionFailed(format!(
-                "Failed to create Tokio runtime for AWS provider init: {}",
-                err
-            ))
-        })?;
+    // The caller may be running inside a runtime, where this thread can neither
+    // block on another one nor drop it.
+    let load = move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                DbError::ValueResolutionFailed(format!(
+                    "Failed to create Tokio runtime for AWS provider init: {}",
+                    err
+                ))
+            })?;
 
-    let sdk_config = runtime.block_on(load_value_source_sdk_config(profile_name, region, None))?;
+        runtime.block_on(load_value_source_sdk_config(profile_name, region, None))
+    };
+
+    let sdk_config = std::thread::scope(|scope| scope.spawn(load).join()).map_err(|_| {
+        DbError::ValueResolutionFailed("AWS provider init thread terminated".to_string())
+    })??;
 
     Ok((
         AwsSecretsManagerProvider::new(sdk_config.clone()),
@@ -1936,12 +1944,22 @@ pub(crate) struct SdkTokenFile {
 /// The SDK names the file after the `sso_session`, or else after the
 /// `sso_start_url`, exactly as the AWS config writes either one.
 pub(crate) async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
-    let sections = crate::egress::load_shared_config(
+    token_file_of(&shared_sections(profile_name).await?, profile_name)
+}
+
+async fn shared_sections(profile_name: &str) -> Result<aws_config::profile::ProfileSet, DbError> {
+    crate::egress::load_shared_config(
         &aws_types::os_shim_internal::Env::real(),
         &aws_types::os_shim_internal::Fs::real(),
         Some(profile_name),
     )
-    .await?;
+    .await
+}
+
+fn token_file_of(
+    sections: &aws_config::profile::ProfileSet,
+    profile_name: &str,
+) -> Result<SdkTokenFile, DbError> {
     let missing = |what: String| DbError::InvalidProfile(what);
 
     let profile = sections.get_profile(profile_name).ok_or_else(|| {
@@ -1973,33 +1991,86 @@ pub(crate) async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, D
     })
 }
 
-/// Judges a token file the SDK reads. `None` when the access token is due and
-/// the file holds what renews it.
-pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
-    let Some(token) = std::fs::read_to_string(cache_file)
-        .ok()
-        .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
-    else {
-        return Some(AuthSessionState::LoginRequired);
-    };
+/// What a daemon reads of a token file the SDK reads.
+struct SdkToken {
+    expires_at: chrono::DateTime<Utc>,
+    /// The file holds what renews the access token.
+    renewable: bool,
+}
+
+fn read_sdk_token(cache_file: &std::path::Path) -> Option<SdkToken> {
+    let contents = std::fs::read_to_string(cache_file).ok()?;
+    let token: serde_json::Value = serde_json::from_str(&contents).ok()?;
     let text = |name: &str| token.get(name).and_then(serde_json::Value::as_str);
     let time = |name: &str| text(name).and_then(parse_sso_expiry);
 
-    let (Some(_), Some(expires_at)) = (text("accessToken"), time("expiresAt")) else {
+    text("accessToken")?;
+    Some(SdkToken {
+        expires_at: time("expiresAt")?,
+        renewable: ["refreshToken", "clientId", "clientSecret"]
+            .into_iter()
+            .all(|name| text(name).is_some())
+            && time("registrationExpiresAt").is_some_and(|until| until > Utc::now()),
+    })
+}
+
+/// Judges a token file the SDK reads. `None` when the access token is due and
+/// the file holds what renews it.
+pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
+    let Some(token) = read_sdk_token(cache_file) else {
         return Some(AuthSessionState::LoginRequired);
     };
-    if Utc::now() < expires_at - chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS) {
+    if Utc::now() < token.expires_at - chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS) {
         return Some(AuthSessionState::Valid {
-            expires_at: Some(expires_at),
+            expires_at: Some(token.expires_at),
         });
     }
 
-    let renewable = ["refreshToken", "clientId", "clientSecret"]
-        .into_iter()
-        .all(|name| text(name).is_some())
-        && time("registrationExpiresAt").is_some_and(|until| until > Utc::now());
+    (!token.renewable).then_some(AuthSessionState::Expired)
+}
 
-    (!renewable).then_some(AuthSessionState::Expired)
+/// The profile whose SSO session the SDK would use for `profile_name`: itself,
+/// or the one its roles reach through `source_profile`. It follows the SDK's
+/// own order, where static keys of a source profile end the chain.
+fn sso_source<'a>(
+    sections: &'a aws_config::profile::ProfileSet,
+    profile_name: &'a str,
+) -> Option<&'a str> {
+    let mut visited = vec![profile_name];
+
+    loop {
+        let name = *visited.last()?;
+        let profile = sections.get_profile(name)?;
+        let has = |key: &str| profile.get(key).is_some();
+
+        if visited.len() > 1 && has("aws_access_key_id") && has("aws_secret_access_key") {
+            return None;
+        }
+        match profile.get("source_profile").filter(|_| has("role_arn")) {
+            Some(source) if source != name => {
+                if visited.contains(&source) {
+                    return None;
+                }
+                visited.push(source);
+            }
+            _ => {
+                let earlier = has("credential_source") || has("web_identity_token_file");
+                let sso = has("sso_session") || has("sso_start_url");
+                return (sso && !earlier).then_some(name);
+            }
+        }
+    }
+}
+
+/// Whether the SDK may renew the token while a connect that starts now reads
+/// it. It renews in the last five minutes, and the connect may read the file as
+/// late as its deadline, so the margin is both together.
+fn may_renew(cache_file: &std::path::Path) -> bool {
+    let margin =
+        chrono::Duration::seconds(SSO_EXPIRY_BUFFER_SECS + DAEMON_DEADLINE.as_secs().cast_signed());
+
+    read_sdk_token(cache_file)
+        .is_some_and(|token| token.renewable && Utc::now() + margin >= token.expires_at)
 }
 
 /// Checks the SSO token cache for a valid, non-expired token.
@@ -2105,6 +2176,105 @@ async fn resolve_aws_credentials(profile: &AuthProfile) -> Result<ResolvedCreden
     }
 }
 
+/// How long a daemon waits for a profile's credentials, the wait for the
+/// session's renewal included.
+#[cfg(not(test))]
+const DAEMON_DEADLINE: Duration = dbflux_core::auth::AUTH_STAGE_BUDGET;
+#[cfg(test)]
+const DAEMON_DEADLINE: Duration = Duration::from_secs(3);
+
+/// One SSO session's renewal, held by one connect at a time.
+#[derive(Debug, Default)]
+struct RenewalLock {
+    held: Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+struct Renewing(Arc<RenewalLock>);
+
+impl Renewing {
+    /// `None` when another connect still holds `lock` at `deadline`.
+    fn wait(lock: &Arc<RenewalLock>, deadline: std::time::Instant) -> Option<Self> {
+        let held = lock
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (mut held, _) = lock
+            .released
+            .wait_timeout_while(held, remaining, |held| *held)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *held {
+            return None;
+        }
+        *held = true;
+
+        Some(Self(Arc::clone(lock)))
+    }
+}
+
+impl Drop for Renewing {
+    fn drop(&mut self) {
+        *self
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        self.0.released.notify_all();
+    }
+}
+
+/// What a daemon knows of a profile's SSO session before the SDK reads it.
+struct DaemonSession {
+    /// The AWS profile to sign in with when it is not the selected one.
+    source: Option<String>,
+    token_file: PathBuf,
+    /// Whether this connect may renew the token, see [`may_renew`].
+    may_renew: bool,
+    renewal: Arc<RenewalLock>,
+}
+
+impl DaemonSession {
+    /// Without a usable token file the SDK fails before it ever asks SSO.
+    fn signed_out(&self) -> bool {
+        matches!(
+            sso_token_file_state(&self.token_file),
+            Some(AuthSessionState::LoginRequired | AuthSessionState::Expired)
+        )
+    }
+}
+
+/// `None` for a profile without an SSO session.
+async fn daemon_session(profile_name: &str) -> Option<DaemonSession> {
+    static RENEWALS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Arc<RenewalLock>>>> =
+        std::sync::LazyLock::new(Mutex::default);
+
+    let sections = shared_sections(profile_name).await.ok()?;
+    let source = sso_source(&sections, profile_name)?;
+    let token_file = token_file_of(&sections, source).ok()?.path;
+    let may_renew = may_renew(&token_file);
+    let renewal = Arc::clone(
+        RENEWALS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(token_file.clone())
+            .or_default(),
+    );
+
+    Some(DaemonSession {
+        source: (source != profile_name).then(|| source.to_string()),
+        token_file,
+        may_renew,
+        renewal,
+    })
+}
+
+fn aws_unreachable(purpose: &str, auth_profile_name: &str) -> DbError {
+    DbError::connection_failed(format!(
+        "Could not reach AWS {purpose} auth profile '{auth_profile_name}'; try again"
+    ))
+}
+
 /// Blocking implementation of AWS credential resolution.
 /// Creates its own single-threaded Tokio runtime internally.
 fn resolve_aws_credentials_blocking(
@@ -2112,12 +2282,6 @@ fn resolve_aws_credentials_blocking(
     profile_name: Option<String>,
     region: Option<String>,
 ) -> Result<ResolvedCredentials, DbError> {
-    let aws_profile_label = profile_name
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("<default>")
-        .to_string();
-
     // The AWS SDK internally spawns tasks and uses timers that require a
     // multi-threaded Tokio runtime with a reactor. `new_current_thread` is
     // insufficient here — use `new_multi_thread` with a small thread pool.
@@ -2132,75 +2296,142 @@ fn resolve_aws_credentials_blocking(
             ))
         })?;
 
+    if !crate::egress::is_daemon_mode() {
+        return runtime.block_on(sdk_credentials(
+            auth_profile_name,
+            profile_name,
+            region,
+            false,
+        ));
+    }
+
+    // AWS may not answer at all, and a connect that waits on it holds the
+    // session's renewal, so the whole of it ends at one deadline.
+    let deadline = std::time::Instant::now() + DAEMON_DEADLINE;
+    let unreachable = || aws_unreachable("for the credentials of", auth_profile_name);
+    let session = profile_name
+        .as_deref()
+        .and_then(|name| runtime.block_on(daemon_session(name)));
+
+    // AWS may replace the refresh token on every renewal, so a daemon renews a
+    // session one connect at a time, and the next one reads the renewed file.
+    let due = session.as_ref().filter(|session| session.may_renew);
+    let renewing = match due {
+        Some(session) => Some(Renewing::wait(&session.renewal, deadline).ok_or_else(unreachable)?),
+        None => None,
+    };
+    // The connect that held it may have renewed the token meanwhile, and then
+    // there is nothing left to hold it for.
+    let _renewing = renewing.filter(|_| due.is_some_and(|due| may_renew(&due.token_file)));
+    let signed_out = session.as_ref().is_some_and(DaemonSession::signed_out);
+
+    let outcome = runtime.block_on(async {
+        tokio::time::timeout_at(
+            deadline.into(),
+            sdk_credentials(auth_profile_name, profile_name, region, signed_out),
+        )
+        .await
+    });
+
+    let outcome = outcome.unwrap_or_else(|_elapsed| {
+        // A name lookup still running must not delay the answer.
+        runtime.shutdown_background();
+        Err(unreachable())
+    });
+    // Only the profile that has the SSO session can be signed in.
+    match (outcome, session.and_then(|session| session.source)) {
+        (Err(DbError::LoginRequired { .. }), Some(profile_name)) => {
+            Err(DbError::LoginRequired { profile_name })
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// Asks the SDK for the credentials of `profile_name`. `signed_out` is a
+/// daemon's finding that no usable token file is there to ask with.
+async fn sdk_credentials(
+    auth_profile_name: &str,
+    profile_name: Option<String>,
+    region: Option<String>,
+    signed_out: bool,
+) -> Result<ResolvedCredentials, DbError> {
+    let aws_profile_label = profile_name
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or("<default>")
+        .to_string();
     let refresh = crate::egress::RefreshWatch::default();
 
-    runtime.block_on(async move {
-        let region_provider = sdk_region_provider(region.as_deref(), profile_name.as_deref());
-        let mut config_loader =
-            aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region_provider);
+    let region_provider = sdk_region_provider(region.as_deref(), profile_name.as_deref());
+    let mut config_loader =
+        aws_config::defaults(aws_config::BehaviorVersion::latest()).region(region_provider);
 
-        if let Some(name) = &profile_name {
-            config_loader = config_loader.profile_name(name);
-        }
+    if let Some(name) = &profile_name {
+        config_loader = config_loader.profile_name(name);
+    }
 
-        let sdk_config = crate::egress::process_egress()
-            .load_watched(config_loader, profile_name.as_deref(), &refresh)
-            .await?;
-        let region = sdk_config
-            .region()
-            .map(ToString::to_string)
-            .unwrap_or_else(|| FALLBACK_REGION.to_string());
+    let sdk_config = crate::egress::process_egress()
+        .load_watched(config_loader, profile_name.as_deref(), &refresh)
+        .await?;
+    let region = sdk_config
+        .region()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| FALLBACK_REGION.to_string());
 
-        let creds = sdk_config
-            .credentials_provider()
-            .ok_or_else(|| {
-                DbError::ValueResolutionFailed(format!(
-                    "No credentials provider found in AWS SDK config (aws_profile={}, region={})",
-                    aws_profile_label, region
-                ))
-            })?
-            .provide_credentials()
-            .await
-            .map_err(|err| {
-                credential_failure(
-                    &err,
-                    crate::egress::is_daemon_mode(),
-                    refresh.unanswered(),
-                    auth_profile_name,
-                    &aws_profile_label,
-                    &region,
-                )
-            })?;
+    let creds = sdk_config
+        .credentials_provider()
+        .ok_or_else(|| {
+            DbError::ValueResolutionFailed(format!(
+                "No credentials provider found in AWS SDK config (aws_profile={}, region={})",
+                aws_profile_label, region
+            ))
+        })?
+        .provide_credentials()
+        .await
+        .map_err(|err| {
+            if signed_out {
+                return DbError::LoginRequired {
+                    profile_name: auth_profile_name.to_string(),
+                };
+            }
+            credential_failure(
+                &err,
+                crate::egress::is_daemon_mode(),
+                refresh.unanswered(),
+                auth_profile_name,
+                &aws_profile_label,
+                &region,
+            )
+        })?;
 
-        let mut fields = std::collections::HashMap::new();
-        fields.insert(
-            "access_key_id".to_string(),
-            creds.access_key_id().to_string(),
-        );
-        fields.insert("region".to_string(), region);
+    let mut fields = std::collections::HashMap::new();
+    fields.insert(
+        "access_key_id".to_string(),
+        creds.access_key_id().to_string(),
+    );
+    fields.insert("region".to_string(), region);
 
-        let mut secret_fields = std::collections::HashMap::new();
+    let mut secret_fields = std::collections::HashMap::new();
+    secret_fields.insert(
+        "secret_access_key".to_string(),
+        SecretString::from(creds.secret_access_key().to_string()),
+    );
+    if let Some(token) = creds.session_token() {
         secret_fields.insert(
-            "secret_access_key".to_string(),
-            SecretString::from(creds.secret_access_key().to_string()),
+            "session_token".to_string(),
+            SecretString::from(token.to_string()),
         );
-        if let Some(token) = creds.session_token() {
-            secret_fields.insert(
-                "session_token".to_string(),
-                SecretString::from(token.to_string()),
-            );
-        }
+    }
 
-        if let Some(expiry) = creds.expiry() {
-            let dt = chrono::DateTime::<Utc>::from(expiry);
-            fields.insert("expires_at".to_string(), dt.to_rfc3339());
-        }
+    if let Some(expiry) = creds.expiry() {
+        let dt = chrono::DateTime::<Utc>::from(expiry);
+        fields.insert("expires_at".to_string(), dt.to_rfc3339());
+    }
 
-        Ok(ResolvedCredentials {
-            fields,
-            secret_fields,
-            provider_data: Some(Arc::new(sdk_config)),
-        })
+    Ok(ResolvedCredentials {
+        fields,
+        secret_fields,
+        provider_data: Some(Arc::new(sdk_config)),
     })
 }
 
@@ -2247,10 +2478,10 @@ fn credential_failure(
 
     // With the refresh unanswered, the portal only ever saw the old token.
     if daemon && refresh_unanswered && (rejected || portal_failed) {
-        return DbError::connection_failed(format!(
-            "Could not reach AWS to renew the SSO session of auth profile \
-             '{auth_profile_name}'; try again"
-        ));
+        return aws_unreachable("to renew the SSO session of", auth_profile_name);
+    }
+    if daemon && portal_failed {
+        return aws_unreachable("for the credentials of", auth_profile_name);
     }
 
     if daemon && rejected {
@@ -4775,45 +5006,61 @@ sso_region = us-east-1
         sso_role_name = Reader\nregion = us-east-1\n[sso-session corp]\nsso_region = us-east-1\n\
         sso_start_url = https://example.awsapps.com/start\n";
 
-    /// Runs `test` again in a child process with its own AWS files, becomes a
-    /// daemon there with `aws` answering, and returns the session check's
-    /// result. `None` in the parent, after the child passed.
-    fn daemon_session_check(test: &str, aws: FakeAws) -> Option<Result<AuthSessionState, DbError>> {
+    /// Keeps the parent's AWS endpoint overrides out of an isolated test.
+    fn drop_endpoint_variables(command: &mut std::process::Command) {
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AWS_ENDPOINT_URL") {
+                command.env_remove(name);
+            }
+        }
+    }
+
+    /// In the parent, runs `test` again in a child process with its own AWS
+    /// files and an expired renewable token, and returns `false` once the child
+    /// passed. `true` in the child.
+    fn in_daemon_child(test: &str) -> bool {
         const CHILD: &str = "DBFLUX_TEST_DAEMON_SESSION_CHILD";
 
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let cache = home.path().join(".aws").join("sso").join("cache");
-            std::fs::create_dir_all(&cache).unwrap();
-            std::fs::write(home.path().join("config"), CORP_CONFIG).unwrap();
-            std::fs::write(
-                cache.join(format!("{}.json", hex::encode(Sha1::digest(b"corp")))),
-                expired_renewable_token(),
-            )
-            .unwrap();
-
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &format!("auth::tests::{test}"), "--nocapture"])
-                .env(CHILD, "1")
-                .env("HOME", home.path())
-                .env("AWS_CONFIG_FILE", home.path().join("config"))
-                .env("AWS_SHARED_CREDENTIALS_FILE", home.path().join("none"))
-                .env("AWS_EC2_METADATA_DISABLED", "true")
-                .env_remove("AWS_PROFILE")
-                .env_remove("AWS_ACCESS_KEY_ID")
-                .env_remove("AWS_SECRET_ACCESS_KEY")
-                .env_remove("AWS_SESSION_TOKEN")
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return None;
+        if std::env::var_os(CHILD).is_some() {
+            return true;
         }
 
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".aws").join("sso").join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(home.path().join("config"), CORP_CONFIG).unwrap();
+        std::fs::write(
+            cache.join(format!("{}.json", hex::encode(Sha1::digest(b"corp")))),
+            expired_renewable_token(),
+        )
+        .unwrap();
+
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        drop_endpoint_variables(&mut command);
+        let output = command
+            .args(["--exact", &format!("auth::tests::{test}"), "--nocapture"])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("AWS_CONFIG_FILE", home.path().join("config"))
+            .env("AWS_SHARED_CREDENTIALS_FILE", home.path().join("none"))
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env_remove("AWS_PROFILE")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    /// Becomes a daemon with `aws` answering for AWS.
+    fn answering_daemon(aws: impl HttpClient + 'static) -> (AuthProfile, tokio::runtime::Runtime) {
         crate::egress::enter_daemon_mode();
         crate::egress::TEST_HTTP_CLIENT
             .set(aws_smithy_runtime_api::client::http::SharedHttpClient::new(
@@ -4830,7 +5077,94 @@ sso_region = us-east-1
             .build()
             .unwrap();
 
+        (profile, runtime)
+    }
+
+    /// The session check's result in a daemon child of `test` with `aws`
+    /// answering. `None` in the parent, after the child passed.
+    fn daemon_session_check(test: &str, aws: FakeAws) -> Option<Result<AuthSessionState, DbError>> {
+        if !in_daemon_child(test) {
+            return None;
+        }
+        let (profile, runtime) = answering_daemon(aws);
+
         Some(runtime.block_on(AwsSsoAuthProvider::new().validate_session(&profile)))
+    }
+
+    /// A token service that rotates refresh tokens: only the first renewal with
+    /// the cached one is answered. It holds that answer until a second renewal
+    /// arrives, for as long as one that was going to arrive would take.
+    #[derive(Debug, Clone)]
+    struct RotatingAws {
+        renewals: Arc<std::sync::atomic::AtomicUsize>,
+        second: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl HttpConnector for RotatingAws {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            let renewal = request.uri().starts_with("https://oidc.");
+            let aws = self.clone();
+
+            HttpConnectorFuture::new(async move {
+                let answer = if !renewal {
+                    Answer::Credentials
+                } else if aws
+                    .renewals
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    let arrival =
+                        tokio::time::timeout(Duration::from_secs(1), aws.second.acquire()).await;
+                    drop(arrival);
+                    Answer::Token
+                } else {
+                    aws.second.add_permits(1);
+                    Answer::Error(400, "InvalidGrantException")
+                };
+
+                FakeAws {
+                    oidc: answer,
+                    portal: answer,
+                }
+                .call(request)
+                .await
+            })
+        }
+    }
+
+    impl HttpClient for RotatingAws {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn two_connects_renew_one_session_once() {
+        if !in_daemon_child("two_connects_renew_one_session_once") {
+            return;
+        }
+        let aws = RotatingAws {
+            renewals: Arc::default(),
+            second: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let renewals = Arc::clone(&aws.renewals);
+        let (profile, runtime) = answering_daemon(aws);
+
+        let (first, second) = runtime.block_on(async {
+            futures_lite::future::zip(
+                resolve_aws_credentials(&profile),
+                resolve_aws_credentials(&profile),
+            )
+            .await
+        });
+
+        assert!(first.is_ok(), "{:?}", first.err());
+        assert!(second.is_ok(), "{:?}", second.err());
+        assert_eq!(renewals.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     fn assert_unreachable(result: Result<AuthSessionState, DbError>) {
@@ -4905,19 +5239,192 @@ sso_region = us-east-1
     }
 
     #[test]
-    fn a_portal_failure_after_a_renewal_keeps_its_own_error() {
+    fn a_portal_failure_after_a_renewal_is_a_connection_failure() {
         let aws = FakeAws {
             oidc: Answer::Token,
             portal: Answer::Refused,
         };
-        if let Some(result) =
-            daemon_session_check("a_portal_failure_after_a_renewal_keeps_its_own_error", aws)
-        {
+        if let Some(result) = daemon_session_check(
+            "a_portal_failure_after_a_renewal_is_a_connection_failure",
+            aws,
+        ) {
+            assert_unreachable(result);
+        }
+    }
+
+    #[test]
+    fn a_portal_refusal_that_is_no_outage_keeps_its_own_error() {
+        let aws = FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Error(404, "ResourceNotFoundException"),
+        };
+        if let Some(result) = daemon_session_check(
+            "a_portal_refusal_that_is_no_outage_keeps_its_own_error",
+            aws,
+        ) {
             assert!(
                 matches!(result, Err(DbError::ValueResolutionFailed(_))),
                 "{result:?}"
             );
         }
+    }
+
+    /// A token service that reads the first renewal to its end and never
+    /// answers it, and answers every later call.
+    #[derive(Debug, Clone)]
+    struct HungRenewal {
+        renewals: Arc<std::sync::atomic::AtomicUsize>,
+        /// A permit once the first renewal was read.
+        received: Arc<tokio::sync::Semaphore>,
+        /// A permit once the connect that sent it gave it up.
+        given_up: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl HungRenewal {
+        fn new() -> Self {
+            Self {
+                renewals: Arc::default(),
+                received: Arc::new(tokio::sync::Semaphore::new(0)),
+                given_up: Arc::new(tokio::sync::Semaphore::new(0)),
+            }
+        }
+    }
+
+    struct GivenUp(Arc<tokio::sync::Semaphore>);
+
+    impl Drop for GivenUp {
+        fn drop(&mut self) {
+            self.0.add_permits(1);
+        }
+    }
+
+    impl HttpConnector for HungRenewal {
+        fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
+            let renewal = request.uri().starts_with("https://oidc.");
+            let aws = self.clone();
+
+            HttpConnectorFuture::new(async move {
+                if renewal
+                    && aws
+                        .renewals
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        == 0
+                {
+                    let _given_up = GivenUp(Arc::clone(&aws.given_up));
+                    // The SDK's stalled-upload check trips on an unread body.
+                    let body = request.take_body();
+                    let read = http_body_util::BodyExt::collect(body).await;
+                    assert!(read.is_ok(), "the renewal has a body");
+                    aws.received.add_permits(1);
+                    std::future::pending::<()>().await;
+                }
+
+                let answer = if renewal {
+                    Answer::Token
+                } else {
+                    Answer::Credentials
+                };
+                FakeAws {
+                    oidc: answer,
+                    portal: answer,
+                }
+                .call(request)
+                .await
+            })
+        }
+    }
+
+    impl HttpClient for HungRenewal {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    async fn within_bound<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(15), future)
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    #[test]
+    fn an_unanswered_renewal_does_not_block_later_connects() {
+        if !in_daemon_child("an_unanswered_renewal_does_not_block_later_connects") {
+            return;
+        }
+        let aws = HungRenewal::new();
+        let (received, given_up) = (Arc::clone(&aws.received), Arc::clone(&aws.given_up));
+        let (profile, runtime) = answering_daemon(aws);
+
+        runtime.block_on(async {
+            // The first connect is abandoned once AWS has its renewal.
+            within_bound(
+                "the renewal never reached AWS",
+                futures_lite::future::or(
+                    async {
+                        let early = resolve_aws_credentials(&profile).await;
+                        panic!("answered without AWS: {:?}", early.err());
+                    },
+                    async {
+                        received
+                            .acquire()
+                            .await
+                            .expect("an open semaphore")
+                            .forget();
+                    },
+                ),
+            )
+            .await;
+
+            // One that queues behind it ends too, renewed or not.
+            let queued = within_bound(
+                "the queued connect still waits",
+                resolve_aws_credentials(&profile),
+            )
+            .await;
+            assert!(
+                matches!(queued, Ok(_) | Err(DbError::ConnectionFailed(_))),
+                "{:?}",
+                queued.err()
+            );
+            within_bound(
+                "the abandoned renewal was never given up",
+                given_up.acquire(),
+            )
+            .await
+            .expect("an open semaphore")
+            .forget();
+
+            let later = within_bound(
+                "a later connect still waits",
+                resolve_aws_credentials(&profile),
+            )
+            .await;
+            assert!(later.is_ok(), "{:?}", later.err());
+        });
+    }
+
+    #[test]
+    fn a_renewal_aws_never_answers_reports_it_unreachable() {
+        if !in_daemon_child("a_renewal_aws_never_answers_reports_it_unreachable") {
+            return;
+        }
+        let (profile, runtime) = answering_daemon(HungRenewal::new());
+
+        let result = runtime.block_on(within_bound(
+            "the connect still waits",
+            resolve_aws_credentials(&profile),
+        ));
+
+        assert!(
+            matches!(&result, Err(DbError::ConnectionFailed(error))
+                if error.message.contains("Could not reach AWS") && error.message.contains("team")),
+            "{:?}",
+            result.err()
+        );
     }
 
     #[test]
@@ -5059,16 +5566,227 @@ sso_region = us-east-1
         }
     }
 
+    /// Rewrites the daemon child's token so it has `seconds` left and can be
+    /// renewed.
+    fn write_corp_token(seconds: i64) {
+        let expires_at = (Utc::now() + chrono::Duration::seconds(seconds))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let cache = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".aws/sso/cache");
+        std::fs::write(
+            cache.join(format!("{}.json", hex::encode(Sha1::digest(b"corp")))),
+            format!(
+                r#"{{"accessToken":"fake","expiresAt":"{expires_at}",{RENEWS},"registrationExpiresAt":"2999-01-01T00:00:00Z"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// A daemon child's connect for a token with `seconds` left, while another
+    /// connect holds the session's renewal.
+    fn connect_while_renewal_is_held(seconds: i64) -> Result<ResolvedCredentials, DbError> {
+        write_corp_token(seconds);
+        let (profile, runtime) = answering_daemon(FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Credentials,
+        });
+
+        runtime.block_on(async {
+            let session = daemon_session("team").await.unwrap();
+            let _held = Renewing::wait(&session.renewal, std::time::Instant::now()).unwrap();
+
+            resolve_aws_credentials(&profile).await
+        })
+    }
+
+    /// What the SDK reads of an AWS config with these contents.
+    fn sections_of(config: &str, selected: &str) -> aws_config::profile::ProfileSet {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("config");
+        std::fs::write(&file, config).unwrap();
+        let env = aws_types::os_shim_internal::Env::from_slice(&[
+            ("AWS_CONFIG_FILE", file.to_str().unwrap()),
+            (
+                "AWS_SHARED_CREDENTIALS_FILE",
+                home.path().join("none").to_str().unwrap(),
+            ),
+        ]);
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::egress::load_shared_config(
+                &env,
+                &aws_types::os_shim_internal::Fs::real(),
+                Some(selected),
+            ))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_sso_session_is_found_down_the_chain_the_sdk_follows() {
+        let sso_source_of = |config: &str, selected: &str| {
+            sso_source(&sections_of(config, selected), selected).map(ToString::to_string)
+        };
+        let role = |name: &str, source: &str| {
+            format!(
+                "[profile {name}]\nrole_arn = arn:aws:iam::1:role/x\nsource_profile = {source}\n"
+            )
+        };
+        let keys = "aws_access_key_id = fake\naws_secret_access_key = fake\n";
+        let team = "[profile team]\nsso_session = corp\n";
+
+        let chain = format!(
+            "{}{}{team}",
+            role("admin", "middle"),
+            role("middle", "team")
+        );
+        assert_eq!(sso_source_of(&chain, "admin").as_deref(), Some("team"));
+        assert_eq!(sso_source_of(team, "team").as_deref(), Some("team"));
+
+        let own = format!("{}sso_session = corp\n", role("admin", "admin"));
+        assert_eq!(sso_source_of(&own, "admin").as_deref(), Some("admin"));
+
+        // Without a role the SDK never looks at the source profile.
+        let no_role = format!("[profile admin]\nsource_profile = team\n{team}");
+        assert_eq!(sso_source_of(&no_role, "admin"), None);
+
+        let with_keys = format!("{}{team}{keys}", role("admin", "team"));
+        assert_eq!(sso_source_of(&with_keys, "admin"), None);
+
+        let cycle = format!("{}{}", role("a", "b"), role("b", "a"));
+        assert_eq!(sso_source_of(&cycle, "a"), None);
+        assert_eq!(sso_source_of(&role("a", "gone"), "a"), None);
+    }
+
+    #[test]
+    fn an_assumed_role_without_a_login_names_the_profile_to_sign_in_with() {
+        if !in_daemon_child("an_assumed_role_without_a_login_names_the_profile_to_sign_in_with") {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        std::fs::write(
+            home.join("config"),
+            format!(
+                "{CORP_CONFIG}[profile admin]\nrole_arn = arn:aws:iam::111122223333:role/admin\n\
+                 source_profile = team\nregion = us-east-1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(home.join(".aws/sso/cache")).unwrap();
+        let (_, runtime) = answering_daemon(FakeAws {
+            oidc: Answer::Token,
+            portal: Answer::Credentials,
+        });
+        let admin = AuthProfile::new(
+            "admin",
+            "aws-shared-credentials",
+            HashMap::from([("profile_name".to_string(), "admin".to_string())]),
+        );
+
+        let result = runtime.block_on(resolve_aws_credentials(&admin));
+
+        assert!(
+            matches!(&result, Err(DbError::LoginRequired { profile_name }) if profile_name == "team"),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    #[test]
+    fn a_session_about_to_be_due_waits_for_the_renewal() {
+        if in_daemon_child("a_session_about_to_be_due_waits_for_the_renewal") {
+            // The SDK does not renew it yet, but may by the time it reads it.
+            let result = connect_while_renewal_is_held(SSO_EXPIRY_BUFFER_SECS + 2);
+
+            assert!(
+                matches!(result, Err(DbError::ConnectionFailed(_))),
+                "{:?}",
+                result.err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_with_life_left_does_not_wait_for_a_renewal() {
+        if in_daemon_child("a_session_with_life_left_does_not_wait_for_a_renewal") {
+            let result = connect_while_renewal_is_held(3600);
+
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+
+    /// Records whether the session's renewal was held while the portal was
+    /// asked for credentials.
+    #[derive(Debug, Clone, Default)]
+    struct RenewalProbe {
+        renewal: Arc<std::sync::OnceLock<Arc<RenewalLock>>>,
+        held_at_portal: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HttpConnector for RenewalProbe {
+        fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+            if let Some(renewal) = self.renewal.get() {
+                let held = *renewal.held.lock().unwrap();
+                self.held_at_portal
+                    .store(held, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            FakeAws {
+                oidc: Answer::Token,
+                portal: Answer::Credentials,
+            }
+            .call(request)
+        }
+    }
+
+    impl HttpClient for RenewalProbe {
+        fn http_connector(
+            &self,
+            _settings: &HttpConnectorSettings,
+            _components: &RuntimeComponents,
+        ) -> SharedHttpConnector {
+            SharedHttpConnector::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn a_connect_that_waited_for_a_renewal_does_not_hold_up_the_next() {
+        if !in_daemon_child("a_connect_that_waited_for_a_renewal_does_not_hold_up_the_next") {
+            return;
+        }
+        let probe = RenewalProbe::default();
+        let (profile, runtime) = answering_daemon(probe.clone());
+        let session = runtime.block_on(daemon_session("team")).unwrap();
+        probe.renewal.set(Arc::clone(&session.renewal)).unwrap();
+        let held = Renewing::wait(&session.renewal, std::time::Instant::now()).unwrap();
+        let handles = Arc::strong_count(&session.renewal);
+
+        let connect =
+            std::thread::spawn(move || runtime.block_on(resolve_aws_credentials(&profile)));
+        // The connect has read the expired token once it holds the lock's handle.
+        let bound = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&session.renewal) == handles {
+            assert!(std::time::Instant::now() < bound, "the connect never began");
+            std::thread::yield_now();
+        }
+        write_corp_token(3600);
+        drop(held);
+
+        let result = connect.join().unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert!(
+            !probe
+                .held_at_portal
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the renewed session was still held"
+        );
+    }
+
     #[tokio::test]
     async fn an_unreachable_sso_is_not_reported_as_a_login() {
         let error = sdk_renewal_failure(FakeSso { unreachable: true }).await;
 
         let daemon = credential_failure(&error, true, false, "team-auth", "team", "us-east-1");
 
-        assert!(
-            matches!(daemon, DbError::ValueResolutionFailed(_)),
-            "{daemon:?}"
-        );
+        assert!(matches!(daemon, DbError::ConnectionFailed(_)), "{daemon:?}");
     }
 
     #[cfg(unix)]
@@ -5092,7 +5810,9 @@ echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/ss
             path.push(":");
             path.push(std::env::var_os("PATH").unwrap());
 
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            drop_endpoint_variables(&mut command);
+            let output = command
                 .args([
                     "--exact",
                     "auth::tests::credentials_resolve_right_after_the_daemons_login",

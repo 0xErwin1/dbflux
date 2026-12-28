@@ -231,7 +231,7 @@ impl OperatorServer {
             move |prepared: Result<Prepared, ChannelError>| async move {
                 match prepared {
                     Ok(prepared) => server.dispatch_driver_request(identity, id, prepared).await,
-                    Err(failure) => failure.into_response(id).into(),
+                    Err(failure) => failure.into_response_for(id, features).into(),
                 }
             },
         )
@@ -559,7 +559,7 @@ impl OperatorServer {
                     page,
                 },
             },
-            Err(failure) => failure.into_response(id),
+            Err(failure) => failure.into_response_for(id, features),
         };
         Answered {
             response,

@@ -1439,6 +1439,8 @@ impl McpConnectionFactory {
             profile.config = profile.config.clone().with_database(database)?;
         }
 
+        self.state.refuse_unusable_auth_profile(&profile).await?;
+
         let driver_id = profile.driver_id();
         let available_drivers: Vec<String> = self.state.driver_registry.keys().cloned().collect();
         let driver = self
@@ -1501,7 +1503,7 @@ impl McpConnectionFactory {
         if !self.state.egress.is_daemon() || !names_more_than_a_password {
             return Ok(profile);
         }
-        let pipeline_input = self.build_pipeline_input(profile, driver).await?;
+        let pipeline_input = self.state.pipeline_input(profile, driver).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
         run_with_stage_deadline(
@@ -1570,7 +1572,7 @@ impl McpConnectionFactory {
         let keyring_password =
             DbFluxServer::resolve_profile_secrets(&self.state, &profile, driver.as_ref())?.password;
         let planned_address = dialer.as_ref().map(|_| dialled_address(&profile.config));
-        let pipeline_input = self.build_pipeline_input(profile, driver.as_ref()).await?;
+        let pipeline_input = self.state.pipeline_input(profile, driver.as_ref()).await?;
         let cancel = pipeline_input.cancel.clone();
         let (state_tx, state_rx) = dbflux_core::pipeline_state_channel();
         let pipeline_output = run_with_stage_deadline(
@@ -1745,23 +1747,73 @@ impl McpConnectionFactory {
         )))
     }
 
-    async fn build_pipeline_input(
+    async fn connect_and_cache(&self, connection_id: &str) -> Result<Arc<dyn Connection>, String> {
+        DbFluxServer::get_or_connect(self.state.clone(), connection_id).await
+    }
+}
+
+/// The auth profile `profile` connects with: its managed access's own, or the
+/// connection's.
+fn selected_auth_profile_id(profile: &dbflux_core::ConnectionProfile) -> Option<uuid::Uuid> {
+    profile
+        .access_kind
+        .as_ref()
+        .and_then(|kind| match kind {
+            AccessKind::Managed { params, .. } => params
+                .get("auth_profile_id")
+                .and_then(|value| value.parse().ok()),
+            _ => None,
+        })
+        .or(profile.auth_profile_id)
+}
+
+impl ServerState {
+    /// Refuses, in a daemon, a connection whose auth profile is unknown or
+    /// disabled: connecting without it would fall back to the default AWS
+    /// chain of the daemon's user. For agents and operators, before anything
+    /// is dialled.
+    pub async fn refuse_unusable_auth_profile(
+        &self,
+        profile: &dbflux_core::ConnectionProfile,
+    ) -> Result<(), String> {
+        let Some(id) = selected_auth_profile_id(profile).filter(|_| self.egress.is_daemon()) else {
+            return Ok(());
+        };
+        let mut enabled = self.auth_profile_enabled(id).await;
+        if enabled.is_none() {
+            // It may be in the AWS config since the daemon last read it.
+            self.refresh_reflected_auth_profiles().await;
+            enabled = self.auth_profile_enabled(id).await;
+        }
+        if enabled == Some(true) {
+            return Ok(());
+        }
+        Err(format!(
+            "connection '{}' names an auth profile that is not an enabled auth profile of this \
+             machine; choose another one in the connection's settings",
+            profile.name
+        ))
+    }
+
+    /// Whether the auth profile is enabled; `None` when the daemon lists none
+    /// with that id.
+    async fn auth_profile_enabled(&self, id: uuid::Uuid) -> Option<bool> {
+        let manager = self.auth_profile_manager.read().await;
+        let mut found = manager.items.iter().filter(|auth| auth.id == id).peekable();
+        found.peek()?;
+        Some(found.any(|auth| auth.enabled))
+    }
+
+    /// What the connect pipeline needs for `profile`, the same for an agent's
+    /// connect and for an operator's.
+    pub async fn pipeline_input(
         &self,
         mut profile: dbflux_core::ConnectionProfile,
         driver: &dyn dbflux_core::DbDriver,
     ) -> Result<PipelineInput, String> {
-        let selected_auth_profile_id = profile
-            .access_kind
-            .as_ref()
-            .and_then(|kind| match kind {
-                AccessKind::Managed { params, .. } => params
-                    .get("auth_profile_id")
-                    .and_then(|value| value.parse().ok()),
-                _ => None,
-            })
-            .or(profile.auth_profile_id);
+        let selected_auth_profile_id = selected_auth_profile_id(&profile);
 
-        let profiles = self.state.auth_profile_manager.read().await.items.clone();
+        let profiles = self.auth_profile_manager.read().await.items.clone();
         let auth_profile = selected_auth_profile_id
             .and_then(|id| profiles.iter().find(|p| p.id == id && p.enabled))
             .cloned();
@@ -1774,7 +1826,6 @@ impl McpConnectionFactory {
         }
 
         let registered_auth_provider_ids: HashSet<&str> = self
-            .state
             .auth_provider_registry
             .keys()
             .map(String::as_str)
@@ -1796,11 +1847,7 @@ impl McpConnectionFactory {
         }
 
         let resolve = |auth: dbflux_core::AuthProfile| {
-            let provider = self
-                .state
-                .auth_provider_registry
-                .get(&auth.provider_id)
-                .cloned();
+            let provider = self.auth_provider_registry.get(&auth.provider_id).cloned();
             dbflux_core::pipeline::PipelineAuth::resolve(auth, &profiles, provider)
         };
         let generated_password = driver.generated_password(&profile);
@@ -1821,7 +1868,7 @@ impl McpConnectionFactory {
         let mut resolver = CompositeValueResolver::new(Arc::new(ValueCache::new(
             std::time::Duration::from_secs(300),
         )));
-        for provider in self.state.secret_provider_registry.values() {
+        for provider in self.secret_provider_registry.values() {
             resolver.register_secret_provider(Arc::clone(provider));
         }
 
@@ -1847,10 +1894,6 @@ impl McpConnectionFactory {
             access_manager,
             cancel: CancelToken::new(),
         })
-    }
-
-    async fn connect_and_cache(&self, connection_id: &str) -> Result<Arc<dyn Connection>, String> {
-        DbFluxServer::get_or_connect(self.state.clone(), connection_id).await
     }
 }
 
@@ -2594,6 +2637,7 @@ mod tests {
 
     #[cfg(feature = "aws")]
     mod access;
+    mod auth_profile;
     mod client_isolation;
     mod daemon_hooks;
     mod execution_cancellation;

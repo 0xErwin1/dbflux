@@ -19,6 +19,10 @@ pub use refs::{AuthProfileLookup, expand_auth_profile_refs};
 pub use types::*;
 pub use types::{AuthEditCapabilities, DanglingMessage};
 
+/// How long a connect waits on a stage that needs nobody, such as renewing a
+/// session or resolving credentials.
+pub const AUTH_STAGE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Request to fetch the available options for a `DynamicSelect` field.
 ///
 /// Providers receive this from the UI layer when a field's options need to be

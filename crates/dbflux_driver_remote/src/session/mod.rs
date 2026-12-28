@@ -30,7 +30,7 @@ use dbflux_ipc::driver_protocol::{
 use crate::confirm::{
     AuditNoticeSink, AuditUnavailable, ConfirmationPrompter, ConfirmationRequest,
 };
-use crate::errors::{sanitize, server_error, transport_error};
+use crate::errors::{login_required, sanitize, server_error, transport_error};
 use crate::transport::RemoteTransport;
 
 /// `metadata_extra` key set on a result the machine cut at its hard cap, with
@@ -192,6 +192,9 @@ impl Tunnel {
                 }
                 OperatorReply::Error { code, message, .. } => {
                     return Err(self.refusal(&code, &message));
+                }
+                OperatorReply::LoginRequired { auth_profile, .. } => {
+                    return Err(RpcError::Remote(Box::new(login_required(&auth_profile))));
                 }
                 _ => return Err(self.unexpected("a request")),
             }

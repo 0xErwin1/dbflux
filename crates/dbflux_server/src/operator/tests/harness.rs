@@ -77,6 +77,15 @@ pub(super) struct FakeDatabase {
     pub(super) cancel_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
+/// Keeps the parent's AWS endpoint overrides out of an isolated test.
+pub(super) fn drop_endpoint_variables(command: &mut std::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("AWS_ENDPOINT_URL") {
+            command.env_remove(name);
+        }
+    }
+}
+
 /// One connection made over a provided stream.
 pub(super) struct TransportedConnect {
     /// The profile the driver was handed: the hop is already out of it.
@@ -718,8 +727,12 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon has its AWS auth providers, which read the config of
     /// the process's `HOME`, and the DynamoDB driver.
     pub(super) aws: bool,
+    /// Whether the real PostgreSQL and MongoDB drivers replace the fake.
+    pub(super) real_drivers: bool,
     /// How long an AWS SSO login waits for its code, when not the daemon's own.
     pub(super) sso_login_lifetime: Option<Duration>,
+    /// An auth provider that replaces the daemon's one with the same id.
+    pub(super) auth_provider: Option<Arc<dyn dbflux_core::auth::DynAuthProvider>>,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -782,6 +795,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "profile_admin",
     "copy_auth_profile",
     "sso_login",
+    "login_required",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -948,6 +962,22 @@ impl Harness {
             }),
         );
 
+        if setup.real_drivers {
+            let real: [(DbConfig, Arc<dyn DbDriver>); 2] = [
+                (
+                    DbConfig::default_postgres(),
+                    Arc::new(dbflux_driver_postgres::PostgresDriver::new()),
+                ),
+                (
+                    DbConfig::default_mongodb(),
+                    Arc::new(dbflux_driver_mongodb::MongoDriver::new()),
+                ),
+            ];
+            for (config, driver) in real {
+                drivers.insert(ConnectionProfile::new("", config).driver_id(), driver);
+            }
+        }
+
         #[cfg_attr(not(all(feature = "aws", feature = "dynamodb")), allow(unused_mut))]
         let mut auth_providers: HashMap<
             String,
@@ -990,6 +1020,10 @@ impl Harness {
             ] {
                 auth_providers.insert(provider.provider_id().to_string(), provider);
             }
+        }
+
+        if let Some(provider) = setup.auth_provider {
+            auth_providers.insert(provider.provider_id().to_string(), provider);
         }
 
         let mut state = ServerState {
@@ -1173,13 +1207,16 @@ pub(super) struct Peer {
     pub(super) hello: Value,
     /// Frames read while waiting for another answer, kept for their own.
     unclaimed: Vec<Value>,
+    /// The daemon's task for this connection, for a test that hands it to the
+    /// server as the accept loop does, so a shutdown stops it.
+    pub(super) serving: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Peer {
     async fn connect(server: &Arc<OperatorServer>, uid: u32, capabilities: &[&str]) -> Self {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
         let serving = Arc::clone(server);
-        tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             serving
                 .serve_connection(daemon, uid, fresh_connection_id())
                 .await;
@@ -1193,6 +1230,7 @@ impl Peer {
             nonce: String::new(),
             hello: Value::Null,
             unclaimed: Vec::new(),
+            serving: Some(serving),
         };
         let hello = json!({
             "id": 1,

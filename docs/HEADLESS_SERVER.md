@@ -595,7 +595,7 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   unexpired client registration. A connection with an auth profile fails at once with
   `Login required for auth profile '<name>'` when there is no token, when it is due and
   cannot be renewed, or when SSO refuses it for good; the operator of the machine then has
-  to sign in. When a refresh gets no usable answer and SSO then rejects the old token,
+  to sign in (an operator client is told [which profile](#operator-connects-that-use-an-auth-profile)). When a refresh gets no usable answer and SSO then rejects the old token,
   cannot be connected to, times out or returns a server error, the error says AWS could
   not be reached. An AWS profile or `[sso-session]` section missing from the config is a
   configuration error. A revoked token that has not expired yet, on a connection without
@@ -879,6 +879,43 @@ A client declares both `sso_login` and `push_events` in its hello:
 
 Agents have no such operation: an agent call that needs a session fails with a
 login-required error and never starts or waits for a login.
+
+### Operator connects that use an auth profile
+
+An operator connect (a session's first use, a driver request, a reconnect) checks the
+connection's auth profile through the same stage as an agent's connect, before anything
+is dialled. It never starts a login and never waits for one. A session opened before the
+login connects on its next use; the daemon needs no restart.
+
+A client that declares `login_required` in its hello is told which profile to sign in
+with `start_sso_login`:
+
+```json
+{"id": 4, "type": "login_required", "code": "login_required",
+ "message": "Login required for auth profile 'dev': …", "auth_profile": "dev"}
+```
+
+When the connection's AWS profile takes a role through `source_profile`, the name is the
+profile that has the SSO session, because that is the one to sign in with.
+
+Any other client gets an `error` with the code `login_required` and the same message.
+When AWS SSO cannot be reached to check or renew the session, or does not answer within
+30 seconds, the connect is `connect_failed`. That limit includes the wait for another
+connect's renewal of the same session.
+
+A connection whose auth profile is unknown to the daemon or disabled is refused with
+`invalid_profile` before anything is dialled, for agents too, so it never falls back to
+the default AWS credentials of the daemon's user. So is one whose AWS profile or
+`[sso-session]` is missing from the config. A profile added to the config by hand is
+picked up by the next connect that uses it, without a restart.
+
+While a connect waits for AWS, `cancel_statement` ends the wait (`requested`, and the
+connect answers `connect_failed`), and so do `close_session` and closing the connection.
+
+The daemon renews one SSO session one connect at a time: AWS may replace the refresh
+token on each renewal, so a second renewal with the old one could be refused.
+
+A profile that uses managed access (SSM) is not connected (`egress_unverifiable`).
 
 ### Copying the files a connection names by path
 
@@ -1329,6 +1366,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
 | `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
 | `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
+| `login_required` | A [connect that needs a sign-in](#operator-connects-that-use-an-auth-profile) is answered with a `login_required` reply that names the auth profile. |
 | `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
 
 ### Administering a connection
@@ -1605,6 +1643,8 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
 | `aws_cli_missing` | `start_sso_login`: the `aws` command line tool is not on the daemon's `PATH`. |
+| `login_required` | The connection's auth profile has no session the daemon can use; sign in with `start_sso_login`. |
+| `invalid_profile` | The connection, or the AWS profile its auth profile names, cannot be used as configured. |
 | `sso_login_failed` | `start_sso_login`: the login was cancelled or ended before there was a verification address to hand out, or the address was not an AWS one. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at

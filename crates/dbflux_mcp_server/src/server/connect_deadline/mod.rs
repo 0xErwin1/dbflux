@@ -8,7 +8,7 @@ use crate::error_messages;
 
 /// Budget for a pipeline stage that does not wait on a human (auth refresh, value
 /// resolution, opening an SSM tunnel).
-const STAGE_BUDGET: Duration = Duration::from_secs(30);
+const STAGE_BUDGET: Duration = dbflux_core::auth::AUTH_STAGE_BUDGET;
 
 /// An SSO login waits for the user to finish the flow in a browser.
 const LOGIN_BUDGET: Duration = Duration::from_secs(300);

@@ -128,7 +128,11 @@ impl OperatorServer {
                 }
                 op @ (OperatorOp::ExecuteStatement { .. }
                 | OperatorOp::DriverRequest { .. }
-                | OperatorOp::StartSsoLogin { .. }) => {
+                | OperatorOp::StartSsoLogin { .. }
+                | OperatorOp::BrowseSchema { .. }
+                | OperatorOp::ListDatabases { .. }
+                | OperatorOp::SchemaForDatabase { .. }
+                | OperatorOp::TableDetails { .. }) => {
                     let connection = ConnectionRefs {
                         writer,
                         statements,
@@ -178,6 +182,21 @@ impl OperatorServer {
             OperatorOp::StartSsoLogin { auth_profile } => {
                 self.serve_sso_login_start(connection, id, auth_profile)
                     .await
+            }
+            OperatorOp::BrowseSchema { ref session_id }
+            | OperatorOp::ListDatabases { ref session_id }
+            | OperatorOp::SchemaForDatabase { ref session_id, .. }
+            | OperatorOp::TableDetails { ref session_id, .. }
+                if self
+                    .may_wait_on_auth(connection.identity.connection_id, session_id)
+                    .await =>
+            {
+                let (identity, features) = (connection.identity, connection.features);
+                self.spawn_admitted(connection, id, move |server| async move {
+                    server.handle(identity, features, id, op).await.into()
+                })
+                .await;
+                true
             }
             op => {
                 let response = self

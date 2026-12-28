@@ -14,7 +14,7 @@ use dbflux_core::auth::{AuthProfile, AuthSessionState, DynAuthProvider};
 use dbflux_ipc::daemon_socket::SsoLoginOutcome;
 use serde_json::{Value, json};
 
-use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup};
+use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup, drop_endpoint_variables};
 
 const HOME_MARKER: &str = "DBFLUX_TEST_SSO_LOGIN_HOME";
 const URL: &str = "https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH";
@@ -25,7 +25,7 @@ const CONFIG: &str = "[profile team]\nsso_session = corp\nsso_account_id = 11112
 
 /// The SDK's name for the `corp` session's token file: the SHA-1 of its name.
 /// The fakes get it from here, so they need no `sha1sum`.
-const TOKEN_FILE: &str = "ee0bfd2552fbd840c02cc48b6e823320543c450f.json";
+pub(super) const TOKEN_FILE: &str = "ee0bfd2552fbd840c02cc48b6e823320543c450f.json";
 
 const FAKE_AWS: &str = r#"#!/bin/sh
 state="$HOME/fake"
@@ -90,7 +90,10 @@ fn isolated_with(test: &str, installed: bool, environment: &[(&str, &str)]) -> O
     }
 
     let (_, module) = module_path!().split_once("::")?;
-    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+    let mut command =
+        std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    drop_endpoint_variables(&mut command);
+    let output = command
         .args(["--exact", &format!("{module}::{test}"), "--nocapture"])
         .env("HOME", home.path())
         .env(HOME_MARKER, home.path())
@@ -98,7 +101,6 @@ fn isolated_with(test: &str, installed: bool, environment: &[(&str, &str)]) -> O
         .env_remove("AWS_CONFIG_FILE")
         .env_remove("AWS_SHARED_CREDENTIALS_FILE")
         .env_remove("AWS_PROFILE")
-        .env_remove("AWS_ENDPOINT_URL")
         .env("AWS_SECRET_ACCESS_KEY", "fake-inherited-key")
         .env("HTTPS_PROXY", "http://fake-proxy.invalid:1")
         .env("PYTHONPATH", "/fake-python-path")

@@ -8,6 +8,15 @@ mod approval_detail;
 mod audit;
 #[cfg(feature = "postgres")]
 mod audit_trail_gaps;
+#[cfg(all(
+    feature = "postgres",
+    feature = "aws",
+    feature = "dynamodb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
+mod auth_connect;
 #[cfg(feature = "postgres")]
 mod confirmation;
 mod copy;
