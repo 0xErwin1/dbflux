@@ -447,7 +447,13 @@ impl SyncHandle {
         let mut at = 0;
 
         self.first_syncs.retain(|first| {
-            let covered = under_way.is_some_and(|later| later > at);
+            let covered = under_way.is_some_and(|later| later > at)
+                && first.kind.is_none_or(|kind| {
+                    state
+                        .kinds
+                        .iter()
+                        .any(|held| held.kind == kind && held.waiting)
+                });
             at += 1;
             let idle = first.request.is_none() && !covered;
             let mut kinds = state

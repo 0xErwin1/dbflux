@@ -1027,6 +1027,35 @@ fn two_boxes_ticked_one_after_the_other_both_stay_ticked(cx: &mut TestAppContext
     assert!(!checked(&mut rig, &capture, QUERY_BOX), "it failed");
 }
 
+/// Another device turned it off, so the review of the second one does not take
+/// it in.
+#[gpui::test]
+fn a_kind_that_went_off_unticks_although_another_is_under_way(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let mut both_off = snippets_off();
+    for kind in &mut both_off.kinds {
+        kind.state = KindState::Off;
+    }
+    rig.state(both_off.clone());
+    rig.click(BOX);
+    let first = rig.last_id();
+    rig.settle();
+    rig.click(QUERY_BOX);
+    rig.settle();
+    rig.answer(first, Answer::Done);
+    assert!(checked(&mut rig, &capture, BOX), "no round ended yet");
+
+    let mut later = both_off;
+    later.last_sync = later
+        .last_sync
+        .map(|at| at + std::time::Duration::from_secs(30));
+    rig.state(later);
+
+    assert!(!checked(&mut rig, &capture, BOX), "it is off");
+    assert!(checked(&mut rig, &capture, QUERY_BOX), "still under way");
+}
+
 #[gpui::test]
 fn what_fails_after_the_section_went_is_told(cx: &mut TestAppContext) {
     use dbflux_ui_base::user_error::capture::capture_user_error_events;
