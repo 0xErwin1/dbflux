@@ -6,6 +6,11 @@
 //! sending [`start_sso_login_op`]. The URL was checked by the machine; a
 //! caller that opens a browser checks it again with
 //! `dbflux_ipc::daemon_socket::is_aws_verification_url`.
+//!
+//! A login the machine could not audit still ends as it did. The event's
+//! `audit_unavailable` says so, and for [`SsoLoginStart::SignedIn`] the notice
+//! of the reply does, so send the start with
+//! [`MachineLink::request_noticed`](crate::MachineLink::request_noticed).
 
 #[cfg(test)]
 mod tests;

@@ -23,6 +23,10 @@ const CONFIG: &str = "[profile team]\nsso_session = corp\nsso_account_id = 11112
     sso_account_id = 444455556666\nsso_role_name = Reader\n[sso-session corp]\n\
     sso_region = us-east-1\nsso_start_url = https://fake-org.awsapps.com/start\n";
 
+/// The SDK's name for the `corp` session's token file: the SHA-1 of its name.
+/// The fakes get it from here, so they need no `sha1sum`.
+const TOKEN_FILE: &str = "ee0bfd2552fbd840c02cc48b6e823320543c450f.json";
+
 const FAKE_AWS: &str = r#"#!/bin/sh
 state="$HOME/fake"
 echo $$ >>"$state/pids"
@@ -44,8 +48,7 @@ case $verdict in
 approve)
     cache="$HOME/.aws/sso/cache"
     mkdir -p "$cache"
-    name=$(printf corp | sha1sum)
-    echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$cache/${name%% *}.json"
+    echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$cache/@TOKEN_FILE@"
     exit 0 ;;
 deny)
     echo "An error occurred (AccessDeniedException) when calling CreateToken: $leak" >&2 ;;
@@ -81,9 +84,7 @@ fn isolated_with(test: &str, installed: bool, environment: &[(&str, &str)]) -> O
     assert!(made.success());
     let mut path = bin.clone().into_os_string();
     if installed {
-        let aws = bin.join("aws");
-        std::fs::write(&aws, FAKE_AWS).expect("the fake aws");
-        std::fs::set_permissions(&aws, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        install(home.path(), FAKE_AWS);
         path.push(":");
         path.push(std::env::var_os("PATH")?);
     }
@@ -117,7 +118,7 @@ fn isolated_with(test: &str, installed: bool, environment: &[(&str, &str)]) -> O
 /// Replaces the fake `aws`.
 fn install(home: &Path, script: &str) {
     let aws = home.join("bin/aws");
-    std::fs::write(&aws, script).expect("the fake aws");
+    std::fs::write(&aws, script.replace("@TOKEN_FILE@", TOKEN_FILE)).expect("the fake aws");
     std::fs::set_permissions(&aws, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
@@ -126,8 +127,12 @@ async fn daemon() -> Harness {
 }
 
 async fn daemon_with(sso_login_lifetime: Option<Duration>) -> Harness {
+    daemon_over(FakeDatabase::new(), sso_login_lifetime).await
+}
+
+async fn daemon_over(database: FakeDatabase, sso_login_lifetime: Option<Duration>) -> Harness {
     let harness = Harness::start_with(
-        FakeDatabase::new(),
+        database,
         ProfileSetup {
             aws: true,
             sso_login_lifetime,
@@ -582,8 +587,7 @@ async fn a_wrappers_child_does_not_survive_shutdown() {
 const NO_URL_AWS: &str = r#"#!/bin/sh
 cache="$HOME/.aws/sso/cache"
 mkdir -p "$cache"
-name=$(printf corp | sha1sum)
-echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$cache/${name%% *}.json"
+echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$cache/@TOKEN_FILE@"
 echo "Successfully logged into Start URL: https://fake-org.awsapps.com/start"
 "#;
 
@@ -649,7 +653,8 @@ async fn the_token_is_private_whatever_the_umask_is() {
         let metadata = std::fs::metadata(home.join(path)).expect("metadata");
         metadata.permissions().mode() & 0o777
     };
-    let token = ".aws/sso/cache/ee0bfd2552fbd840c02cc48b6e823320543c450f.json";
+    let token = format!(".aws/sso/cache/{TOKEN_FILE}");
+    let token = token.as_str();
     install(&home, NO_URL_AWS);
     let harness = daemon().await;
     let mut peer = harness.full_peer().await;
@@ -957,4 +962,230 @@ async fn an_unlisted_profile_or_a_refused_environment_starts_nothing() {
     let refused = peer.call(start_op("team")).await;
     assert_eq!(refused["code"], "invalid_profile", "{refused}");
     assert!(processes(&home).is_empty());
+}
+
+#[tokio::test]
+async fn a_connection_cancels_only_by_the_profiles_it_asked_with() {
+    let Some(home) = isolated("a_connection_cancels_only_by_the_profiles_it_asked_with") else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut first = harness.full_peer().await;
+    let mut second = harness.full_peer().await;
+    let login_id = start(&mut first).await;
+    let joined = second.call(start_op("other")).await;
+    assert_eq!(joined["login_id"], login_id.as_str(), "{joined}");
+
+    for (peer, others) in [(&mut first, "other"), (&mut second, "team")] {
+        let refused = peer.call(cancel_op(others)).await;
+        assert_eq!(refused["code"], "object_not_found", "{refused}");
+    }
+    assert_eq!(processes(&home).len(), 1);
+    let reply = second.call(cancel_op("other")).await;
+
+    assert_eq!(reply["type"], "sso_login_cancelled", "{reply}");
+    for peer in [&mut first, &mut second] {
+        assert_eq!(
+            finished(peer, &login_id).await,
+            json!({"result": "cancelled"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_disconnect_leaves_the_login_before_it_waits_for_a_driver() {
+    let Some(home) = isolated("a_disconnect_leaves_the_login_before_it_waits_for_a_driver") else {
+        return;
+    };
+    let (running, is_running) = std::sync::mpsc::channel();
+    let (finish, finished_statement) = std::sync::mpsc::channel::<()>();
+    let finished_statement = std::sync::Mutex::new(finished_statement);
+    let (release_cancel, cancel_gate) = std::sync::mpsc::channel();
+    let mut database = FakeDatabase::new().with_executor(move |_| {
+        running.send(()).expect("the test listens");
+        let released = finished_statement
+            .lock()
+            .expect("the gate")
+            .recv_timeout(Duration::from_secs(30));
+        assert!(released.is_ok(), "the statement was never released");
+        Ok(dbflux_core::QueryResult::empty())
+    });
+    database.cancel_gate = Some(std::sync::Mutex::new(cancel_gate));
+    let harness = daemon_over(database, None).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+    peer.send(super::harness::execute_op(&session, "SELECT 1"))
+        .await;
+    tokio::task::spawn_blocking(move || is_running.recv_timeout(Duration::from_secs(10)))
+        .await
+        .expect("the wait ran")
+        .expect("the statement runs");
+    start(&mut peer).await;
+    let mut outcome = harness.server.sso_logins.watch_outcome();
+
+    drop(peer);
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), outcome.wait_for(Option::is_some))
+        .await
+        .map(|outcome| outcome.expect("with an outcome").clone());
+    release_cancel.send(()).expect("release the cancel");
+    finish.send(()).expect("release the statement");
+    assert_eq!(
+        ended.expect("the login ends while the driver's cancel runs"),
+        Some(SsoLoginOutcome::Cancelled)
+    );
+    assert_reaped(&home);
+}
+
+/// Records each CLI, and marks one that started while an earlier one ran.
+const ONE_AT_A_TIME: &str = r#"#!/bin/sh
+for pid in $(cat "$HOME/fake/pids" 2>/dev/null); do
+    if kill -0 "$pid" 2>/dev/null; then echo "$pid" >>"$HOME/fake/overlap"; fi
+done
+exec "$HOME/bin/real-aws" "$@"
+"#;
+
+fn mark_overlaps(home: &Path) {
+    std::fs::rename(home.join("bin/aws"), home.join("bin/real-aws")).expect("rename the fake");
+    install(home, ONE_AT_A_TIME);
+}
+
+/// Keeps the next CLI that is stopped alive until the gate is opened again.
+fn hold_stops(harness: &Harness) {
+    harness
+        .server
+        .sso_logins
+        .stop_gate
+        .closed
+        .send_replace(true);
+}
+
+/// Waits until `count` CLIs in all have reached the point of being stopped.
+async fn stops_are_held(harness: &Harness, count: usize) {
+    let mut held = harness.server.sso_logins.stop_gate.held.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        held.wait_for(|held| *held >= count),
+    )
+    .await
+    .expect("the CLI is about to be stopped")
+    .expect("the gate");
+}
+
+fn open_stops(harness: &Harness) {
+    harness
+        .server
+        .sso_logins
+        .stop_gate
+        .closed
+        .send_replace(false);
+}
+
+#[tokio::test]
+async fn a_request_waits_for_a_cancelled_login_to_be_reaped() {
+    let Some(home) = isolated("a_request_waits_for_a_cancelled_login_to_be_reaped") else {
+        return;
+    };
+    mark_overlaps(&home);
+    let harness = daemon().await;
+    let mut first = harness.full_peer().await;
+    let mut second = harness.full_peer().await;
+    let old = start(&mut first).await;
+    hold_stops(&harness);
+    first.call(cancel_op("team")).await;
+    stops_are_held(&harness, 1).await;
+
+    let request = second.send(start_op("team")).await;
+    // Answered after the start was read, so the request is in by now.
+    second.call(json!({"op": "list_profiles"})).await;
+    open_stops(&harness);
+    let reply = second.answer(request).await;
+
+    assert_eq!(reply["type"], "sso_login_started", "{reply}");
+    assert_ne!(reply["login_id"], old.as_str(), "{reply}");
+    assert_eq!(processes(&home).len(), 2);
+    assert!(!home.join("fake/overlap").exists(), "two CLIs ran at once");
+}
+
+/// The wait for the old CLI counts against the time there is for the address,
+/// and neither a cancelled nor an expired login is ever joined.
+#[tokio::test]
+async fn a_login_that_does_not_end_in_time_is_neither_joined_nor_doubled() {
+    let Some(home) = isolated("a_login_that_does_not_end_in_time_is_neither_joined_nor_doubled")
+    else {
+        return;
+    };
+    // The code's lifetime bounds the wait too, so this does not take 30 s.
+    let harness = daemon_with(Some(Duration::from_secs(3))).await;
+    let mut first = harness.full_peer().await;
+    let mut second = harness.full_peer().await;
+
+    for (round, cancelled) in [(1, true), (2, false)] {
+        hold_stops(&harness);
+        start(&mut first).await;
+        if cancelled {
+            first.call(cancel_op("team")).await;
+        }
+        stops_are_held(&harness, round).await;
+
+        let reply = second.call(start_op("team")).await;
+
+        assert_eq!(reply["code"], "sso_login_failed", "{reply}");
+        let message = reply["message"].as_str().expect("why");
+        assert!(message.contains("has not ended"), "{reply}");
+        assert_eq!(processes(&home).len(), round);
+        open_stops(&harness);
+        first.next_event().await;
+    }
+}
+
+fn refuse_result_rows(harness: &Harness) {
+    dbflux_storage::test_support::execute_batch_at(
+        &harness.audit_path(),
+        "CREATE TRIGGER block_row BEFORE INSERT ON aud_audit_events \
+         WHEN NEW.action = 'operator_sso_login_result' \
+         BEGIN SELECT RAISE(ABORT, 'the audit table refuses this row'); END;",
+    )
+    .expect("block the audit rows");
+}
+
+fn assert_not_audited(frame: &Value) {
+    let notice = frame["audit_unavailable"].as_str().unwrap_or_default();
+    assert!(notice.contains("not in the audit trail"), "{frame}");
+    assert_hides_the_code(notice);
+}
+
+#[tokio::test]
+async fn a_login_whose_result_is_not_audited_says_so_and_stays_signed_in() {
+    let Some(home) = isolated("a_login_whose_result_is_not_audited_says_so_and_stays_signed_in")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    refuse_result_rows(&harness);
+    let mut first = harness.full_peer().await;
+    let mut second = harness.full_peer().await;
+    let login_id = start(&mut first).await;
+    assert_eq!(start(&mut second).await, login_id);
+
+    answer(&home, "approve").await;
+
+    for peer in [&mut first, &mut second] {
+        let event = peer.next_event().await;
+        assert_eq!(event["outcome"], json!({"result": "signed_in"}), "{event}");
+        assert_not_audited(&event);
+    }
+
+    install(&home, NO_URL_AWS);
+    let reply = first.call(start_op("team")).await;
+    assert_eq!(reply["type"], "sso_login_signed_in", "{reply}");
+    assert_not_audited(&reply);
+    assert_eq!(
+        login_rows(&harness).await,
+        [
+            "operator_sso_login_requested:success",
+            "operator_sso_login_requested:success",
+            "operator_sso_login_requested:success"
+        ]
+    );
 }

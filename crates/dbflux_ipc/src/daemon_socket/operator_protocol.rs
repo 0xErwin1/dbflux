@@ -561,6 +561,9 @@ pub enum OperatorEvent {
     SsoLoginFinished {
         login_id: String,
         outcome: super::SsoLoginOutcome,
+        /// Why the result has no audit row, as in [`WithAuditNotice`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit_unavailable: Option<String>,
     },
     /// An event this build does not know, from a daemon newer than it. It is
     /// never sent.

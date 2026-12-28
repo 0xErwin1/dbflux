@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +72,9 @@ pub(super) struct FakeDatabase {
     pub(super) refuse_own_connects: bool,
     /// The port of each profile the driver was asked to connect on its own.
     pub(super) own_ports: Mutex<Vec<u16>>,
+    /// Set to make the driver's cancel block until this is sent to or closed,
+    /// for at most 30 seconds.
+    pub(super) cancel_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 /// One connection made over a provided stream.
@@ -100,6 +104,7 @@ impl FakeDatabase {
             own_connects: AtomicUsize::new(0),
             refuse_own_connects: false,
             own_ports: Mutex::new(Vec::new()),
+            cancel_gate: None,
         }
     }
 
@@ -378,6 +383,16 @@ impl Connection for FakeConnection {
     }
 
     fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn cancel_active(&self) -> Result<(), DbError> {
+        if let Some(gate) = &self.database.cancel_gate
+            && let Ok(gate) = gate.lock()
+            && gate.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout)
+        {
+            return Err(DbError::query_failed("the cancel was never released"));
+        }
         Ok(())
     }
 

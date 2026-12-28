@@ -749,6 +749,33 @@ async fn events_arrive_on_their_own_stream_and_never_disturb_a_reply() {
 }
 
 #[tokio::test]
+async fn an_unaudited_sign_in_keeps_its_result_and_a_notice_safe_to_show() {
+    use dbflux_ipc::daemon_socket::{OperatorEvent, SsoLoginOutcome};
+
+    let notice = "not audited\u{1b}[31m\u{202e}".to_string();
+    let (result, _log) = connect(Script::UnauditedSignIn(notice)).await;
+    let (client, _) = connected(result);
+    let mut events = client.events();
+
+    client
+        .request(OperatorOp::ListProfiles)
+        .await
+        .expect("a reply");
+
+    let event = events.recv().await.expect("the result");
+    let OperatorEvent::SsoLoginFinished {
+        outcome,
+        audit_unavailable,
+        ..
+    } = event.event
+    else {
+        panic!("a sign-in result: {event:?}");
+    };
+    assert_eq!(outcome, SsoLoginOutcome::SignedIn);
+    assert_eq!(audit_unavailable.as_deref(), Some("not audited?[31m?"));
+}
+
+#[tokio::test]
 async fn an_event_whose_sequence_does_not_advance_closes_the_connection() {
     let (result, _log) = connect(Script::EventsOutOfOrder).await;
     let (client, _) = connected(result);

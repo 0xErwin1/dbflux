@@ -865,9 +865,17 @@ A client declares both `sso_login` and `push_events` in its hello:
   `device.sso.<region>` hosts, and the access portals the AWS CLI itself
   recognizes (`<name>.awsapps.com` and `.cn`, `identitycenter.amazonaws.com` and
   its partitions, and the regional `portal` hosts).
+- A login that was cancelled or ran out keeps its SSO session until its CLI has
+  ended. A request in that time starts a new login after it; the wait counts
+  against the 30 seconds for the address, and `start_sso_login` answers
+  `sso_login_failed` when the earlier login has not ended by then.
 - Each request is audited before anything starts, and a second row records the
   result. A request whose row cannot be written starts nothing
   (`audit_unavailable`). No row, log or error carries the address or the code.
+- When that second row cannot be written, the login still ends as it did: a
+  token the CLI stored stays. The `sso_login_finished` event, and a
+  `sso_login_signed_in` or failed `start_sso_login` reply, then carry
+  `audit_unavailable`, saying that the login is not in the audit trail.
 
 Agents have no such operation: an agent call that needs a session fails with a
 login-required error and never starts or waits for a login.
@@ -1066,7 +1074,7 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
 | `approval_decided` | A pending execution was approved or rejected, by this operator, another connection or another process. | `approval`, with `status` `approved` or `rejected`. |
 | `approval_expired` | A pending execution reached its deadline undecided. | `approval`. |
 | `store_status_changed` | The store's state or a counter of `store_status` changed. | `state`, `unavailable_profiles`, `agent_calls_refused`. |
-| `sso_login_finished` | A login this connection waits for ended; no other connection is sent it. | `login_id`, `outcome`. |
+| `sso_login_finished` | A login this connection waits for ended; no other connection is sent it. | `login_id`, `outcome`, and `audit_unavailable` when the result has no audit row. |
 
 - **No secret.** An event carries only a summary that a request can read: ids, the tool,
   its classification and its status. It never carries a statement, a plan, a value, a

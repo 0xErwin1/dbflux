@@ -5071,6 +5071,7 @@ sso_region = us-east-1
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn credentials_resolve_right_after_the_daemons_login() {
         use std::os::unix::fs::PermissionsExt;
@@ -5078,8 +5079,7 @@ sso_region = us-east-1
         const CHILD: &str = "DBFLUX_TEST_DAEMON_LOGIN_CHILD";
         const FAKE_CLI: &str = r#"#!/bin/sh
 mkdir -p "$HOME/.aws/sso/cache"
-name=$(printf corp | sha1sum)
-echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/sso/cache/${name%% *}.json"
+echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/sso/cache/ee0bfd2552fbd840c02cc48b6e823320543c450f.json"
 "#;
 
         if std::env::var_os(CHILD).is_none() {

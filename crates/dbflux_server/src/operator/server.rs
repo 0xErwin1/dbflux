@@ -335,12 +335,13 @@ impl OperatorServer {
     /// them.
     async fn end_connection(&self, statements: &StatementTasks, connection_id: u64) {
         self.events.unsubscribe(connection_id);
+        // Before the waits below, which a driver's cancel does not bound.
+        self.sso_logins.leave(connection_id);
         let stuck = self.cancel_in_flight_statements(Some(connection_id)).await;
         for report in stuck {
             log::warn!("connection {connection_id}: {report}");
         }
         statements.stop_all().await;
-        self.sso_logins.leave(connection_id);
         self.close_owned_sessions(connection_id).await;
     }
 }

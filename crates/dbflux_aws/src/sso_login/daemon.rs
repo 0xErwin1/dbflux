@@ -129,30 +129,12 @@ impl DaemonSsoLogin {
 
         let mut command = Command::from(command);
         command.kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| match error.kind() {
+        let child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => SsoLoginError::CliMissing,
             kind => SsoLoginError::Failed(format!("the aws command could not be started: {kind}")),
         })?;
 
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(SsoLoginError::Failed(
-                "the output of the aws command could not be read".to_string(),
-            ));
-        };
-        let (url_tx, urls) = mpsc::channel(8);
-        // A child that was not waited for still has its id, which is also the
-        // id of its group.
-        let child_group = child.id().and_then(|id| i32::try_from(id).ok());
-
-        Ok(RunningSsoLogin {
-            child,
-            group: child_group,
-            urls,
-            stdout: Some(tokio::spawn(forward_urls(stdout, url_tx))),
-            stderr: Some(tokio::spawn(classify_errors(stderr))),
-            token_file: self.token_file.clone(),
-            renewable: self.renewable,
-        })
+        RunningSsoLogin::supervise(child, self.token_file.clone(), self.renewable)
     }
 }
 
@@ -169,6 +151,34 @@ pub struct RunningSsoLogin {
 }
 
 impl RunningSsoLogin {
+    /// Takes over a child spawned as the leader of its own process group, with
+    /// both outputs piped.
+    pub(super) fn supervise(
+        mut child: Child,
+        token_file: PathBuf,
+        renewable: bool,
+    ) -> Result<Self, SsoLoginError> {
+        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(SsoLoginError::Failed(
+                "the output of the aws command could not be read".to_string(),
+            ));
+        };
+        let (url_tx, urls) = mpsc::channel(8);
+        // A child that was not waited for still has its id, which is also the
+        // id of its group.
+        let child_group = child.id().and_then(|id| i32::try_from(id).ok());
+
+        Ok(Self {
+            child,
+            group: child_group,
+            urls,
+            stdout: Some(tokio::spawn(forward_urls(stdout, url_tx))),
+            stderr: Some(tokio::spawn(classify_errors(stderr))),
+            token_file,
+            renewable,
+        })
+    }
+
     /// The next URL the CLI prints, or how it ended when it exits first.
     pub async fn next_step(&mut self) -> SsoLoginStep {
         let url = async {
@@ -193,7 +203,7 @@ impl RunningSsoLogin {
     /// Kills the CLI and whatever it started, reaps it and waits for their
     /// output to close, so nothing is left that could store a token.
     pub async fn stop(mut self) {
-        kill_group(self.group);
+        self.end_group();
         if self.child.id().is_some()
             && let Err(error) = self.child.kill().await
         {
@@ -205,7 +215,7 @@ impl RunningSsoLogin {
 
     async fn ended(&mut self, status: std::io::Result<ExitStatus>) -> SsoLoginExit {
         // The CLI is gone; a child of its own must not outlive the login.
-        kill_group(self.group);
+        self.end_group();
         drain(&mut self.stdout).await;
         let said = drain(&mut self.stderr).await.flatten();
         match status {
@@ -216,6 +226,12 @@ impl RunningSsoLogin {
                 error.kind()
             )),
         }
+    }
+
+    /// Kills the group once: after it is empty its number can be reused, and a
+    /// later signal would reach whoever got it.
+    fn end_group(&mut self) {
+        kill_group(self.group.take());
     }
 
     /// Success is what the SDK will find, not what the CLI says.
@@ -234,9 +250,7 @@ impl RunningSsoLogin {
 
 impl Drop for RunningSsoLogin {
     fn drop(&mut self) {
-        if self.child.id().is_some() {
-            kill_group(self.group);
-        }
+        self.end_group();
         if let Some(task) = &self.stdout {
             task.abort();
         }
@@ -291,6 +305,15 @@ fn confine(command: &mut std::process::Command) {
 #[cfg(not(unix))]
 fn confine(_command: &mut std::process::Command) {}
 
+// The groups this thread signalled: a test cannot see a signal sent to a
+// group that is already empty.
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(super) static SIGNALLED: std::cell::RefCell<Vec<i32>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 /// Kills every process of the group, as `dbflux_core`'s hook runner does.
 #[cfg(unix)]
 fn kill_group(group: Option<i32>) {
@@ -307,6 +330,8 @@ fn kill_group(group: Option<i32>) {
     let Some(group) = group.filter(|group| *group > 0) else {
         return;
     };
+    #[cfg(test)]
+    SIGNALLED.with_borrow_mut(|signalled| signalled.push(group));
     // SAFETY: `-group` with `group > 0` addresses the group the child was
     // spawned into; a group that is already empty makes this fail harmlessly.
     #[expect(unsafe_code, reason = "signals the child's own process group")]
