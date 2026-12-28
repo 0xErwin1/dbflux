@@ -7,7 +7,8 @@
 use std::hash::{BuildHasher as _, RandomState};
 
 use dbflux_app::sync::worker::{
-    Answer, FlowKind, FlowStep, Reason, Request, RequestId, Secret, Status, Step, StoppedReason,
+    Answer, FlowKind, FlowStep, Reason, Refused, Request, RequestId, Secret, Status, Step,
+    StoppedReason,
 };
 use dbflux_components::composites::PopoverState;
 use dbflux_components::controls::InputState;
@@ -76,6 +77,8 @@ pub(super) enum DialogEvent {
     Synced,
     /// Turning sync on found no keyring, or a locked one.
     NoKeyring,
+    /// It closed before this request was answered, whose failure is this line.
+    LeftPending(RequestId, String),
     /// The person asked to turn sync off here.
     TurnOff,
 }
@@ -89,10 +92,16 @@ pub(in crate::settings) struct FlowDialog {
     /// The worker has told a step of it and has not closed it.
     alive: bool,
     closed_by_worker: bool,
-    /// What is left of the words that were copied, to know them on the
-    /// clipboard without holding them.
-    copied_words: Option<u64>,
+    /// What is left of the words or the code that was copied, to know it on
+    /// the clipboard without holding it.
+    copied_secret: Option<u64>,
     hasher: RandomState,
+    /// The dialog is over, and draws nothing any more.
+    pub(super) closed: bool,
+    /// The request that drops a recovery that is started over.
+    dropping: Option<RequestId>,
+    /// The words were edited since they were sent.
+    words_changed: bool,
     /// The request under way.
     pending: Option<RequestId>,
     /// Something was made and is not finished.
@@ -172,7 +181,10 @@ impl FlowDialog {
             alive: false,
             closed_by_worker: false,
             pending: None,
-            copied_words: None,
+            closed: false,
+            dropping: None,
+            words_changed: false,
+            copied_secret: None,
             hasher: RandomState::new(),
             working: false,
             reason: None,
@@ -358,6 +370,7 @@ impl FlowDialog {
         if of_the_words {
             self.reason = None;
         }
+        self.words_changed = true;
         cx.notify();
     }
 
@@ -463,8 +476,9 @@ impl FlowDialog {
             }
             Screen::Recover(form) => {
                 let words = Secret::from(spaced(&form.words.read(cx).value()));
+                let changed = std::mem::take(&mut self.words_changed);
                 if self.alive {
-                    let again = self.working && self.is_connection_failure();
+                    let again = self.working && self.is_connection_failure() && !changed;
                     let step = if again {
                         Step::TryAgain
                     } else {
@@ -530,7 +544,8 @@ impl FlowDialog {
         self.working = false;
         self.reason = None;
         self.show_form(window, cx);
-        self.pending = self.send(Request::Discard(FlowKind::Recovering), window, cx);
+        self.dropping = self.send(Request::Discard(FlowKind::Recovering), window, cx);
+        self.pending = self.dropping;
         cx.notify();
     }
 
@@ -555,11 +570,19 @@ impl FlowDialog {
     /// Cancel, Escape, the cross, and every end of the dialog. What was typed
     /// or shown goes with its step.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What sync is turned off by goes on, and its failure is still to tell.
+        if matches!(self.kind, DialogKind::TurnOff | DialogKind::KindOff(_))
+            && let Some(request) = self.pending.take()
+        {
+            let line = self.general(&Reason::TryAgain);
+            cx.emit(DialogEvent::LeftPending(request, line));
+        }
         self.forget_copied(cx);
         self.abandon(cx);
         self.screen.wipe(window, cx);
         self.fields.clear();
         self.screen = Screen::Waiting;
+        self.closed = true;
         self.focus.restore(cx);
         cx.emit(DialogEvent::Closed);
         cx.notify();
@@ -580,8 +603,10 @@ impl FlowDialog {
         // gpui cannot mark what it puts on the clipboard as sensitive.
         cx.write_to_clipboard(ClipboardItem::new_string(text.expose().to_owned()));
         *copied = true;
-        if let Screen::Words { words, .. } = &self.screen {
-            self.copied_words = Some(self.hasher.hash_one(words.expose()));
+        if let Screen::Words { words: text, .. } | Screen::JoinCode { code: text, .. } =
+            &self.screen
+        {
+            self.copied_secret = Some(self.hasher.hash_one(text.expose()));
         }
 
         let timer = cx.background_executor().timer(COPIED_FOR);
@@ -603,9 +628,9 @@ impl FlowDialog {
         cx.notify();
     }
 
-    /// Empties the clipboard if it still holds the words copied from here.
+    /// Empties the clipboard if it still holds what was copied from here.
     fn forget_copied(&mut self, cx: &mut App) {
-        let Some(copied) = self.copied_words.take() else {
+        let Some(copied) = self.copied_secret.take() else {
             return;
         };
         let held = cx.read_from_clipboard().and_then(|item| item.text());
@@ -622,7 +647,12 @@ impl FlowDialog {
             }
             SyncNews::Answer(request, answer) if Some(*request) == self.pending => {
                 self.pending = None;
-                self.answered(answer, window, cx);
+                // What Cancel already dropped is not there to discard.
+                let gone =
+                    self.dropping == Some(*request) && *answer == Answer::Refused(Refused::NotNow);
+                if !gone {
+                    self.answered(answer, window, cx);
+                }
             }
             _ => return,
         }

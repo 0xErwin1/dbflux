@@ -10,8 +10,10 @@ use dbflux_app::sync::worker::{
 };
 use dbflux_ui_base::keyboard_coverage::FrameCapture;
 use dbflux_ui_base::sync::{SyncDialog, Words};
+use dbflux_ui_base::user_error::capture::capture_user_error_events;
 use gpui::{ClipboardItem, TestAppContext};
 
+use super::DialogKind;
 use crate::settings::sync_section::tests::{Rig, member, off, open, open_with};
 
 const WORDS: [&str; 24] = [
@@ -1429,4 +1431,208 @@ fn without_a_keyring_nothing_starts_and_the_section_says_it(cx: &mut TestAppCont
 #[gpui::test]
 fn with_a_locked_keyring_nothing_starts_and_the_section_says_it(cx: &mut TestAppContext) {
     without_a_keyring(cx, dbflux_sync_client::KeyringError::Locked);
+}
+
+/// The second click of a double click on whatever `id` now is.
+fn click_again(rig: &mut Rig<'_>, id: &'static str) {
+    let position = rig
+        .window
+        .debug_bounds(id)
+        .expect("the button is drawn")
+        .center();
+    rig.window.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    rig.window.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position,
+        modifiers: gpui::Modifiers::default(),
+        click_count: 2,
+    });
+    rig.settle();
+}
+
+#[gpui::test]
+fn a_double_click_never_confirms_what_the_first_click_brought_up(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.open_from("sync-turn-off");
+    rig.click("sync-primary");
+    let asked = rig.last_id();
+    rig.answer(asked, Answer::Failed(Reason::Offline));
+    assert_eq!(rig.sent().len(), 1);
+
+    click_again(&mut rig, "sync-primary");
+
+    assert_eq!(rig.sent().len(), 1, "turn off anyway");
+}
+
+#[gpui::test]
+fn a_double_click_on_continue_does_not_skip_the_words(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = create_sent(&mut rig);
+    rig.flow(flow, FlowStep::Words(Secret::new(phrase())));
+    rig.answer(flow, Answer::Done);
+    assert_eq!(rig.sent().len(), 1);
+
+    click_again(&mut rig, "sync-primary");
+
+    assert_eq!(rig.sent().len(), 1);
+    rig.assert_drawn(&["sync-word-grid"], &[]);
+}
+
+#[gpui::test]
+fn what_to_delete_does_not_change_while_sync_is_turned_off(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.open_from("sync-turn-off");
+    rig.click("sync-delete-local");
+    rig.click("sync-primary");
+    let asked = rig.last_id();
+
+    rig.click("sync-delete-local");
+    rig.answer(asked, Answer::Failed(Reason::Offline));
+    rig.click("sync-primary");
+
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::TurnOff {
+            delete_local: true,
+            without_server: true
+        })
+    ));
+}
+
+#[gpui::test]
+fn what_to_delete_does_not_change_while_a_kind_is_stopped(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::UpToDate));
+    rig.open_from("sync-kind-snippet");
+    rig.click("sync-delete-kind");
+    rig.click("sync-primary");
+    let asked = rig.last_id();
+
+    rig.click("sync-delete-kind");
+    rig.answer(asked, Answer::Failed(Reason::Offline));
+    rig.click("sync-primary");
+
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::SetKind {
+            choice: dbflux_ui_base::sync::Choice::OffAndDelete,
+            ..
+        })
+    ));
+}
+
+#[gpui::test]
+fn a_failure_after_the_dialog_was_closed_is_still_told(cx: &mut TestAppContext) {
+    for button in ["sync-turn-off", "sync-kind-snippet"] {
+        let mut rig = open(cx);
+        rig.state(member(Status::UpToDate));
+        rig.open_from(button);
+        rig.click("sync-primary");
+        let asked = rig.last_id();
+        rig.press("escape");
+        rig.assert_drawn(&[], &["sync-dialog"]);
+
+        let (_, reported) =
+            capture_user_error_events(|| rig.answer(asked, Answer::Failed(Reason::Offline)));
+
+        assert_eq!(reported.len(), 1, "{button}: {reported:?}");
+    }
+}
+
+#[gpui::test]
+fn a_dialog_that_cannot_send_as_it_opens_is_not_left_over_the_settings(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(member(Status::Stopped(StoppedReason::Crashed)));
+    let stopped = rig.window.update(|_, cx| dbflux_ui_base::sync::stop(cx));
+    stopped.detach();
+    rig.settle();
+    let revoke: &'static str = Box::leak(
+        format!(
+            "sync-revoke-{}",
+            crate::settings::sync_section::tests::device(2)
+        )
+        .into_boxed_str(),
+    );
+
+    rig.click(revoke);
+    rig.settle();
+
+    rig.assert_drawn(&[], &["sync-dialog"]);
+}
+
+#[gpui::test]
+fn trying_a_recovery_again_takes_the_words_as_they_are_now(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let sent = recover_form(&mut rig, &phrase());
+    rig.working(sent, sent, Reason::Offline);
+
+    // Another phrase of as many words.
+    rig.click("sync-words-input");
+    let other = phrase().replace("walnut", "zebra");
+    rig.window
+        .update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(other)));
+    rig.press("ctrl-a");
+    rig.press("ctrl-v");
+    rig.click("sync-primary");
+
+    assert!(matches!(
+        rig.sent().last(),
+        Some(Request::Step(_, Step::Words(_)))
+    ));
+}
+
+#[gpui::test]
+fn starting_over_a_recovery_that_is_already_gone_says_nothing(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let sent = recover_form(&mut rig, &phrase());
+    rig.working(sent, sent, Reason::OtherWords);
+    rig.click("sync-start-over");
+    rig.settle();
+    let discard = rig.last_id();
+
+    rig.answer(
+        discard,
+        Answer::Refused(dbflux_app::sync::worker::Refused::NotNow),
+    );
+
+    rig.assert_drawn(&["sync-server"], &["sync-dialog-banner"]);
+}
+
+impl Rig<'_> {
+    /// What the open dialog was asked for.
+    pub(in crate::settings) fn requested(&mut self) -> Option<SyncDialog> {
+        let section = self.section();
+        self.window.update(|_, cx| {
+            let dialog = section.read(cx).dialog.clone()?;
+            let dialog = dialog.read(cx);
+            let asked = match (dialog.kind, dialog.continuing) {
+                (kind, true) => SyncDialog::Continue(kind.flow()?),
+                (DialogKind::Create, _) => SyncDialog::CreateAccount,
+                (DialogKind::Recover, _) => SyncDialog::Recover,
+                (DialogKind::Change, _) => SyncDialog::ChangeWords,
+                (DialogKind::Join, _) => SyncDialog::AddThisDevice,
+                (DialogKind::Approve, _) => SyncDialog::AddDevice,
+                (DialogKind::Revoke(device), _) => SyncDialog::Revoke(device?),
+                (DialogKind::TurnOff, _) => SyncDialog::TurnOff,
+                (DialogKind::FirstSync(kind), _) => SyncDialog::Kind {
+                    kind: kind?,
+                    turn_on: true,
+                },
+                (DialogKind::KindOff(kind), _) => SyncDialog::Kind {
+                    kind,
+                    turn_on: false,
+                },
+            };
+
+            Some(asked)
+        })
+    }
 }

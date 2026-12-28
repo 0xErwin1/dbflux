@@ -76,9 +76,32 @@ fn push(title: String, more: usize, cx: &mut App) {
     Toast::info(title).meta_right(now_hms()).push(cx);
 }
 
-/// A conflict copy is named "name (device)".
+/// A conflict copy is named "name (device)", and a device may have
+/// parentheses of its own.
 fn original_name(copy: &str) -> String {
-    copy.rsplit_once(" (")
-        .map_or(copy, |(name, _)| name)
+    let Some(inside) = copy.strip_suffix(')') else {
+        return copy.to_owned();
+    };
+
+    let mut depth = 0_usize;
+    let opening = inside
+        .char_indices()
+        .rev()
+        .find(|(_, letter)| match letter {
+            ')' => {
+                depth += 1;
+                false
+            }
+            '(' if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            letter => *letter == '(',
+        });
+
+    opening
+        .and_then(|(at, _)| inside.get(..at))
+        .and_then(|name| name.strip_suffix(' '))
+        .unwrap_or(copy)
         .to_owned()
 }

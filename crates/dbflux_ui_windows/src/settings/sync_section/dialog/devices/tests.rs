@@ -710,3 +710,47 @@ fn an_approval_the_server_failed_is_tried_again(cx: &mut TestAppContext) {
     rig.click("sync-primary");
     assert!(matches!(rig.sent().last(), Some(Request::Approve { .. })));
 }
+
+#[gpui::test]
+fn the_second_device_of_a_taken_code_is_not_given_the_compared_name(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    let flow = approve_comparing(&mut rig);
+    rig.click("sync-match");
+    let answered = rig.last_id();
+    let other = DeviceId::new(uuid::Uuid::from_bytes([0xb2; 16]));
+    let mine = DeviceId::new(uuid::Uuid::from_bytes([0xc3; 16]));
+
+    rig.flow(flow, FlowStep::Closed);
+    rig.answer(
+        answered,
+        Answer::Failed(Reason::AnsweredByOther {
+            added: Some(other),
+            also: Some(mine),
+        }),
+    );
+
+    assert_eq!(
+        rig.text_of(&capture, "sync-dialog-banner"),
+        "Another device answered this code. b2b2-b2b2, phone may have been added: revoke it."
+    );
+}
+
+#[gpui::test]
+fn the_join_code_leaves_the_clipboard_with_its_dialog(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let flow = join_sent(&mut rig);
+    rig.flow(flow, join_code(600));
+    rig.answer(flow, Answer::Done);
+    rig.click("sync-copy-code");
+    let clipboard = |rig: &mut Rig<'_>| {
+        rig.window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default()
+    };
+    assert_eq!(clipboard(&mut rig), CODE);
+
+    rig.press("escape");
+
+    assert_eq!(clipboard(&mut rig), "");
+}

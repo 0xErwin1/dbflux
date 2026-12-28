@@ -782,3 +782,27 @@ fn a_device_that_may_be_in_the_account_stops_waiting_once_it_leaves_the_list(
     say(cx, listing(&[1]));
     assert_eq!(waiting(cx), [Waiting::MayBeInAccount(device(3))]);
 }
+
+#[gpui::test]
+fn a_conflict_of_a_device_with_parentheses_names_the_item(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    cx.update(|cx| {
+        let host = cx.new(|_| ToastHost::new());
+        cx.set_global(ToastGlobal { host });
+    });
+    let (_sync, events) = listening(cx, &rig);
+    let notice = dbflux_sync::Notice::Conflict {
+        collection: SyncCollection::SavedSqlQuery,
+        id: "1".to_owned(),
+        copy_id: "2".to_owned(),
+        copy_name: "Monthly churn (v2) (laptop (work))".to_owned(),
+    };
+
+    tell(events, vec![SyncEvent::Notices(vec![notice])]);
+    until(cx, |cx| toasts(cx).0 == 1);
+
+    assert_eq!(
+        toasts(cx).1.as_deref(),
+        Some("Monthly churn (v2) was edited on two devices: both are kept")
+    );
+}

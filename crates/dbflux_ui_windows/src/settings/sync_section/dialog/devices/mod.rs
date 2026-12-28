@@ -244,11 +244,17 @@ impl FlowDialog {
             }
             Reason::RevokedWhileJoining => text("sync.dialog.revoked_joining"),
             Reason::AnsweredByOther { added, also } => {
-                let added: Vec<String> = added
-                    .iter()
-                    .chain(also)
-                    .map(|device| self.added_name(*device, cx))
-                    .collect();
+                // With two, the second is the one that was compared here.
+                let added: Vec<String> = match (added, also) {
+                    (Some(other), Some(compared)) => {
+                        vec![self.known_name(*other, cx), self.added_name(*compared, cx)]
+                    }
+                    _ => added
+                        .iter()
+                        .chain(also)
+                        .map(|device| self.added_name(*device, cx))
+                        .collect(),
+                };
                 if added.is_empty() {
                     text("sync.dialog.code_taken")
                 } else {
@@ -265,15 +271,20 @@ impl FlowDialog {
 
     /// The device that was compared, or what the account knows of it.
     fn added_name(&self, device: DeviceId, cx: &gpui::App) -> String {
-        self.compared.clone().unwrap_or_else(|| {
-            self.sync
-                .read(cx)
-                .state()
-                .devices
-                .iter()
-                .find(|known| known.id == device)
-                .and_then(|known| known.name.clone())
-                .unwrap_or_else(|| short_id(device))
-        })
+        self.compared
+            .clone()
+            .unwrap_or_else(|| self.known_name(device, cx))
+    }
+
+    /// The name the account has for `device`, or its id.
+    fn known_name(&self, device: DeviceId, cx: &gpui::App) -> String {
+        self.sync
+            .read(cx)
+            .state()
+            .devices
+            .iter()
+            .find(|known| known.id == device)
+            .and_then(|known| known.name.clone())
+            .unwrap_or_else(|| short_id(device))
     }
 }

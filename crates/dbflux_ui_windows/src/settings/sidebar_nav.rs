@@ -18,7 +18,7 @@ impl SettingsCoordinator {
         clippy::too_many_lines,
         reason = "legacy; split into helpers before extending"
     )]
-    pub(super) fn build_sidebar_tree(query: &str) -> TreeNav {
+    pub(super) fn build_sidebar_tree(query: &str, with_sync: bool) -> TreeNav {
         let query = query.trim().to_lowercase();
 
         let groups: Vec<NavGroup> = vec![
@@ -148,6 +148,7 @@ impl SettingsCoordinator {
 
                 let leaves: Vec<TreeNavNode> = leaves
                     .into_iter()
+                    .filter(|(id, _, _)| with_sync || *id != "sync")
                     .filter(|(_, label, _)| group_matches || label.to_lowercase().contains(&query))
                     .map(|(id, label, icon)| TreeNavNode::leaf(id, label, Some(icon)))
                     .collect();
@@ -319,7 +320,7 @@ mod tests {
 
     #[test]
     fn services_tree_label_uses_neutral_rpc_wording() {
-        let tree = SettingsCoordinator::build_sidebar_tree("");
+        let tree = SettingsCoordinator::build_sidebar_tree("", true);
         let services_row = tree
             .rows()
             .iter()
@@ -334,7 +335,7 @@ mod tests {
 
     #[test]
     fn search_keeps_matching_entries_and_their_groups_only() {
-        let tree = SettingsCoordinator::build_sidebar_tree("hook");
+        let tree = SettingsCoordinator::build_sidebar_tree("hook", true);
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
 
         assert_eq!(ids, vec!["connection", "hooks"]);
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn environments_opens_the_connections_group_and_maps_to_its_tree_id() {
-        let tree = SettingsCoordinator::build_sidebar_tree("");
+        let tree = SettingsCoordinator::build_sidebar_tree("", true);
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
         let connection = ids
             .iter()
@@ -363,7 +364,7 @@ mod tests {
 
     #[test]
     fn appearance_is_listed_right_after_general() {
-        let tree = SettingsCoordinator::build_sidebar_tree("");
+        let tree = SettingsCoordinator::build_sidebar_tree("", true);
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
         let general = ids.iter().position(|id| *id == "general").expect("general");
 
@@ -384,7 +385,7 @@ mod tests {
 
     #[test]
     fn snippets_is_listed_right_after_keybindings() {
-        let tree = SettingsCoordinator::build_sidebar_tree("");
+        let tree = SettingsCoordinator::build_sidebar_tree("", true);
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
         let keybindings = ids
             .iter()
@@ -396,7 +397,7 @@ mod tests {
 
     #[test]
     fn searching_for_appearance_finds_the_page() {
-        let tree = SettingsCoordinator::build_sidebar_tree("appearance");
+        let tree = SettingsCoordinator::build_sidebar_tree("appearance", true);
 
         assert!(
             tree.rows()
@@ -407,8 +408,8 @@ mod tests {
 
     #[test]
     fn search_is_case_insensitive_and_empty_query_keeps_everything() {
-        let everything = SettingsCoordinator::build_sidebar_tree("");
-        let upper = SettingsCoordinator::build_sidebar_tree("PROX");
+        let everything = SettingsCoordinator::build_sidebar_tree("", true);
+        let upper = SettingsCoordinator::build_sidebar_tree("PROX", true);
 
         assert!(everything.rows().len() > upper.rows().len());
         assert!(upper.rows().iter().any(|row| row.id.as_ref() == "proxies"));
@@ -416,7 +417,7 @@ mod tests {
 
     #[test]
     fn search_matching_a_group_keeps_all_of_its_entries() {
-        let tree = SettingsCoordinator::build_sidebar_tree("network");
+        let tree = SettingsCoordinator::build_sidebar_tree("network", true);
         let ids: Vec<&str> = tree.rows().iter().map(|row| row.id.as_ref()).collect();
 
         assert_eq!(
@@ -427,7 +428,7 @@ mod tests {
 
     #[test]
     fn search_without_matches_yields_no_rows() {
-        let tree = SettingsCoordinator::build_sidebar_tree("zzzz-no-such-setting");
+        let tree = SettingsCoordinator::build_sidebar_tree("zzzz-no-such-setting", true);
 
         assert!(tree.rows().is_empty());
     }

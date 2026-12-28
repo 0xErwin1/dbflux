@@ -377,7 +377,13 @@ impl FlowDialog {
             },
             Button::icon,
         )
-        .on_click(cx.listener(|this, _, window, cx| this.act(window, cx)));
+        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+            // The second click of a double click is no answer to what the
+            // first one brought up.
+            if event.click_count() <= 1 {
+                this.act(window, cx);
+            }
+        }));
 
         div()
             .flex()

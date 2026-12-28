@@ -83,7 +83,7 @@ fn open(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
 fn state(rig: &Rig, window: &mut VisualTestContext) -> (bool, bool) {
     window.update(|_, cx| {
         let help = rig.help.read(cx);
-        (help.is_open(), help.is_pinned())
+        (help.is_open(), help.pinned)
     })
 }
 

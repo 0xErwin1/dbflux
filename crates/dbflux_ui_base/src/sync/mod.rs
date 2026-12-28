@@ -101,6 +101,8 @@ pub struct SyncHandle {
     open: BTreeSet<RequestId>,
     held: Vec<dbflux_sync::Held>,
     waiting: VecDeque<Waiting>,
+    /// Lines the person closed of notices that still have others.
+    closed_lines: Vec<(Waiting, String)>,
     /// Devices that have left the list, to name them in what is still told.
     departed: Vec<DeviceInfo>,
     #[cfg(any(test, feature = "test-support"))]
@@ -145,12 +147,22 @@ impl SyncHandle {
     /// as shown, so that it is not told again.
     pub fn dismiss(&mut self, told: &Waiting) {
         self.waiting.retain(|waiting| waiting != told);
+        self.closed_lines.retain(|(notice, _)| notice != told);
 
         if let Waiting::Account(notice) = told
             && let Err(error) = self.send(Request::NoticeShown(notice.clone()))
         {
             log::warn!("sync: {error}");
         }
+    }
+
+    /// Closes one line of a notice that says more than this one.
+    pub fn close_line(&mut self, told: Waiting, line: String) {
+        self.closed_lines.push((told, line));
+    }
+
+    pub fn closed_lines(&self) -> &[(Waiting, String)] {
+        &self.closed_lines
     }
 
     /// Every request that was sent, in order.
@@ -285,6 +297,7 @@ fn listen(app_state: Entity<AppStateEntity>, cx: &mut App) -> (Entity<SyncHandle
         open: BTreeSet::new(),
         held: Vec::new(),
         waiting: VecDeque::new(),
+        closed_lines: Vec::new(),
         departed: Vec::new(),
         #[cfg(any(test, feature = "test-support"))]
         sent: Vec::new(),

@@ -59,6 +59,8 @@ pub struct ViewInput<'a> {
     pub now: DateTime<Local>,
     /// This device became a member and the state does not say it yet.
     pub joined: bool,
+    /// Lines of [`Self::notices`] that were closed.
+    pub closed: &'a [(Waiting, String)],
     /// Devices that have left the list, which a notice may still name.
     pub departed: &'a [DeviceInfo],
     /// Turning sync on found no system keyring, or a locked one.
@@ -564,7 +566,13 @@ fn notice_banners(input: &ViewInput<'_>) -> (Vec<SyncBanner>, Vec<Vec<usize>>) {
     let mut told: Vec<Vec<usize>> = Vec::new();
 
     for (index, waiting) in input.notices.iter().enumerate() {
-        for line in notice_lines(input, waiting) {
+        let lines = notice_lines(input, waiting).into_iter().filter(|line| {
+            !input
+                .closed
+                .iter()
+                .any(|(told, title)| told == waiting && *title == line.title)
+        });
+        for line in lines {
             let held = banners
                 .iter()
                 .position(|banner| banner.title == line.title && banner.detail == line.detail)

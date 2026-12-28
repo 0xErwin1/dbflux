@@ -113,3 +113,76 @@ fn each_reason_has_its_line_and_a_start_has_none() {
         assert_eq!(read_only_line(reason).as_deref(), line, "{reason:?}");
     }
 }
+
+#[gpui::test]
+fn it_speaks_only_when_the_kinds_or_the_gate_change(cx: &mut TestAppContext) {
+    use dbflux_app::sync::worker::{KindInfo, Status, SyncEvent, SyncState};
+    use dbflux_storage::SyncCollection::Snippet;
+
+    let runtime = StorageRuntime::in_memory().expect("in-memory storage");
+    let gate = runtime.sync_gate();
+    let app_state = cx.update(|cx| {
+        cx.new(|_| AppStateEntity::new_with_storage_runtime(runtime).expect("app state"))
+    });
+    // A handle with no worker, so that nothing but the test moves anything.
+    let sync = cx.update(|cx| {
+        let (sync, _events) = crate::sync::listen(app_state.clone(), cx);
+        cx.set_global(crate::sync::SyncGlobal(sync.clone()));
+        sync
+    });
+    let monitor = cx.update(|cx| read_only(&app_state, cx));
+    cx.run_until_parked();
+    let told = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _subscription = cx.update(|cx| {
+        let told = told.clone();
+        cx.observe(&monitor, move |_, _| told.set(told.get() + 1))
+    });
+    let state = |status, kinds: Vec<KindInfo>| {
+        SyncEvent::State(SyncState {
+            status,
+            kinds,
+            ..SyncState::default()
+        })
+    };
+    let say = |cx: &mut TestAppContext, event| {
+        sync.update(cx, |sync, cx| sync.tell(event, cx));
+        cx.run_until_parked();
+    };
+
+    say(cx, state(Status::Syncing, Vec::new()));
+    say(cx, state(Status::UpToDate, Vec::new()));
+    assert_eq!(told.get(), 0, "nothing changed");
+
+    cx.update(|cx| {
+        app_state
+            .read(cx)
+            .storage_runtime()
+            .change_tracking()
+            .expect("tracking")
+            .choose(
+                "space",
+                &[KindChoice::Enable {
+                    collection: Snippet,
+                    generation: 1,
+                }],
+                None,
+            )
+            .expect("enable");
+    });
+    let on = vec![KindInfo {
+        kind: Snippet,
+        items: 0,
+        state: crate::sync::KindState::On,
+        waiting: false,
+    }];
+    say(cx, state(Status::UpToDate, on));
+    assert_eq!(told.get(), 1, "a kind is synced now");
+
+    gate.set(closed(GateReason::Offline, Vec::new()));
+    cx.run_until_parked();
+    assert_eq!(told.get(), 2, "the gate closed");
+    assert_eq!(
+        monitor.read_with(cx, |monitor, _| monitor.reason(Snippet)),
+        Some(GateReason::Offline)
+    );
+}

@@ -27,7 +27,7 @@ use super::SyncSection;
 use crate::settings::{ActiveSettingsSection, SettingsCoordinator, SettingsSectionId};
 
 /// Never the keyring of the system. Without an account nothing asks it.
-pub(super) struct NoKeyring;
+pub(in crate::settings) struct NoKeyring;
 
 impl Keyring for NoKeyring {
     fn store(&self, _key: &KeyRef, _secret: &str) -> Result<(), KeyringError> {
@@ -215,11 +215,6 @@ impl Rig<'_> {
         self.window.run_until_parked();
         self.window.update(|window, _| window.refresh());
         self.window.run_until_parked();
-    }
-
-    pub(super) fn requested(&mut self) -> Option<SyncDialog> {
-        let section = self.section();
-        self.window.update(|_, cx| section.read(cx).requested)
     }
 }
 
@@ -858,4 +853,54 @@ fn the_banner_of_the_words_is_covered_by_the_keyboard(cx: &mut TestAppContext) {
         covered.iter().any(|id| id == "sync-told-change-words-0"),
         "{covered:?}"
     );
+}
+
+#[gpui::test]
+fn closing_one_banner_of_a_notice_leaves_the_other(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    rig.state(off());
+    rig.tell(SyncEvent::AccountNotices(vec![
+        AccountNotice::AnsweredByOther {
+            account_id: AccountId::new(uuid::Uuid::from_bytes([9; 16])),
+            device_id: device(4),
+            also: Some(device(5)),
+        },
+    ]));
+    rig.assert_drawn(&["sync-told-0", "sync-told-1"], &[]);
+
+    rig.click("sync-dismiss-0");
+    rig.settle();
+
+    rig.assert_drawn(&["sync-told-0"], &["sync-told-1"]);
+    assert!(rig.sent().is_empty(), "it is not all seen yet");
+
+    rig.click("sync-dismiss-0");
+    rig.settle();
+
+    rig.assert_drawn(&[], &["sync-told-0"]);
+    assert!(matches!(rig.sent().as_slice(), [Request::NoticeShown(_)]));
+}
+
+#[gpui::test]
+fn discard_is_sent_once_and_shows_that_it_works(cx: &mut TestAppContext) {
+    let mut rig = open(cx);
+    let capture = FrameCapture::observe(rig.window);
+    rig.state(SyncState {
+        unfinished: vec![FlowKind::Revocation],
+        ..member(Status::UpToDate)
+    });
+
+    rig.click("sync-discard-revocation");
+    rig.settle();
+    rig.click("sync-discard-revocation");
+    rig.settle();
+
+    assert_eq!(rig.sent().len(), 1);
+    let frame = capture.frame(rig.window);
+    let button = frame
+        .nodes()
+        .find(|(_, node)| node.id() == "sync-discard-revocation")
+        .map(|(_, node)| format!("{:?}", frame.accessibility_node(node)))
+        .expect("the button");
+    assert!(!button.contains("Click"), "{button}");
 }

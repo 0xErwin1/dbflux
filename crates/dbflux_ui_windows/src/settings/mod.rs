@@ -596,6 +596,9 @@ pub struct SettingsCoordinator {
     focus_area: SettingsFocus,
     focus_handle: FocusHandle,
     active_section: SettingsSectionId,
+    /// Sync is not published: its section is listed only where the application
+    /// started it.
+    with_sync: bool,
     active_section_entity: ActiveSettingsSection,
     active_section_view: AnyView,
     pending_section_confirm: Option<SettingsSectionId>,

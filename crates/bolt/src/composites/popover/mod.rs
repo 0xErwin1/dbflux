@@ -298,10 +298,6 @@ impl PopoverState {
         state
     }
 
-    pub fn is_pinned(&self) -> bool {
-        self.pinned
-    }
-
     /// The click or Enter of a trigger: holds the surface open, taking the
     /// focus as [`PopoverState::open`] does, or closes it if it is pinned.
     pub fn toggle_pinned(&mut self, window: &mut Window, cx: &mut Context<Self>) {

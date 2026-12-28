@@ -54,6 +54,7 @@ fn view(state: &SyncState) -> SectionView {
         notices: &[],
         now: now(),
         joined: false,
+        closed: &[],
         departed: &[],
         needs_keyring: false,
         starting: None,
@@ -420,6 +421,7 @@ fn told(notices: &[Waiting]) -> Vec<(String, Vec<SyncAction>)> {
         notices,
         now: now(),
         joined: false,
+        closed: &[],
         departed: &[],
         needs_keyring: false,
         starting: None,
@@ -728,6 +730,7 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
             notices: &[],
             now: now(),
             joined: true,
+            closed: &[],
             departed: &[],
             needs_keyring: false,
             starting: None,
@@ -736,5 +739,20 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
         assert!(!view.turn_on, "{state:?}");
         let titles: Vec<&str> = view.banners.iter().map(|b| b.title.as_str()).collect();
         assert_eq!(titles, ["Syncing"], "{state:?}");
+    }
+}
+
+#[test]
+fn what_was_deleted_agrees_in_portuguese() {
+    for key in [
+        "sync.revoked.deleted_one",
+        "sync.revoked.deleted_many",
+        "sync.revoked.deleted_both",
+    ] {
+        // The items are queries, which are feminine, or snippets, which are
+        // not: the line agrees with neither.
+        let line = dbflux_i18n::t!(key, locale = "pt_BR");
+
+        assert!(!line.contains("excluído"), "{line}");
     }
 }

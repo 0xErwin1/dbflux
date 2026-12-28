@@ -141,6 +141,7 @@ impl FlowDialog {
         };
         let checkbox = Checkbox::new("sync-delete-kind")
             .checked(delete)
+            .disabled(self.is_busy())
             .label(label)
             .on_click(cx.listener(|this, value: &bool, _, cx| {
                 if let Screen::KindOff { delete } = &mut this.screen {
@@ -173,6 +174,7 @@ impl FlowDialog {
     ) -> Vec<AnyElement> {
         let checkbox = Checkbox::new("sync-delete-local")
             .checked(delete)
+            .disabled(self.is_busy())
             .label(dbflux_i18n::t!("sync.dialog.delete_local"))
             .on_click(cx.listener(|this, value: &bool, _, cx| {
                 if let Screen::TurnOff { delete, .. } = &mut this.screen {

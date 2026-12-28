@@ -111,8 +111,15 @@ impl SyncSection {
         };
         let button = self
             .item_button(id, dbflux_i18n::t!(key), SyncItem::Act(action), cx)
-            .disabled(!enabled)
-            .when_some(icon, Button::icon);
+            .disabled(!enabled || self.is_discarding(action))
+            .when_some(
+                if self.is_discarding(action) {
+                    Some(AppIcon::Loader)
+                } else {
+                    icon
+                },
+                Button::icon,
+            );
 
         match action {
             SyncAction::SyncNow | SyncAction::Retry | SyncAction::CheckAgain => button.icon_only(),

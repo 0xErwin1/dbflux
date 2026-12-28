@@ -34,6 +34,13 @@ fn open_settings(
         })
     });
 
+    // Sync is listed only where the application started it.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        let keyring = std::sync::Arc::new(crate::settings::sync_section::tests::NoKeyring);
+        dbflux_ui_base::sync::test_support::install(&app_state, keyring, cx)
+    });
+
     let slot: Rc<RefCell<Option<Entity<SettingsCoordinator>>>> = Rc::default();
     let (_, window) = cx.add_window_view({
         let slot = slot.clone();

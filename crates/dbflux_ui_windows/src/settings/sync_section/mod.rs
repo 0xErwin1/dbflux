@@ -1,9 +1,11 @@
 //! Settings › Sync: what the worker says, and the requests that need no dialog.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dbflux_app::keymap::Modifiers;
-use dbflux_app::sync::worker::{Answer, FlowKind, Reason, Request, RequestId, Status, SyncState};
+use dbflux_app::sync::worker::{
+    Answer, FlowKind, Reason, Refused, Request, RequestId, Status, SyncState,
+};
 use dbflux_components::composites::PopoverState;
 use dbflux_core::chrono::Local;
 use dbflux_storage::SyncCollection;
@@ -25,7 +27,7 @@ use dialog::{DialogEvent, DialogKind, FlowDialog};
 mod dialog;
 mod render;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// A stop of the keyboard cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,8 +63,6 @@ pub(super) struct SyncSection {
     title_help: Entity<PopoverState>,
     offline_help: Entity<PopoverState>,
     kinds_help: Entity<PopoverState>,
-    /// The dialog the person asked for, until one opens it.
-    requested: Option<SyncDialog>,
     dialog: Option<Entity<FlowDialog>>,
     _dialog_events: Vec<Subscription>,
     /// This device became a member: the first sync is reviewed as the next
@@ -77,6 +77,11 @@ pub(super) struct SyncSection {
     opener: Option<SyncItem>,
     /// Requests of this section with no answer yet.
     asked: BTreeSet<RequestId>,
+    /// Requests of a dialog that closed before their answer, with what their
+    /// failure says.
+    left: BTreeMap<RequestId, String>,
+    /// What is being discarded, which is not asked twice.
+    discarding: BTreeMap<RequestId, FlowKind>,
     content_focused: bool,
     cursor: usize,
     /// The stops as they were last drawn.
@@ -115,7 +120,6 @@ impl SyncSection {
             title_help: cx.new(PopoverState::help),
             offline_help: cx.new(PopoverState::help),
             kinds_help: cx.new(PopoverState::help),
-            requested: None,
             dialog: None,
             _dialog_events: Vec::new(),
             review_due: false,
@@ -124,6 +128,8 @@ impl SyncSection {
             starting: None,
             needs_keyring: false,
             asked: BTreeSet::new(),
+            left: BTreeMap::new(),
+            discarding: BTreeMap::new(),
             content_focused: false,
             cursor: 0,
             stops: Vec::new(),
@@ -151,6 +157,17 @@ impl SyncSection {
             return;
         };
 
+        if self.discarding.remove(id).is_some() {
+            cx.notify();
+        }
+        if let Some(line) = self.left.remove(id) {
+            // Without an account there was nothing to turn off.
+            if !matches!(answer, Answer::Done | Answer::Refused(Refused::NoAccount)) {
+                log::warn!("sync: a request of a closed dialog ended with {answer:?}");
+                report_line(line, cx);
+            }
+            return;
+        }
         if !self.asked.remove(id) || *answer == Answer::Done {
             return;
         }
@@ -181,9 +198,16 @@ impl SyncSection {
             .map(|sync| sync.read(cx).departed())
             .unwrap_or_default();
 
+        let closed = self
+            .sync
+            .as_ref()
+            .map(|sync| sync.read(cx).closed_lines())
+            .unwrap_or_default();
+
         sync::section_view(&ViewInput {
             state,
             departed,
+            closed,
             needs_keyring: self.needs_keyring,
             notices: &self.told(cx),
             now: Local::now(),
@@ -284,10 +308,8 @@ impl SyncSection {
         SyncDialog::Kind { kind, turn_on }
     }
 
-    /// The one place a dialog is asked for. Those without a dialog yet stay
-    /// asked for.
+    /// The one place a dialog is asked for.
     fn open_dialog(&mut self, dialog: SyncDialog, window: &mut Window, cx: &mut Context<Self>) {
-        self.requested = Some(dialog);
         cx.notify();
 
         let (kind, continuing) = match dialog {
@@ -352,6 +374,12 @@ impl SyncSection {
         };
 
         let dialog = cx.new(|cx| FlowDialog::new(sync, kind, continuing, window, cx));
+        // One that could not send was closed as it was made, before anyone
+        // listened.
+        if dialog.read(cx).closed {
+            self.starting = self.starting.filter(|first| first.accepted);
+            return;
+        }
         self._dialog_events = vec![
             cx.subscribe_in(&dialog, window, Self::dialog_event),
             cx.observe(&dialog, |_, _, cx| cx.notify()),
@@ -370,6 +398,10 @@ impl SyncSection {
             self.review_due = true;
             self.joined = self.state(cx).account.is_none();
             cx.notify();
+            return;
+        }
+        if let DialogEvent::LeftPending(request, line) = event {
+            self.left.insert(*request, line.clone());
             return;
         }
         if matches!(event, DialogEvent::NoKeyring) {
@@ -434,19 +466,39 @@ impl SyncSection {
         }
     }
 
-    fn send(&mut self, request: Request, cx: &mut Context<Self>) {
-        let Some(sync) = &self.sync else {
-            return;
-        };
+    fn send(&mut self, request: Request, cx: &mut Context<Self>) -> Option<RequestId> {
+        let sync = self.sync.as_ref()?;
 
         match sync.update(cx, |sync, _| sync.send(request)) {
             Ok(id) => {
                 self.asked.insert(id);
+                Some(id)
             }
             Err(error) => {
                 log::warn!("sync: {error}");
                 report_failure(cx);
+                None
             }
+        }
+    }
+
+    fn is_discarding(&self, action: SyncAction) -> bool {
+        let kind = match action {
+            SyncAction::Discard(kind) => kind,
+            SyncAction::CloseApproval => FlowKind::Approval,
+            _ => return false,
+        };
+
+        self.discarding.values().any(|held| *held == kind)
+    }
+
+    fn discard(&mut self, kind: FlowKind, cx: &mut Context<Self>) {
+        if self.discarding.values().any(|held| *held == kind) {
+            return;
+        }
+        if let Some(id) = self.send(Request::Discard(kind), cx) {
+            self.discarding.insert(id, kind);
+            cx.notify();
         }
     }
 
@@ -468,22 +520,38 @@ impl SyncSection {
             }
             SyncAction::Dismiss(banner) => {
                 let told = self.told(cx);
-                let closed = self.view(&self.state(cx), cx).told;
-                let closed = closed.get(banner).map(Vec::as_slice).unwrap_or_default();
-                if let Some(sync) = &self.sync {
-                    sync.update(cx, |sync, cx| {
-                        for told in closed.iter().filter_map(|at| told.get(*at)) {
-                            sync.dismiss(told);
+                let view = self.view(&self.state(cx), cx);
+                let line = view.notices.get(banner).map(|shown| shown.title.clone());
+                let (Some(sync), Some(line), Some(closed)) =
+                    (&self.sync, line, view.told.get(banner))
+                else {
+                    return;
+                };
+                sync.update(cx, |sync, cx| {
+                    for at in closed {
+                        let Some(notice) = told.get(*at) else {
+                            continue;
+                        };
+                        // A notice of two devices stays until both are closed.
+                        let elsewhere = view
+                            .told
+                            .iter()
+                            .enumerate()
+                            .any(|(other, places)| other != banner && places.contains(at));
+                        if elsewhere {
+                            sync.close_line(notice.clone(), line.clone());
+                        } else {
+                            sync.dismiss(notice);
                         }
-                        cx.notify();
-                    });
-                }
+                    }
+                    cx.notify();
+                });
             }
             SyncAction::ViewInAudit => self
                 .app_state
                 .update(cx, |state, cx| state.request_open_audit(None, cx)),
-            SyncAction::Discard(kind) => self.send(Request::Discard(kind), cx),
-            SyncAction::CloseApproval => self.send(Request::Discard(FlowKind::Approval), cx),
+            SyncAction::Discard(kind) => self.discard(kind, cx),
+            SyncAction::CloseApproval => self.discard(FlowKind::Approval, cx),
             SyncAction::Continue(kind) => self.open_dialog(SyncDialog::Continue(kind), window, cx),
         }
     }

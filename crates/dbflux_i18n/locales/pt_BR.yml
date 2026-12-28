@@ -7224,9 +7224,9 @@ sync:
     queries_many: "%{count} consultas salvas"
     snippets_one: "%{count} snippet"
     snippets_many: "%{count} snippets"
-    deleted_one: "%{items} foi excluído."
-    deleted_many: "%{items} foram excluídos."
-    deleted_both: "%{queries} e %{snippets} foram excluídos."
+    deleted_one: "Foi feita a exclusão de %{items}."
+    deleted_many: "Foi feita a exclusão de %{items}."
+    deleted_both: "Foi feita a exclusão de %{queries} e %{snippets}."
   devices:
     group: "Dispositivos"
     device: "Dispositivo"

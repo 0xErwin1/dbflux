@@ -22,8 +22,13 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let active_section = initial_section;
-        let mut sidebar_tree = Self::build_sidebar_tree("");
+        // The one condition of who sees sync. Drop it when it is published.
+        let with_sync = dbflux_ui_base::sync::handle(cx).is_some();
+        let active_section = match initial_section {
+            SettingsSectionId::Sync if !with_sync => SettingsSectionId::General,
+            section => section,
+        };
+        let mut sidebar_tree = Self::build_sidebar_tree("", with_sync);
         sidebar_tree.select_by_id(Self::tree_id_for_section(active_section));
 
         let focus_handle = cx.focus_handle();
@@ -82,6 +87,7 @@ impl SettingsCoordinator {
             focus_area: SettingsFocus::Sidebar,
             focus_handle,
             active_section,
+            with_sync,
             active_section_entity,
             active_section_view,
             pending_section_confirm: None,
@@ -363,7 +369,7 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_section == section {
+        if self.active_section == section || !self.lists(section) {
             return;
         }
 
@@ -401,6 +407,11 @@ impl SettingsCoordinator {
         });
     }
 
+    /// Whether `section` is one this window has.
+    fn lists(&self, section: SettingsSectionId) -> bool {
+        self.with_sync || section != SettingsSectionId::Sync
+    }
+
     /// Opens the SSH tunnels page scrolled to its recorded host keys. A page
     /// with unsaved changes asks before it is left, as any section switch
     /// does; the scroll then happens once the SSH tunnels page is shown.
@@ -436,6 +447,10 @@ impl SettingsCoordinator {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.lists(section) {
+            return;
+        }
+
         if section == self.active_section {
             self.focus_area = SettingsFocus::Content;
             self.active_section_entity.focus_in(window, cx);
@@ -707,7 +722,7 @@ impl SettingsCoordinator {
     /// first entry.
     pub(super) fn apply_nav_search(&mut self, cx: &mut Context<Self>) {
         let query = self.nav_search.read(cx).value().to_string();
-        self.sidebar_tree = Self::build_sidebar_tree(&query);
+        self.sidebar_tree = Self::build_sidebar_tree(&query, self.with_sync);
 
         let active_id = Self::tree_id_for_section(self.active_section);
         let active_listed = self

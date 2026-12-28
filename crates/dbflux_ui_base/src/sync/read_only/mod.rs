@@ -1,13 +1,16 @@
 //! Which synced items cannot be changed now, for the screens that show them.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use dbflux_components::composites::{PopoverState, help};
 // Bolt's own: the artboards draw no icon here, and the product's adds one.
 use bolt::primitives::{BannerBlock, BannerVariant, TitleLook};
-use dbflux_storage::{GateReason, SyncCollection, SyncGate};
+use dbflux_storage::{ChangeTracking, GateReason, SyncCollection, SyncGate};
 use futures::StreamExt as _;
 use futures::channel::mpsc;
-use gpui::{App, AppContext as _, Context, ElementId, Entity, Global, Subscription};
+use gpui::{App, AppContext as _, Context, ElementId, Entity, Global, Subscription, Task};
 
+use super::{KindState, SyncHandle};
 use crate::app_state_entity::AppStateEntity;
 
 #[cfg(test)]
@@ -15,10 +18,16 @@ mod tests;
 
 /// The sync gate, narrowed to the kinds the database tracks.
 pub struct SyncReadOnly {
-    app_state: Entity<AppStateEntity>,
     gate: SyncGate,
     tracked: Vec<SyncCollection>,
-    /// The worker starts and stops tracking a kind without moving the gate.
+    /// Opened once and read off the interface thread. `None` if it did not
+    /// open.
+    tracking: Option<Arc<Mutex<ChangeTracking>>>,
+    /// What the worker last said of each kind: it starts and stops tracking
+    /// one without moving the gate.
+    kinds: Vec<(SyncCollection, KindState)>,
+    /// The read under way. A newer one replaces it.
+    reading: Option<Task<()>>,
     _sync_changes: Option<Subscription>,
 }
 
@@ -32,21 +41,39 @@ impl SyncReadOnly {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let enabled = self
-            .app_state
-            .read(cx)
-            .storage_runtime()
-            .change_tracking()
-            .and_then(|tracking| tracking.enabled());
+        let Some(tracking) = self.tracking.clone() else {
+            return;
+        };
+        let read = cx.background_executor().spawn(async move {
+            let tracking = tracking.lock().unwrap_or_else(PoisonError::into_inner);
+            tracking.enabled()
+        });
 
-        // What was last read stays: the write itself is still refused.
-        match enabled {
-            Ok(enabled) => {
-                self.tracked = enabled.iter().map(|kind| kind.collection).collect();
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let enabled = read.await;
+            let taken = this.update(cx, |this, cx| match enabled {
+                Ok(enabled) => {
+                    let tracked: Vec<SyncCollection> =
+                        enabled.iter().map(|kind| kind.collection).collect();
+                    if tracked != this.tracked {
+                        this.tracked = tracked;
+                        cx.notify();
+                    }
+                }
+                // What was last read stays: the write itself is still refused.
+                Err(error) => log::warn!("sync: the synced kinds could not be read: {error}"),
+            });
+            if let Err(error) = taken {
+                log::debug!("sync: the synced kinds are no longer watched: {error}");
             }
-            Err(error) => log::warn!("sync: the synced kinds could not be read: {error}"),
+        }));
+    }
+
+    fn worker_said(&mut self, kinds: Vec<(SyncCollection, KindState)>, cx: &mut Context<Self>) {
+        if kinds != self.kinds {
+            self.kinds = kinds;
+            self.reload(cx);
         }
-        cx.notify();
     }
 }
 
@@ -54,13 +81,27 @@ struct ReadOnlyGlobal(Entity<SyncReadOnly>);
 
 impl Global for ReadOnlyGlobal {}
 
+fn kinds_of(sync: &SyncHandle) -> Vec<(SyncCollection, KindState)> {
+    sync.state()
+        .kinds
+        .iter()
+        .map(|kind| (kind.kind, kind.state))
+        .collect()
+}
+
 /// The one watcher of the application.
 pub fn read_only(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Entity<SyncReadOnly> {
     if let Some(watcher) = cx.try_global::<ReadOnlyGlobal>() {
         return watcher.0.clone();
     }
 
-    let gate = app_state.read(cx).storage_runtime().sync_gate();
+    let runtime = app_state.read(cx).storage_runtime();
+    let gate = runtime.sync_gate();
+    let tracking = runtime
+        .change_tracking()
+        .inspect_err(|error| log::warn!("sync: the synced kinds cannot be read: {error}"))
+        .ok()
+        .map(|tracking| Arc::new(Mutex::new(tracking)));
     let (sender, mut changes) = mpsc::unbounded();
     gate.watch(move || {
         // The application is quitting if nobody receives.
@@ -71,12 +112,22 @@ pub fn read_only(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Entity<Syn
 
     let sync = super::handle(cx);
     let watcher = cx.new(|cx| {
+        let kinds = sync
+            .as_ref()
+            .map(|sync| kinds_of(sync.read(cx)))
+            .unwrap_or_default();
         let mut watcher = SyncReadOnly {
-            app_state: app_state.clone(),
             gate,
             tracked: Vec::new(),
-            _sync_changes: sync
-                .map(|sync| cx.observe(&sync, |this: &mut SyncReadOnly, _, cx| this.reload(cx))),
+            tracking,
+            kinds,
+            reading: None,
+            _sync_changes: sync.map(|sync| {
+                cx.observe(&sync, |this: &mut SyncReadOnly, sync, cx| {
+                    let kinds = kinds_of(sync.read(cx));
+                    this.worker_said(kinds, cx);
+                })
+            }),
         };
         watcher.reload(cx);
         watcher
@@ -85,8 +136,13 @@ pub fn read_only(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Entity<Syn
     cx.spawn({
         let watcher = watcher.downgrade();
         async move |cx| {
+            // The gate tells only its changes.
             while changes.next().await.is_some() {
-                if let Err(error) = watcher.update(cx, |watcher, cx| watcher.reload(cx)) {
+                let told = watcher.update(cx, |watcher, cx| {
+                    cx.notify();
+                    watcher.reload(cx);
+                });
+                if let Err(error) = told {
                     log::debug!("sync: the gate is no longer watched: {error}");
                     break;
                 }
