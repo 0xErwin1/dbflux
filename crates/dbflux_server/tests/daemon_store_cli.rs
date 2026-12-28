@@ -436,6 +436,10 @@ fn a_credential_without_the_auto_unlock_declaration_refuses_the_daemon_start() {
         "the refusal names the credential it found: {log}"
     );
     assert!(
+        log.contains("credential-file"),
+        "the refusal names both declarations: {log}"
+    );
+    assert!(
         !daemon.socket_path().exists() && !daemon.operator_socket_path().exists(),
         "a refused startup leaves no socket behind"
     );
@@ -659,4 +663,365 @@ async fn a_profile_with_the_default_ssl_mode_is_refused_by_the_strict_gate_namin
     daemon.send_sigterm();
     drop(credentials);
     drop(scratch);
+}
+
+// ---------------------------------------------------------------------------
+// The credential file: `auto_unlock = "credential-file"` and
+// `store init --from-credential`
+// ---------------------------------------------------------------------------
+
+/// Runs `store init` without a terminal, with `$CREDENTIALS_DIRECTORY` set to
+/// `credentials` or unset, and returns (exit code, stdout, stderr).
+fn run_init(
+    store: &std::path::Path,
+    credentials: Option<&std::path::Path>,
+    extra: &[&str],
+) -> (Option<i32>, String, String) {
+    let mut command = server_command();
+    command
+        .args(["store", "init", "--store"])
+        .arg(store)
+        .args(["--kdf-memory-mib", "1", "--kdf-iterations", "1"])
+        .args(extra)
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .stdin(Stdio::null());
+    if let Some(directory) = credentials {
+        command.env("CREDENTIALS_DIRECTORY", directory);
+    }
+    let output = command.output().expect("run dbflux-server");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn unlocks_with(store: &std::path::Path, passphrase: &[u8]) -> bool {
+    dbflux_server::store::Store::unlock(
+        store,
+        &dbflux_server::store::Passphrase::new(passphrase.to_vec()),
+    )
+    .is_ok()
+}
+
+#[test]
+fn store_init_from_the_credential_drops_one_final_newline() {
+    for ending in ["", "\n", "\r\n"] {
+        let scratch = tempfile::tempdir().expect("create the scratch directory");
+        let credentials = credentials_directory(&[UNIT_PASSPHRASE, ending.as_bytes()].concat());
+        let store = scratch.path().join("store.db");
+
+        let (code, stdout, stderr) =
+            run_init(&store, Some(credentials.path()), &["--from-credential"]);
+
+        assert_eq!(code, Some(0), "{ending:?}: {stderr}");
+        assert!(unlocks_with(&store, UNIT_PASSPHRASE), "{ending:?}");
+        let passphrase = String::from_utf8_lossy(UNIT_PASSPHRASE);
+        assert!(!stdout.contains(&*passphrase) && !stderr.contains(&*passphrase));
+    }
+}
+
+#[test]
+fn store_init_from_the_credential_leaves_an_existing_store_untouched() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = store_file_with_entry(scratch.path(), "p-1", "v");
+    let before = std::fs::read(&store).expect("read the store");
+    let changed = credentials_directory(b"a different passphrase\n");
+
+    for credentials in [Some(changed.path()), None] {
+        let (code, stdout, stderr) = run_init(&store, credentials, &["--from-credential"]);
+
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "a secret store already exists at {}; it is left untouched\n",
+                store.display()
+            )
+        );
+        assert_eq!(std::fs::read(&store).expect("read the store again"), before);
+    }
+}
+
+#[test]
+fn store_init_from_the_credential_refuses_a_missing_or_empty_credential() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = scratch.path().join("store.db");
+    let without_file = tempfile::tempdir().expect("create the credentials directory");
+    let empty = credentials_directory(b"");
+    let newline_only = credentials_directory(b"\n");
+    let file = |directory: &tempfile::TempDir| {
+        directory
+            .path()
+            .join("dbflux-store.passphrase")
+            .display()
+            .to_string()
+    };
+    let is_empty = |directory: &tempfile::TempDir| {
+        format!(
+            "dbflux-server: the store credential {} is empty; write the passphrase to the file \
+             it is loaded from\n",
+            file(directory)
+        )
+    };
+
+    for (credentials, expected) in [
+        (
+            None,
+            "dbflux-server: $CREDENTIALS_DIRECTORY is not set, so there is no \
+             dbflux-store.passphrase credential; load it from a unit with \
+             LoadCredential=dbflux-store.passphrase:<file>\n"
+                .to_string(),
+        ),
+        (
+            Some(without_file.path()),
+            format!(
+                "dbflux-server: the store credential {} does not exist; add \
+                 LoadCredential=dbflux-store.passphrase:<file> to the unit\n",
+                file(&without_file)
+            ),
+        ),
+        (Some(empty.path()), is_empty(&empty)),
+        (Some(newline_only.path()), is_empty(&newline_only)),
+    ] {
+        let (code, stdout, stderr) = run_init(&store, credentials, &["--from-credential"]);
+
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, expected);
+        assert!(!store.exists(), "a refused init leaves no store file");
+    }
+}
+
+#[test]
+fn store_init_from_the_credential_refuses_a_passphrase_nobody_could_type() {
+    for content in [
+        &b"two final newlines\n\n"[..],
+        b"a line\nbreak in the middle\n",
+        b"not UTF-8 \xff\xfe\n",
+        &[b'x'; 64 * 1024 + 1],
+    ] {
+        let scratch = tempfile::tempdir().expect("create the scratch directory");
+        let credentials = credentials_directory(content);
+        let store = scratch.path().join("store.db");
+
+        let (code, stdout, stderr) =
+            run_init(&store, Some(credentials.path()), &["--from-credential"]);
+
+        assert_eq!(code, Some(2), "{stderr}");
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            format!(
+                "dbflux-server: the store credential {} holds a passphrase nobody could type: \
+                 it must be one line of UTF-8 text without control characters, of at most \
+                 65536 bytes\n",
+                credentials.path().join("dbflux-store.passphrase").display()
+            )
+        );
+        assert!(!store.exists(), "a refused init leaves no store");
+    }
+}
+
+#[test]
+fn store_init_from_the_credential_never_writes_through_a_dangling_link() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+    let target = scratch.path().join("target.db");
+    let store = scratch.path().join("store.db");
+    std::os::unix::fs::symlink(&target, &store).expect("create the dangling link");
+
+    let (code, _, stderr) = run_init(&store, Some(credentials.path()), &["--from-credential"]);
+
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(!target.exists(), "the link's target must not be created");
+}
+
+#[test]
+fn several_inits_from_the_credential_at_once_all_succeed_with_one_store() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+    let store = scratch.path().join("store.db");
+
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| run_init(&store, Some(credentials.path()), &["--from-credential"]))
+            })
+            .collect();
+        for run in runs {
+            let (code, _, stderr) = run.join().expect("the init thread");
+            assert_eq!(code, Some(0), "{stderr}");
+        }
+    });
+
+    assert!(unlocks_with(&store, UNIT_PASSPHRASE));
+}
+
+#[test]
+fn a_declared_credential_file_without_a_store_refuses_the_daemon_start() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = scratch.path().join("store.db");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+
+    let mut daemon = DaemonProcess::start_configured(
+        &[(current_uid(), AGENT_CLIENT_ID)],
+        seed_trusted_client,
+        &credential_environment(credentials.path()),
+        &format!(
+            "auto_unlock = \"credential-file\"\nstore_path = \"{}\"\n",
+            store.display()
+        ),
+    );
+
+    assert_eq!(daemon.wait_for_exit().code(), Some(2));
+    let log = daemon.stderr_log();
+    assert!(log.contains("there is no secret store at"), "{log}");
+    assert!(!store.exists());
+}
+
+#[test]
+fn store_init_without_the_flag_ignores_the_credential() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = scratch.path().join("store.db");
+    let credentials = credentials_directory(UNIT_PASSPHRASE);
+
+    let (code, _, stderr) = run_init(&store, Some(credentials.path()), &[]);
+
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("terminal"), "{stderr}");
+    assert!(!store.exists());
+}
+
+fn credential_environment(directory: &std::path::Path) -> [(String, String); 1] {
+    [(
+        "CREDENTIALS_DIRECTORY".to_string(),
+        directory.to_string_lossy().into_owned(),
+    )]
+}
+
+#[tokio::test]
+async fn a_daemon_with_a_declared_credential_file_unlocks_the_store() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let credentials = credentials_directory(&[UNIT_PASSPHRASE, b"\n"].concat());
+    let uid = current_uid();
+    let store_path = scratch.path().join("store.db");
+    let mut profile_id = String::new();
+
+    let daemon = DaemonProcess::start_serving(
+        &[(uid, AGENT_CLIENT_ID)],
+        |runtime| {
+            seed_trusted_client(runtime);
+            profile_id = seed_profile_with_password(runtime, PasswordSource::Store);
+            verify_the_server(runtime, &profile_id);
+            store_file_with_entry(scratch.path(), &profile_id, "the-entry-secret");
+        },
+        &credential_environment(credentials.path()),
+        &format!(
+            "auto_unlock = \"credential-file\"\nstore_path = \"{}\"\n",
+            store_path.to_string_lossy()
+        ),
+    );
+
+    let failure = connect_failure_text(&daemon, &profile_id).await;
+    assert!(
+        failure.contains("Connection refused at 127.0.0.1:1"),
+        "the entry must resolve, then fail at the dial: {failure}"
+    );
+    assert!(
+        !daemon
+            .stderr_log()
+            .contains(&*String::from_utf8_lossy(UNIT_PASSPHRASE))
+    );
+
+    daemon.send_sigterm();
+}
+
+#[test]
+fn a_declared_credential_file_that_is_missing_or_empty_refuses_the_daemon_start() {
+    let without_file = tempfile::tempdir().expect("create the credentials directory");
+    let empty = credentials_directory(b"\n");
+
+    for (credentials, expected) in [
+        (None, "$CREDENTIALS_DIRECTORY is not set"),
+        (Some(without_file.path()), "does not exist"),
+        (Some(empty.path()), "is empty"),
+    ] {
+        let scratch = tempfile::tempdir().expect("create the scratch directory");
+        let store = store_file_with_entry(scratch.path(), "p-1", "v");
+        let environment = credentials.map(credential_environment);
+
+        let mut daemon = DaemonProcess::start_configured(
+            &[(current_uid(), AGENT_CLIENT_ID)],
+            seed_trusted_client,
+            environment.as_ref().map_or(&[], |pair| pair.as_slice()),
+            &format!(
+                "auto_unlock = \"credential-file\"\nstore_path = \"{}\"\n",
+                store.to_string_lossy()
+            ),
+        );
+
+        assert!(!daemon.wait_for_exit().success(), "{expected}");
+        let log = daemon.stderr_log();
+        assert!(
+            log.contains("auto_unlock = \"credential-file\"")
+                && log.contains("dbflux-store.passphrase")
+                && log.contains(expected),
+            "the refusal names the declaration and what is missing: {log}"
+        );
+        assert!(!daemon.socket_path().exists() && !daemon.operator_socket_path().exists());
+    }
+}
+
+#[test]
+fn a_declared_credential_file_with_a_wrong_passphrase_refuses_the_start() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let store = store_file_with_entry(scratch.path(), "p-1", "v");
+    let before = std::fs::read(&store).expect("read the store");
+    let credentials = credentials_directory(b"some other passphrase\n");
+
+    let mut daemon = DaemonProcess::start_configured(
+        &[(current_uid(), AGENT_CLIENT_ID)],
+        seed_trusted_client,
+        &credential_environment(credentials.path()),
+        &format!(
+            "auto_unlock = \"credential-file\"\nstore_path = \"{}\"\n",
+            store.to_string_lossy()
+        ),
+    );
+
+    assert_eq!(daemon.wait_for_exit().code(), Some(2));
+    let log = daemon.stderr_log();
+    assert!(log.contains("did not unlock the secret store"), "{log}");
+    assert!(!log.contains("some other passphrase"), "{log}");
+    assert_eq!(std::fs::read(&store).expect("read the store again"), before);
+}
+
+#[tokio::test]
+async fn a_declared_physical_tpm_without_a_credential_still_starts_locked() {
+    let scratch = tempfile::tempdir().expect("create the scratch directory");
+    let uid = current_uid();
+    let store_path = scratch.path().join("store.db");
+    let mut profile_id = String::new();
+
+    let daemon = DaemonProcess::start_serving(
+        &[(uid, AGENT_CLIENT_ID)],
+        |runtime| {
+            seed_trusted_client(runtime);
+            profile_id = seed_profile_with_password(runtime, PasswordSource::Store);
+            verify_the_server(runtime, &profile_id);
+            store_file_with_entry(scratch.path(), &profile_id, "the-entry-secret");
+        },
+        &[],
+        &format!(
+            "auto_unlock = \"physical-tpm\"\nstore_path = \"{}\"\n",
+            store_path.to_string_lossy()
+        ),
+    );
+
+    let failure = connect_failure_text(&daemon, &profile_id).await;
+    assert!(failure.contains("secrets_locked"), "{failure}");
+
+    daemon.send_sigterm();
 }

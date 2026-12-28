@@ -51,6 +51,13 @@ impl Store {
         write_file_new(path, &header.to_bytes())
     }
 
+    /// Syncs the directories that name an existing store, for a caller that
+    /// relies on it: the init that published it may have failed at that step.
+    pub(super) fn sync_existing(path: &Path) -> Result<(), StoreError> {
+        sync_ancestor_chain(parent_of(path))?;
+        sync_published_entry(path)
+    }
+
     /// Verifies `passphrase` against the file at `path` and returns the handle
     /// that resolves and adds entries with the derived keys.
     ///

@@ -812,7 +812,7 @@ restart_running_daemon() {
     systemctl daemon-reload
     systemctl restart "${units[@]}" \
         || die "could not restart dbflux-server.service: the change is installed but not running (see journalctl -u dbflux-server.service)"
-    note "restarted dbflux-server.service to apply the change: its store is locked again, so unlock it from the desktop"
+    note "restarted dbflux-server.service to apply the change: its store is locked again unless auto_unlock unlocks it, so unlock it from the desktop if it shows locked"
 }
 
 report_done() {
