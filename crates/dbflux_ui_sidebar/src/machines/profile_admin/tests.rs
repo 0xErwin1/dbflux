@@ -569,6 +569,25 @@ fn a_locked_store_refuses_the_removal_and_leads_to_the_unlock(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_machine_without_a_store_is_not_called_locked(cx: &mut TestAppContext) {
+    let (opened, window) = open_remove(
+        cx,
+        impact(false, vec![SecretKind::DatabasePassword]),
+        vec![error("store_not_initialized", None)],
+    );
+    opened
+        .dialog
+        .update(window, |dialog, cx| dialog.confirm(cx));
+    wait_until(window, |window| {
+        remove_phase(&opened, window) == RemovePhase::Refused(AdminRefusal::StoreNotInitialized)
+    });
+
+    let frame = frame_of(window);
+    assert!(drawn(&frame, "remove-remote-profile-no-store"));
+    assert!(!drawn(&frame, "remove-remote-profile-locked"));
+}
+
+#[gpui::test]
 fn an_audit_failure_keeps_the_connection_and_offers_another_try(cx: &mut TestAppContext) {
     let (opened, window) = open_remove(
         cx,
