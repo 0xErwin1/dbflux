@@ -321,8 +321,9 @@ In both modes:
 
 - The link-local and metadata range (`169.254.0.0/16`, `fe80::/10`) is refused as an
   endpoint.
-- AWS endpoints from the environment or `~/.aws`, `credential_process` and interactive
-  SSO login are refused.
+- AWS endpoints from the environment or `~/.aws` and `credential_process` are refused.
+  An interactive SSO login runs only when an operator asks for one (see
+  [Signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso)).
 - Proxy and SSH tunnel rules that are not about TLS still apply: pinned or recorded
   bastion keys, HTTPS for a proxy login, one hop per profile, and the `egress_hop`
   audit row.
@@ -587,8 +588,9 @@ the credential, SSO and STS calls the SDK makes while it resolves credentials:
   its database as well as copies. Secrets Manager and Parameter Store value refs,
   parameter refs and auth-profile value refs are refused when the daemon loads a
   profile, as for every driver.
-- **SSO sessions.** The daemon never starts an interactive SSO login, so the session
-  must already be in the token cache. A token within five minutes of expiry is renewed
+- **SSO sessions.** A connection never starts an interactive SSO login, so the session
+  must already be in the token cache: an operator puts it there with
+  [`start_sso_login`](#signing-the-server-in-to-aws-sso). A token within five minutes of expiry is renewed
   only for an `sso_session` profile, while the cache file holds a refresh token and an
   unexpired client registration. A connection with an auth profile fails at once with
   `Login required for auth profile '<name>'` when there is no token, when it is due and
@@ -784,7 +786,8 @@ puts it. `copy_profile` takes one more optional field, from a client that declar
   connects does not count as a key. The copy is refused when a setting names a
   different profile, matched with exact case, or when a value reference or a sent
   value is named like the driver's profile field. A session still needs a signed-in
-  SSO token (see [AWS drivers](#aws-drivers)).
+  SSO token (see
+  [Signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso)).
 - **Refused.** The name `default` (rename the profile on the desktop), a field other
   than the ones above, an over-long value, or one that would not read back exactly
   (a line break, whitespace, a leading `#` or `;`) refuses the copy with
@@ -803,6 +806,79 @@ puts it. `copy_profile` takes one more optional field, from a client that declar
 
 A client that did not declare the capability and sends the field gets
 `not_supported`, and a daemon without the capability is never sent it.
+
+### Signing the server in to AWS SSO
+
+An operator can sign the daemon in to AWS SSO from their own computer: the daemon
+runs `aws sso login --no-browser --use-device-code` and hands back the address and
+code to open in a browser. The AWS CLI (`aws`) has to be on the daemon's `PATH`.
+The desktop has no dialog for this yet; these are the operator protocol operations.
+
+**The token stays on the server**, in `~/.aws/sso/cache` of the daemon's user. It
+gives access to every AWS account and role you have in that SSO session, not only
+the ones your connections name, so sign in only to a server you trust with that.
+
+A client declares both `sso_login` and `push_events` in its hello:
+
+```json
+{"op": "start_sso_login", "auth_profile": "dev"}
+{"type": "sso_login_started", "login_id": "…",
+ "verification_url": "https://device.sso.us-east-1.amazonaws.com/?user_code=ABCD-EFGH",
+ "user_code": "ABCD-EFGH", "expires_in_seconds": 600}
+{"type": "event", "sequence": 1, "lost": 0, "event": "sso_login_finished",
+ "login_id": "…", "outcome": {"result": "signed_in"}}
+```
+
+- `auth_profile` is the name of an AWS SSO auth profile the daemon lists, such as
+  the `auth_profile_name` a [copy](#copying-a-profile-that-uses-an-aws-sso-auth-profile)
+  reported.
+- The other answer is `{"type": "sso_login_signed_in"}`: the CLI needed nobody's
+  approval, the daemon is signed in, and no event follows.
+- `result` is `signed_in`, `denied`, `expired`, `cancelled`, or `failed` with a
+  `reason`. `signed_in` also means that the token file the AWS SDK reads holds a
+  usable token. `denied` and `expired` are read from the CLI's messages; anything
+  else is `failed`. The CLI's output is never passed on.
+- After `signed_in`, connections of the operator and of agents that use the same
+  SSO session work without a restart.
+- One login runs per SSO session. A request while it runs, for this or another
+  auth profile of the session, gets the same `login_id`, and every waiting
+  connection gets the result.
+- `{"op": "cancel_sso_login", "auth_profile": "dev"}`, from a connection that asked
+  for the login with that profile, ends it for all of them
+  (`sso_login_cancelled`). It can be sent before `start_sso_login` is answered;
+  that start then answers `sso_login_failed`.
+- A login also ends when the last connection waiting for it closes, after 600
+  seconds (the lifetime of the code) and when the daemon stops. The CLI runs in a
+  process group of its own, which is killed as a whole, so what a wrapper script
+  started ends with it.
+- **No proxy.** The CLI is given no proxy variable, so a server that reaches AWS
+  only through a proxy cannot sign in. When the CLI shows no address, within 30
+  seconds or before it exits, the reason says that the server may not be able to
+  reach AWS.
+- Before the CLI runs, the daemon refuses an endpoint from the environment or the
+  AWS config, as for every other AWS call. The CLI is given only `PATH`, `HOME`,
+  `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CA_BUNDLE`,
+  `SSL_CERT_FILE` and `SSL_CERT_DIR`: no credential and no proxy variable.
+- The token file and the directories the login creates are readable only by the
+  daemon's user, whatever the daemon's umask is.
+- The address is accepted only with `https` and one of the AWS sign-in hosts: the
+  `device.sso.<region>` hosts, and the access portals the AWS CLI itself
+  recognizes (`<name>.awsapps.com` and `.cn`, `identitycenter.amazonaws.com` and
+  its partitions, and the regional `portal` hosts).
+- A login that was cancelled or ran out keeps its SSO session until its CLI has
+  ended. A request in that time starts a new login after it; the wait counts
+  against the 30 seconds for the address, and `start_sso_login` answers
+  `sso_login_failed` when the earlier login has not ended by then.
+- Each request is audited before anything starts, and a second row records the
+  result. A request whose row cannot be written starts nothing
+  (`audit_unavailable`). No row, log or error carries the address or the code.
+- When that second row cannot be written, the login still ends as it did: a
+  token the CLI stored stays. The `sso_login_finished` event, and a
+  `sso_login_signed_in` or failed `start_sso_login` reply, then carry
+  `audit_unavailable`, saying that the login is not in the audit trail.
+
+Agents have no such operation: an agent call that needs a session fails with a
+login-required error and never starts or waits for a login.
 
 ### Copying the files a connection names by path
 
@@ -998,6 +1074,7 @@ frame, answers the ones with an `id` by id, and hands the rest to its event stre
 | `approval_decided` | A pending execution was approved or rejected, by this operator, another connection or another process. | `approval`, with `status` `approved` or `rejected`. |
 | `approval_expired` | A pending execution reached its deadline undecided. | `approval`. |
 | `store_status_changed` | The store's state or a counter of `store_status` changed. | `state`, `unavailable_profiles`, `agent_calls_refused`. |
+| `sso_login_finished` | A login this connection waits for ended; no other connection is sent it. | `login_id`, `outcome`, and `audit_unavailable` when the result has no audit row. |
 
 - **No secret.** An event carries only a summary that a request can read: ids, the tool,
   its classification and its status. It never carries a statement, a plan, a value, a
@@ -1251,6 +1328,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
 | `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
+| `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
 | `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
 
 ### Administering a connection
@@ -1526,6 +1604,8 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `egress_unverifiable` | The profile goes through a proxy or an SSH tunnel the daemon cannot give a stream: its driver cannot take a provided stream, it names both a proxy and a tunnel, its proxy is disabled, has a login over `http` or `socks5`, or is not on this daemon, or it dials several hosts. The profile is kept and does not connect; the message says which. |
 | `cursor_not_found` | The cursor was already used, expired, dropped by the session's next statement, or is not this session's. |
 | `response_too_large` | The reply would not fit in one 16 MiB frame; it was not sent. |
+| `aws_cli_missing` | `start_sso_login`: the `aws` command line tool is not on the daemon's `PATH`. |
+| `sso_login_failed` | `start_sso_login`: the login was cancelled or ended before there was a verification address to hand out, or the address was not an AWS one. |
 
 Requests are limited per uid with a token bucket of 100 requests that refills at
 50 per second. Cancelling a statement draws on a bucket of its own, 10 cancels

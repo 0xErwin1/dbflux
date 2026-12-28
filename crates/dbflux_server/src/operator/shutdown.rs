@@ -15,7 +15,10 @@ impl OperatorServer {
     /// could not be stopped is named in the report, because a detached driver
     /// call outliving the teardown is a fact an operator must be able to see.
     pub async fn stop_connections(&self, timeout: Duration) -> Vec<String> {
-        let mut reports = self.cancel_in_flight_statements(None).await;
+        // First, so no `aws` process outlives the daemon and each login's
+        // result is audited while the state is still there.
+        let mut reports = self.sso_logins.stop_all(timeout).await;
+        reports.extend(self.cancel_in_flight_statements(None).await);
         reports.extend(self.connections.stop_all(timeout).await);
         reports
     }

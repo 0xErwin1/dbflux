@@ -60,6 +60,9 @@ pub(crate) enum Script {
     /// `audit_unavailable` notice next to the reply, as a daemon whose audit
     /// store cannot be written does.
     AuditUnavailable(String),
+    /// Pushes, before the reply to a profile listing, a sign-in result whose
+    /// audit row the daemon could not write.
+    UnauditedSignIn(String),
 }
 
 #[derive(Default)]
@@ -160,6 +163,21 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             write_raw(&mut writer, &event_line(5, "approval_pending")).await;
             write_raw(&mut writer, &event_line(5, "approval_pending")).await;
             continue;
+        }
+
+        if let Script::UnauditedSignIn(notice) = &script
+            && matches!(request.op, OperatorOp::ListProfiles)
+        {
+            let event = serde_json::json!({
+                "type": "event",
+                "sequence": 1,
+                "lost": 0,
+                "event": "sso_login_finished",
+                "login_id": "login",
+                "outcome": {"result": "signed_in"},
+                "audit_unavailable": notice,
+            });
+            write_raw(&mut writer, format!("{event}\n").as_bytes()).await;
         }
 
         if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {

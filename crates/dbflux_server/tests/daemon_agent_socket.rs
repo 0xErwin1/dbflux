@@ -34,6 +34,12 @@ async fn a_dev_bound_daemon_serves_the_mcp_handshake_and_the_tool_catalog() {
         .await
         .expect("tools/list over the agent socket");
     assert!(
+        !tools
+            .iter()
+            .any(|tool| tool.name.contains("sso") || tool.name.contains("login")),
+        "signing in is an operator's operation; no agent tool offers it"
+    );
+    assert!(
         tools.len() >= 30,
         "the daemon serves the whole tool catalog, got {}",
         tools.len()

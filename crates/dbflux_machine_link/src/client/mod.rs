@@ -696,7 +696,7 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
         };
         let response: OperatorResponse = match ServerFrame::from_slice(&frame) {
             Ok(ServerFrame::Response(response)) => response,
-            Ok(ServerFrame::Event(event)) => {
+            Ok(ServerFrame::Event(mut event)) => {
                 if event.sequence <= last_event_sequence {
                     break format!(
                         "the server sent an event with sequence {} after {last_event_sequence}",
@@ -704,6 +704,13 @@ async fn read_replies<R: AsyncRead + Unpin>(mut frames: FrameReader<R>, shared: 
                     );
                 }
                 last_event_sequence = event.sequence;
+                if let OperatorEvent::SsoLoginFinished {
+                    audit_unavailable: Some(notice),
+                    ..
+                } = &mut event.event
+                {
+                    *notice = printable(notice, MAX_NOTICE_CHARS);
+                }
                 if matches!(event.event, OperatorEvent::Unknown) {
                     log::debug!("dropped an event this build does not know");
                 } else if shared.events.send(event).is_err() {

@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +72,9 @@ pub(super) struct FakeDatabase {
     pub(super) refuse_own_connects: bool,
     /// The port of each profile the driver was asked to connect on its own.
     pub(super) own_ports: Mutex<Vec<u16>>,
+    /// Set to make the driver's cancel block until this is sent to or closed,
+    /// for at most 30 seconds.
+    pub(super) cancel_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
 }
 
 /// One connection made over a provided stream.
@@ -100,6 +104,7 @@ impl FakeDatabase {
             own_connects: AtomicUsize::new(0),
             refuse_own_connects: false,
             own_ports: Mutex::new(Vec::new()),
+            cancel_gate: None,
         }
     }
 
@@ -378,6 +383,16 @@ impl Connection for FakeConnection {
     }
 
     fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn cancel_active(&self) -> Result<(), DbError> {
+        if let Some(gate) = &self.database.cancel_gate
+            && let Ok(gate) = gate.lock()
+            && gate.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout)
+        {
+            return Err(DbError::query_failed("the cancel was never released"));
+        }
         Ok(())
     }
 
@@ -703,6 +718,8 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon has its AWS auth providers, which read the config of
     /// the process's `HOME`, and the DynamoDB driver.
     pub(super) aws: bool,
+    /// How long an AWS SSO login waits for its code, when not the daemon's own.
+    pub(super) sso_login_lifetime: Option<Duration>,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -764,6 +781,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "approval_detail",
     "profile_admin",
     "copy_auth_profile",
+    "sso_login",
 ];
 
 /// An operator server with one profile and the fake database behind it.
@@ -1056,6 +1074,9 @@ impl Harness {
         if let Some(ttl) = setup.cursor_ttl {
             server = server.with_cursor_ttl(ttl);
         }
+        if let Some(lifetime) = setup.sso_login_lifetime {
+            server = server.with_sso_login_lifetime(lifetime);
+        }
         if let Some(ttl) = setup.confirmation_ttl {
             server = server.with_confirmation_ttl(ttl);
         }
@@ -1283,6 +1304,19 @@ impl Peer {
     /// This connection's own session nonce.
     pub(super) fn nonce(&self) -> String {
         self.nonce.clone()
+    }
+
+    /// The next frame, which must answer `id`, for a reply the daemon may take
+    /// longer than one read's bound to send.
+    pub(super) async fn answer_within(&mut self, id: u64, bound: Duration) -> Value {
+        let mut line = String::new();
+        tokio::time::timeout(bound, self.reader.read_line(&mut line))
+            .await
+            .expect("the daemon answers within the bound")
+            .expect("read a frame");
+        let frame: Value = serde_json::from_str(&line).expect("the daemon sends valid JSON");
+        assert_eq!(frame["id"], json!(id), "{frame}");
+        frame
     }
 
     /// Reads frames until the answer to `id` arrives.

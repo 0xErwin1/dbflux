@@ -38,16 +38,12 @@ use dbflux_core::{
 use crate::config::CachedAwsConfig;
 use crate::parameters::AwsSsmParameterProvider;
 use crate::secrets::AwsSecretsManagerProvider;
+use crate::sso_login::{sso_login_cancelled_error, start_sso_login_blocking};
 
 const SSO_EXPIRY_BUFFER_SECS: i64 = 300;
 const SSO_LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const SSO_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Result of launching the SSO login process before the session is confirmed.
-///
-/// The `verification_url` is extracted from `aws sso login` stdout and is
-/// ready to be surfaced in the UI. The login is not yet complete — the caller
-/// must still wait (poll the SSO cache) for the session to appear.
 fn aws_config_path() -> std::path::PathBuf {
     // AWS_CONFIG_FILE env var overrides the default location.
     if let Ok(path) = std::env::var("AWS_CONFIG_FILE") {
@@ -57,305 +53,6 @@ fn aws_config_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("~"))
         .join(".aws")
         .join("config")
-}
-
-pub struct SsoLoginHandle {
-    /// The device-verification URL from `aws sso login` (e.g.
-    /// `https://device.sso.us-east-1.amazonaws.com/?user_code=XXXX-XXXX`).
-    /// `None` if the process started but did not emit a recognisable URL within
-    /// the stdout-scan window.
-    pub verification_url: Option<String>,
-
-    /// Sender used to signal the background login thread to abort early.
-    /// Sending any value sets `abort_flag` to `true`, which causes the drain
-    /// thread to kill the CLI process and `wait_for_sso_session_blocking` to
-    /// return an error immediately.
-    pub abort_tx: std::sync::mpsc::SyncSender<()>,
-
-    /// Shared abort flag, checked by the session-polling loop.
-    /// Also accessible directly for callers that hold an `Arc` reference.
-    pub(crate) abort_flag: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// Starts `aws sso login --profile <name>`, reads stdout until the
-/// verification URL appears, and returns an `SsoLoginHandle`.
-///
-/// This is a **blocking** function intended to be called inside a thread
-/// (not on the GPUI background executor, which has no Tokio runtime).
-/// After getting the handle, the caller must separately wait for the
-/// SSO session to appear in the token cache via `wait_for_sso_session_blocking`.
-///
-/// `on_abort_ready` receives the abort sender as soon as it exists, before the
-/// stdout scan that can last up to 30 seconds, so a caller can cancel the CLI
-/// during that scan. Returning `false` aborts the login at once and makes this
-/// function return a cancellation error. The same error is returned when the
-/// login is aborted during the scan.
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy; split into helpers before extending"
-)]
-pub fn start_sso_login_blocking(
-    profile_name: &str,
-    on_abort_ready: impl FnOnce(&std::sync::mpsc::SyncSender<()>) -> bool,
-) -> Result<SsoLoginHandle, DbError> {
-    use std::process::{Command, Stdio};
-
-    crate::egress::refuse_in_daemon_mode(
-        "AWS SSO login",
-        "it runs the `aws` command line tool and waits for a person at a browser, outside \
-         the verified HTTP client; log in on a machine with a browser and give the daemon \
-         the resulting credentials, or use static keys, a role or a web identity",
-    )?;
-
-    log::debug!(
-        "Spawning 'aws sso login --no-browser --use-device-code --profile {}'",
-        profile_name
-    );
-
-    // `--use-device-code` forces the device-authorization grant instead of the
-    // modern PKCE/loopback default. It yields a short verification URL with the
-    // code autofilled (`...#/device?user_code=XXXX-YYYY`) — far cleaner to show
-    // and copy than the long `/authorize?...&redirect_uri=127.0.0.1...` URL, and
-    // it needs no local loopback listener (works on headless/remote setups).
-    let mut command = Command::new("aws");
-    command
-        .args([
-            "sso",
-            "login",
-            "--no-browser",
-            "--use-device-code",
-            "--profile",
-            profile_name,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // The AWS CLI is an external program DBFlux starts for the user, so it runs with the
-    // environment the user gave DBFlux, without this process's Vulkan driver selection.
-    dbflux_core::child_environment::restore_child_environment(&mut command);
-
-    let mut child = command.spawn().map_err(|err| {
-        DbError::ValueResolutionFailed(format!(
-            "Failed to spawn 'aws sso login': {}. Is the AWS CLI installed?",
-            err
-        ))
-    })?;
-
-    #[expect(
-        clippy::expect_used,
-        reason = "stdout was set to Stdio::piped, so the capture handle is guaranteed to exist; capture-handle invariant, not error recovery"
-    )]
-    let stdout = child.stdout.take().expect("stdout was piped");
-    #[expect(
-        clippy::expect_used,
-        reason = "stderr was set to Stdio::piped, so the capture handle is guaranteed to exist; capture-handle invariant, not error recovery"
-    )]
-    let stderr = child.stderr.take().expect("stderr was piped");
-
-    // Shared abort flag. The drain thread and the session-polling loop both
-    // check this flag; the caller signals abort by calling `abort_tx.send(())`.
-    let abort_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let abort_flag_for_drain = Arc::clone(&abort_flag);
-    let abort_flag_for_poll = Arc::clone(&abort_flag);
-
-    let (abort_tx, abort_rx) = std::sync::mpsc::sync_channel::<()>(1);
-
-    // Share the child handle so the drain thread can kill the process on abort.
-    let child_handle = Arc::new(std::sync::Mutex::new(Some(child)));
-    let child_for_drain = Arc::clone(&child_handle);
-
-    // Forward abort channel signals to the shared flag, and stop the CLI
-    // right away: after printing the URL it writes nothing more, so the
-    // stdout reader would not notice the abort until the CLI exits on its own.
-    let child_for_abort = Arc::clone(&child_handle);
-    std::thread::spawn(move || {
-        if abort_rx.recv().is_ok() {
-            abort_flag.store(true, std::sync::atomic::Ordering::Release);
-            if let Ok(mut guard) = child_for_abort.lock()
-                && let Some(mut child) = guard.take()
-            {
-                if let Err(error) = child.kill() {
-                    log::warn!("[aws sso login] could not stop the CLI on abort: {}", error);
-                }
-                if let Err(error) = child.wait() {
-                    log::warn!("[aws sso login] could not reap the CLI on abort: {}", error);
-                }
-            }
-        }
-    });
-
-    notify_abort_ready(on_abort_ready, &abort_tx)?;
-
-    // Drain stderr in a background thread so the process does not block on
-    // its stderr buffer.
-    std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            log::debug!("[aws sso login stderr] {}", line);
-        }
-    });
-
-    // Scan stdout for the device-verification URL. We need to handle two
-    // distinct AWS CLI output flows:
-    //
-    // 1. **Device-code flow** (older / `--use-device-code`):
-    //
-    //        Please visit the following URL:
-    //        https://example.awsapps.com/start/#/device
-    //
-    //        Then enter the code: XXXX-YYYY
-    //
-    //        Alternatively, you may visit the following URL which will autofill the code:
-    //        https://example.awsapps.com/start/#/device?user_code=XXXX-YYYY
-    //
-    //    Here the autofill URL (with `user_code=`) is the one to surface.
-    //
-    // 2. **PKCE / loopback flow** (modern default for AWS CLI v2):
-    //
-    //        Browser will not be automatically opened.
-    //        Please visit the following URL:
-    //
-    //        https://oidc.<region>.amazonaws.com/authorize?...&redirect_uri=http://127.0.0.1:PORT/oauth/callback...
-    //
-    //    The CLI then sits on a local HTTP listener and prints nothing more
-    //    until the user completes the browser flow. There is no `user_code=`
-    //    URL to wait for, so blocking on `read_line` for one would hang
-    //    forever.
-    //
-    // Strategy: stream lines from a reader thread into a channel and use a
-    // recv-with-deadline scheme. Once we see the first `https://` URL, wait
-    // a short grace period for a `user_code=` variant; if none arrives,
-    // accept the first URL and return.
-    //
-    // IMPORTANT: we must NOT drop stdout before the process exits. Closing
-    // the read end of the pipe sends SIGPIPE to the aws CLI process, killing
-    // it before the user can complete the browser flow. The reader thread
-    // keeps the pipe open until the process exits naturally, until the abort
-    // flag fires, or until the URL-scanning side decides we have what we
-    // need.
-    let verification_url = {
-        let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
-
-        let abort_flag_for_reader = Arc::clone(&abort_flag_for_drain);
-        let child_for_reader = Arc::clone(&child_for_drain);
-
-        std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader};
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if abort_flag_for_reader.load(std::sync::atomic::Ordering::Acquire) {
-                    log::debug!("[aws sso login drain] abort signalled, killing process");
-                    if let Ok(mut guard) = child_for_reader.lock()
-                        && let Some(mut child) = guard.take()
-                    {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "legacy discard; handle the Result with ?, log_err or report_error"
-                        )]
-                        let _ = child.kill();
-                    }
-                    return;
-                }
-                log::debug!("[aws sso login stdout] {}", line);
-                if line_tx.send(line).is_err() {
-                    // Receiver dropped — drain remaining output silently.
-                    break;
-                }
-            }
-            // Process ended; if the URL-scanning side is still waiting it
-            // will observe `Disconnected` and fall back to whatever it had.
-        });
-
-        // Initial wait for the first URL — give the CLI up to 30s to print
-        // its first https:// line. After that we accept whatever we have.
-        const INITIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-        // Once a URL is found, wait briefly for a `user_code=` variant that
-        // would be a better fit (device-code flow).
-        const AUTOFILL_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
-
-        let mut found_url: Option<String> = None;
-        let mut fallback_url: Option<String> = None;
-        let deadline = std::time::Instant::now() + INITIAL_TIMEOUT;
-
-        while found_url.is_none() {
-            let now = std::time::Instant::now();
-            let timeout = if let Some(start) = fallback_url.as_ref().map(|_| now) {
-                let _ = start;
-                AUTOFILL_GRACE
-            } else if now >= deadline {
-                break;
-            } else {
-                deadline - now
-            };
-
-            match line_rx.recv_timeout(timeout) {
-                Ok(line) => {
-                    let trimmed = line.trim().to_string();
-                    if trimmed.starts_with("https://") {
-                        if trimmed.contains("user_code=") {
-                            found_url = Some(trimmed);
-                            break;
-                        } else if fallback_url.is_none() {
-                            fallback_url = Some(trimmed);
-                            // Continue waiting briefly for the autofill variant.
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-
-        // Drain remaining lines in a background thread so the pipe stays
-        // open until the CLI exits. Without this drain the OS pipe buffer
-        // fills and the CLI blocks on its writes.
-        std::thread::spawn(move || {
-            for _line in line_rx {
-                // Drop lines silently — they were already logged by the
-                // reader thread above.
-            }
-        });
-
-        found_url.or(fallback_url)
-    };
-
-    // An abort during the scan kills the CLI, which closes its stdout and
-    // ends the scan early; the login must not be reported as started.
-    if abort_flag_for_poll.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(sso_login_cancelled_error());
-    }
-
-    log::debug!("AWS SSO login verification URL: {:?}", verification_url);
-
-    // Release our copy of the child handle. The drain thread holds the other
-    // Arc and will kill + drop the child if abort fires, or let it run until
-    // it exits naturally when the user completes the SSO flow.
-    drop(child_handle);
-
-    Ok(SsoLoginHandle {
-        verification_url,
-        abort_tx,
-        abort_flag: abort_flag_for_poll,
-    })
-}
-
-fn sso_login_cancelled_error() -> DbError {
-    DbError::ValueResolutionFailed("AWS SSO login was cancelled".to_string())
-}
-
-/// Hands the abort sender to its owner. When the owner declines, the login is
-/// aborted right away, so the CLI is stopped before anything waits on it.
-fn notify_abort_ready(
-    on_abort_ready: impl FnOnce(&std::sync::mpsc::SyncSender<()>) -> bool,
-    abort_tx: &std::sync::mpsc::SyncSender<()>,
-) -> Result<(), DbError> {
-    if on_abort_ready(abort_tx) {
-        return Ok(());
-    }
-
-    send_abort(abort_tx);
-    Err(sso_login_cancelled_error())
 }
 
 /// Polls the SSO token cache until a valid session appears for `sso_start_url`,
@@ -2230,15 +1927,15 @@ fn resolve_sso_start_url(profile_name: &str, sso_start_url: &str) -> Option<Stri
 }
 
 /// The cache file the SDK takes a profile's SSO token from.
-struct SdkTokenFile {
-    path: PathBuf,
+pub(crate) struct SdkTokenFile {
+    pub(crate) path: PathBuf,
     /// Only an `sso_session` token is ever refreshed by the SDK.
-    renewable: bool,
+    pub(crate) renewable: bool,
 }
 
 /// The SDK names the file after the `sso_session`, or else after the
 /// `sso_start_url`, exactly as the AWS config writes either one.
-async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
+pub(crate) async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
     let sections = crate::egress::load_shared_config(
         &aws_types::os_shim_internal::Env::real(),
         &aws_types::os_shim_internal::Fs::real(),
@@ -2278,7 +1975,7 @@ async fn sdk_token_file(profile_name: &str) -> Result<SdkTokenFile, DbError> {
 
 /// Judges a token file the SDK reads. `None` when the access token is due and
 /// the file holds what renews it.
-fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
+pub(crate) fn sso_token_file_state(cache_file: &std::path::Path) -> Option<AuthSessionState> {
     let Some(token) = std::fs::read_to_string(cache_file)
         .ok()
         .and_then(|contents| serde_json::from_str::<serde_json::Value>(&contents).ok())
@@ -2891,7 +2588,7 @@ impl Drop for AbandonLoginGuard {
 
 /// Signals an abort. A full channel already holds an abort and a closed one
 /// means the login already ended, so neither needs reporting.
-fn send_abort(abort_tx: &std::sync::mpsc::SyncSender<()>) {
+pub(crate) fn send_abort(abort_tx: &std::sync::mpsc::SyncSender<()>) {
     if let Err(std::sync::mpsc::TrySendError::Full(())) = abort_tx.try_send(()) {
         log::debug!("[aws sso login] abort already pending");
     }
@@ -3136,32 +2833,6 @@ mod tests {
             late_rx.try_recv().is_ok(),
             "a login attached late is aborted"
         );
-    }
-
-    /// The abort sender is offered to its owner before the CLI is waited on;
-    /// an owner that declines aborts the login and gets a cancellation error.
-    #[test]
-    fn a_declined_abort_hand_over_aborts_the_login() {
-        let (abort_tx, abort_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let mut offered = false;
-
-        let accepted = notify_abort_ready(
-            |_| {
-                offered = true;
-                true
-            },
-            &abort_tx,
-        );
-        assert!(accepted.is_ok());
-        assert!(offered);
-        assert!(
-            abort_rx.try_recv().is_err(),
-            "an accepted hand-over is left running"
-        );
-
-        let error = notify_abort_ready(|_| false, &abort_tx).expect_err("declined hand-over");
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert!(abort_rx.try_recv().is_ok(), "a declined hand-over aborts");
     }
 
     /// A login that finished is left alone when its future goes away.
@@ -5398,5 +5069,91 @@ sso_region = us-east-1
             matches!(daemon, DbError::ValueResolutionFailed(_)),
             "{daemon:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credentials_resolve_right_after_the_daemons_login() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD: &str = "DBFLUX_TEST_DAEMON_LOGIN_CHILD";
+        const FAKE_CLI: &str = r#"#!/bin/sh
+mkdir -p "$HOME/.aws/sso/cache"
+echo '{"accessToken":"fake","expiresAt":"2999-01-01T00:00:00Z"}' >"$HOME/.aws/sso/cache/ee0bfd2552fbd840c02cc48b6e823320543c450f.json"
+"#;
+
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("config"), CORP_CONFIG).unwrap();
+            let cli = home.path().join("aws");
+            std::fs::write(&cli, FAKE_CLI).unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut path = home.path().as_os_str().to_owned();
+            path.push(":");
+            path.push(std::env::var_os("PATH").unwrap());
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "auth::tests::credentials_resolve_right_after_the_daemons_login",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("PATH", path)
+                .env("AWS_CONFIG_FILE", home.path().join("config"))
+                .env("AWS_SHARED_CREDENTIALS_FILE", home.path().join("none"))
+                .env("AWS_EC2_METADATA_DISABLED", "true")
+                .env_remove("AWS_PROFILE")
+                .env_remove("AWS_ACCESS_KEY_ID")
+                .env_remove("AWS_SECRET_ACCESS_KEY")
+                .env_remove("AWS_SESSION_TOKEN")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        crate::egress::enter_daemon_mode();
+        crate::egress::TEST_HTTP_CLIENT
+            .set(aws_smithy_runtime_api::client::http::SharedHttpClient::new(
+                FakeAws {
+                    oidc: Answer::Token,
+                    portal: Answer::Credentials,
+                },
+            ))
+            .unwrap();
+        let profile = AuthProfile::new(
+            "team",
+            "aws-sso",
+            HashMap::from([("profile_name".to_string(), "team".to_string())]),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        runtime.block_on(async {
+            let before = AwsSsoAuthProvider::new().validate_session(&profile).await;
+            assert!(
+                matches!(before, Ok(AuthSessionState::LoginRequired)),
+                "{before:?}"
+            );
+            assert!(resolve_aws_credentials(&profile).await.is_err());
+
+            let login = crate::sso_login::prepare_daemon_sso_login("team")
+                .await
+                .unwrap();
+            let exit = login.start().unwrap().wait().await;
+            assert_eq!(exit, crate::sso_login::SsoLoginExit::SignedIn);
+
+            let after = resolve_aws_credentials(&profile).await;
+            assert!(after.is_ok(), "{:?}", after.err());
+        });
     }
 }
