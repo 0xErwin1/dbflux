@@ -7,6 +7,8 @@ use dbflux_machine_link::{
 use dbflux_components::icons::AppIcon;
 use dbflux_core::DaemonEgressMode;
 
+use crate::machines::egress_mode::egress_mode_mark;
+
 use super::{
     EgressKind, MachineAction, MachineRow, RowState, RowTone, StoreFacet, StoreKind, age_unit,
 };
@@ -285,9 +287,51 @@ fn only_a_row_with_something_to_say_or_do_has_a_block() {
     let connecting = row(Some(LinkState::Connecting { attempt: 1 }));
 
     assert!(!connected.has_block());
-    assert!(connecting.has_block(), "the attempt is worth a line");
+    assert!(!connecting.has_block(), "the badge already says connecting");
     assert!(row(None).has_block());
     assert_eq!(connected.badge_text(), "v1.0.0");
+}
+
+#[test]
+fn a_block_without_an_error_keeps_its_actions_and_says_nothing() {
+    let not_enrolled = MachineRow::new(&record(EnrollmentState::Unenrolled), None);
+    let disconnected = row(Some(LinkState::Stopped));
+
+    for quiet in [not_enrolled, disconnected] {
+        assert_eq!(quiet.detail_text(), None, "{:?}", quiet.state);
+        assert!(!quiet.inline_actions().is_empty());
+        assert!(quiet.has_block());
+    }
+}
+
+#[test]
+fn an_unreachable_machine_says_why_and_when_it_retries() {
+    let unreachable = row(Some(LinkState::Unreachable {
+        reason: UnreachableReason::Ssh {
+            exit_code: Some(255),
+            detail: "connection refused".to_string(),
+        },
+        attempt: 3,
+        retry_in: Duration::from_secs(4),
+    }));
+
+    assert_eq!(
+        unreachable.detail_text(),
+        Some(format!(
+            "{}\n{}",
+            unreachable.detail().expect("the link's message"),
+            dbflux_i18n::t!("machines.row.retry_in", seconds = 4)
+        ))
+    );
+}
+
+#[gpui::test]
+fn only_a_relaxed_machine_is_marked(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        assert!(egress_mode_mark("strict".into(), EgressKind::Strict, cx).is_none());
+        assert!(egress_mode_mark("relaxed".into(), EgressKind::Relaxed, cx).is_some());
+    });
 }
 
 #[test]
@@ -417,11 +461,8 @@ fn a_connected_machine_that_could_not_list_keeps_its_version_and_dot_and_gets_a_
         failed.detail_text().expect("the block's text"),
         format!(
             "{}\n{}",
-            dbflux_i18n::t!(
-                "machines.profiles.listing_failed",
-                machine = failed.name.clone()
-            ),
-            "list_profiles failed: internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string"
+            dbflux_i18n::t!("machines.profiles.listing_failed"),
+            "internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string"
         )
     );
 }
@@ -462,10 +503,7 @@ fn a_listing_failure_says_nothing_of_a_link_that_is_not_connected() {
 
     assert_eq!(stopped.detail_title_lines(), 0);
     assert_eq!(stopped.block_tone(), stopped.tone());
-    assert_eq!(
-        stopped.detail_text(),
-        Some(dbflux_i18n::t!("machines.hint.disconnected"))
-    );
+    assert_eq!(stopped.detail_text(), None);
 }
 
 fn locked_row() -> MachineRow {
@@ -499,23 +537,14 @@ fn a_locked_store_has_a_block_with_the_restart_age_the_waiting_count_and_unlock(
     let row = locked_row();
 
     assert!(row.has_block());
-    assert_eq!(row.detail_title_lines(), 1);
-    let text = row.detail_text().expect("a block");
-    let mut lines = text.lines();
+    assert_eq!(row.detail_title_lines(), 0);
     assert_eq!(
-        lines.next(),
-        Some(dbflux_i18n::t!("machines.store.locked_title").as_str())
-    );
-    assert_eq!(
-        lines.next(),
-        Some(
-            dbflux_i18n::t!(
-                "machines.store.locked_detail",
-                ago = dbflux_i18n::t!("machines.age.hours", count = 2),
-                waiting = 3
-            )
-            .as_str()
-        )
+        row.detail_text(),
+        Some(dbflux_i18n::t!(
+            "machines.store.locked_detail",
+            ago = dbflux_i18n::t!("machines.age.hours", count = 2),
+            waiting = 3
+        ))
     );
     assert_eq!(row.inline_actions(), [MachineAction::Unlock]);
     assert_eq!(
@@ -535,9 +564,10 @@ fn a_machine_with_no_store_says_how_to_make_one_and_offers_no_unlock() {
 
     assert_eq!(row.badge_text(), dbflux_i18n::t!("machines.state.no_store"));
     assert_eq!(row.tone(), RowTone::Warning);
-    let text = row.detail_text().expect("a block");
-    assert!(text.contains(&dbflux_i18n::t!("machines.store.no_store_title")));
-    assert!(text.contains(&dbflux_i18n::t!("machines.store.no_store_detail")));
+    assert_eq!(
+        row.detail_text(),
+        Some(dbflux_i18n::t!("machines.store.no_store_detail"))
+    );
     assert!(row.inline_actions().is_empty());
     assert!(!row.menu_actions().contains(&MachineAction::Unlock));
 }

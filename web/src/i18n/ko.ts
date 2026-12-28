@@ -33,6 +33,7 @@ export const ko: Dictionary = {
     source: '소스 코드',
     trademark: '상표 정책',
     privacy: '개인정보 처리방침',
+    contact: '문의',
     tagline:
       'Ignacio Perez와 기여자들이 공개적으로 개발하는, 완전한 오픈 소스 키보드 우선 데이터베이스 클라이언트입니다.',
     license: 'MIT 또는 Apache-2.0 중에서 선택할 수 있습니다.',

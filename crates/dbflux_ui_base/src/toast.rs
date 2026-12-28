@@ -4,7 +4,7 @@
 //! bounded stack with its auto-dismiss and hover-pause timers, and the
 //! presentation shell — lives in `bolt::toast` and is re-exported here at the
 //! old paths. This module keeps the product half: which clock formats a
-//! toast's timestamp, the copy action, the persisted auto-dismiss setting
+//! toast's timestamp, the copy action, the persisted auto-dismiss settings
 //! reaching the running stack, the pending-toast flush, and the product icon
 //! catalogue installed into Bolt's [`ToastIcons`] seam.
 
@@ -62,7 +62,7 @@ pub struct PendingToast {
     pub is_error: bool,
 }
 
-/// Applies the persisted toast auto-dismiss delay now and after every
+/// Applies the persisted toast and Error toast delays now and after every
 /// app-state change, so a change in Settings > General reaches the running
 /// stack without a restart. Also installs the product's toast glyphs: this is
 /// the ui_base startup path that runs before any toast can render.
@@ -89,12 +89,13 @@ fn apply_auto_dismiss_setting(
     host: &Entity<ToastHost>,
     cx: &mut App,
 ) {
-    let secs = app_state
-        .read(cx)
-        .general_settings()
-        .toast_auto_dismiss_secs;
-    let policy = ToastAutoDismiss::from_secs(secs);
-    host.update(cx, |host, _| host.set_auto_dismiss(policy));
+    let settings = app_state.read(cx).general_settings();
+    let policy = ToastAutoDismiss::from_secs(settings.toast_auto_dismiss_secs);
+    let error_policy = ToastAutoDismiss::from_secs(settings.error_toast_auto_dismiss_secs);
+    host.update(cx, |host, _| {
+        host.set_auto_dismiss(policy);
+        host.set_error_auto_dismiss(error_policy);
+    });
 }
 
 pub fn flush_pending_toast<T>(
@@ -204,5 +205,68 @@ mod parity_tests {
             assert_eq!(icons.loader, svg("icons/ui/loader.svg"));
             assert_eq!(icons.close, svg("icons/ui/circle-x.svg"));
         });
+    }
+}
+
+#[cfg(test)]
+mod setting_tests {
+    use std::time::Duration;
+
+    use dbflux_core::GeneralSettings;
+    use dbflux_storage::bootstrap::StorageRuntime;
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::{Toast, ToastHost, ToastKind, publish_auto_dismiss_setting};
+    use crate::{AppStateChanged, AppStateEntity};
+
+    /// Each timeout reaches its own kind of toast, at startup and when it
+    /// changes while the app runs.
+    #[gpui::test]
+    fn both_timeouts_reach_the_running_stack(cx: &mut TestAppContext) {
+        let app_state = cx.update(|cx| {
+            cx.new(|_| {
+                AppStateEntity::new_with_storage_runtime(
+                    StorageRuntime::in_memory().expect("isolated storage runtime"),
+                )
+                .expect("test storage setup")
+            })
+        });
+        let host = cx.update(|cx| cx.new(|_| ToastHost::new()));
+
+        app_state.update(cx, |state, _| {
+            state.update_general_settings(GeneralSettings {
+                toast_auto_dismiss_secs: 0,
+                error_toast_auto_dismiss_secs: 15,
+                ..GeneralSettings::default()
+            });
+        });
+        cx.update(|cx| publish_auto_dismiss_setting(&app_state, &host, cx));
+
+        let push_both_and_wait = |cx: &mut TestAppContext| {
+            host.update(cx, |host, cx| {
+                host.push_rich(Toast::error("boom"), cx);
+                host.push_rich(Toast::success("saved"), cx);
+            });
+            cx.executor().advance_clock(Duration::from_secs(15));
+            cx.run_until_parked();
+            host.read_with(cx, |host, _| (host.toast_count(), host.last_toast_kind()))
+        };
+
+        assert_eq!(push_both_and_wait(cx), (1, Some(ToastKind::Success)));
+
+        host.update(cx, |host, cx| {
+            let id = host.latest_toast_id().expect("the success toast");
+            host.dismiss(id, cx);
+        });
+        app_state.update(cx, |state, cx| {
+            state.update_general_settings(GeneralSettings {
+                toast_auto_dismiss_secs: 15,
+                error_toast_auto_dismiss_secs: 0,
+                ..GeneralSettings::default()
+            });
+            cx.emit(AppStateChanged);
+        });
+
+        assert_eq!(push_both_and_wait(cx), (1, Some(ToastKind::Error)));
     }
 }

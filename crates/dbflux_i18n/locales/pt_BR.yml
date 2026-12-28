@@ -4724,6 +4724,10 @@ login:
     link_lost: 'O link com %{machine} foi perdido durante o login.'
     untrusted_url: '%{machine} enviou um endereço de login que não é da AWS.'
 machines:
+  row:
+    retry_in: "nova tentativa em %{seconds} s"
+  profiles:
+    listing_failed: "Não foi possível listar os perfis"
   copy:
     travel:
       connection: "Conexão"
@@ -4782,6 +4786,24 @@ machines:
     failed_banner: "Não foi possível desvincular. A máquina continua vinculada."
     close: "Fechar"
     retry: "Tentar novamente"
+  unlock:
+    title: "Desbloquear %{machine}"
+    wrong_none: "Senha incorreta. Não restam tentativas: começa uma espera. O cofre continua bloqueado."
+    wrong_one: "Senha incorreta. Resta %{count} tentativa antes de começar uma espera. O cofre continua bloqueado."
+    wrong_other: "Senha incorreta. Restam %{count} tentativas antes de começar uma espera. O cofre continua bloqueado."
+    throttled: "Muitas senhas incorretas da sua conta em %{machine}. Essa tentativa não foi verificada. Tente novamente em %{seconds} s."
+    audit_title: "Não desbloqueado: não foi possível gravar a linha de auditoria"
+    failed_title: "Não foi possível desbloquear %{machine}"
+    names_and: "%{head} e %{last}"
+    no_store_banner: "Ainda não há cofre de segredos"
+    run_on: "Execute em %{machine}"
+    copy_command: "Copiar comando"
+    confirm: "Desbloquear"
+    confirm_wait: "Desbloquear em %{seconds} s"
+    done_title: "Segredos desbloqueados em %{machine}"
+    done_body: "%{count} conexões estão disponíveis novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_one: "1 conexão está disponível novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_none: "Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
 modals:
   close: Fechar
   confirm:
@@ -5352,12 +5374,16 @@ settings:
       group: "Notificações"
     toast_timeout:
       label: "Tempo dos avisos"
-      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Erros, e avisos com uma ação ou progresso, permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
+      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Os que têm uma ação ou progresso permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
       option:
         "4s": "4 segundos"
         "8s": "8 segundos"
         "15s": "15 segundos"
+        "30s": "30 segundos"
         never: "Manter até dispensar"
+    error_toast_timeout:
+      label: "Tempo dos avisos de erro"
+      hint: "Avisos de erro fecham sozinhos depois deste tempo, mesmo com botões como Copiar. Passar o ponteiro sobre um aviso pausa o tempo."
     mcp_approval_notifications:
       label: "Notificar quando um agente MCP solicitar aprovação"
       hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."

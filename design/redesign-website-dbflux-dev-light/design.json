@@ -7,35 +7,35 @@
       "title": "Home (light)",
       "tradeoff": "dbflux.dev, light: readable in daylight and in print; less of the dark-first app feel.",
       "width": 1440,
-      "height": 6000
+      "height": 6028
     },
     {
       "file": "02-site-byz-light-compare.html",
       "title": "Compare (light)",
       "tradeoff": "dbflux.dev, light: readable in daylight and in print; less of the dark-first app feel.",
       "width": 1440,
-      "height": 2403
+      "height": 2431
     },
     {
       "file": "03-site-byz-light-vs-dbeaver.html",
       "title": "vs DBeaver (light)",
       "tradeoff": "dbflux.dev, light: readable in daylight and in print; less of the dark-first app feel.",
       "width": 1440,
-      "height": 3087
+      "height": 3115
     },
     {
       "file": "04-site-byz-light-about.html",
       "title": "About (light)",
       "tradeoff": "dbflux.dev, light: readable in daylight and in print; less of the dark-first app feel.",
       "width": 1440,
-      "height": 2362
+      "height": 2390
     },
     {
       "file": "05-site-byz-light-docs.html",
       "title": "Docs page (light)",
       "tradeoff": "dbflux.dev, light: readable in daylight and in print; less of the dark-first app feel.",
       "width": 1440,
-      "height": 1388
+      "height": 1416
     },
     {
       "file": "06-site-byz-light-mobile.html",

@@ -5357,12 +5357,16 @@ settings:
       group: "Notificaciones"
     toast_timeout:
       label: "Duración de los avisos"
-      hint: "Los avisos de éxito, información y advertencia se cierran solos al cabo de este tiempo. Los errores, y los avisos con una acción o progreso, permanecen hasta que se descarten. Pasar el puntero por encima de un aviso detiene su temporizador."
+      hint: "Los avisos de éxito, información y advertencia se cierran solos al cabo de este tiempo. Los que tienen una acción o progreso permanecen hasta que se descarten. Pasar el puntero por encima de un aviso detiene su temporizador."
       option:
         "4s": "4 segundos"
         "8s": "8 segundos"
         "15s": "15 segundos"
+        "30s": "30 segundos"
         never: "Mantener hasta descartarlos"
+    error_toast_timeout:
+      label: "Duración de los avisos de error"
+      hint: "Los avisos de error se cierran solos al cabo de este tiempo, incluso con botones como Copiar. Pasar el puntero por encima de un aviso detiene su temporizador."
     mcp_approval_notifications:
       label: "Avisar cuando un agente MCP solicita aprobación"
       hint: "Muestra una notificación de escritorio, o un aviso dentro de la app cuando DBFlux tiene el foco."
@@ -7260,7 +7264,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "Se ejecuta en %{machine}."
-    runs_on_detail: "Las consultas, el esquema y los resultados viajan por SSH desde %{machine}. Nada se ejecuta en este equipo."
     on_machine: "en %{machine}"
     state:
       unreachable: "inaccesible"
@@ -7278,8 +7281,7 @@ machines:
     summary_many: "%{machine}: %{count} acciones se ejecutaron, pero no están en su registro de auditoría"
     cause_many: "%{machine} no pudo escribir las filas de auditoría de estas acciones. Se ejecutaron, pero no están en el registro de auditoría de esa máquina. Lo último que dijo la máquina: %{detail}"
   profiles:
-    listing_failed: "No se pudieron listar los perfiles en %{machine}"
-    list_failed_detail: "list_profiles falló: %{cause}"
+    listing_failed: "No se pudieron listar los perfiles"
     unexpected_reply: "La máquina respondió con algo que no es una lista de perfiles"
   confirm:
     confirmed_on: "Confirmado en %{machine}. La máquina comprueba la frase y la ejecuta una sola vez."
@@ -7293,6 +7295,7 @@ machines:
   row:
     attempt: "intento %{attempt}"
     attempt_retry: "intento %{attempt} · reintento en %{seconds} s"
+    retry_in: "reintento en %{seconds} s"
   state:
     locked: "bloqueado"
     no_store: "sin almacén"
@@ -7533,14 +7536,10 @@ machines:
     hours: "%{count} h"
     days: "%{count} d"
   store:
-    locked_title: "secretos bloqueados"
     locked_detail: "reiniciada hace %{ago} · %{waiting} esperando"
-    no_store_title: "sin almacén de secretos"
     no_store_detail: "ejecuta dbflux-server store init en la máquina"
   egress:
-    strict: "estricto"
     relaxed: "relajado"
-    strict_tooltip: "Egress estricto: esta máquina solo se conecta por TLS verificado y no abre ningún puerto local."
     relaxed_tooltip: "Egress relajado: esta máquina se conecta como indica cada conexión, incluso sin TLS, y puede abrir un puerto local."
   copy:
     title: "Copiar %{name} a una máquina"
@@ -7687,38 +7686,16 @@ machines:
       no_reply: "%{machine} no respondió y puede que haya copiado la conexión: su lista muestra si lo hizo."
   unlock:
     title: "Desbloquear %{machine}"
-    lead: "Desbloquea el almacén de secretos de %{machine} con su frase de paso."
-    lead_restarted: "%{machine} se reinició hace %{ago}, así que su almacén de secretos arrancó bloqueado. Un VPS nunca se desbloquea solo: eso exige un TPM físico que controles, y un vTPM no cuenta."
-    passphrase: "Frase de paso"
-    show: "Mostrar la frase de paso"
-    hide: "Ocultar la frase de paso"
     wrong_none: "Frase de paso incorrecta. No quedan intentos: empieza una espera. El almacén sigue bloqueado."
     wrong_one: "Frase de paso incorrecta. Queda %{count} intento antes de que empiece una espera. El almacén sigue bloqueado."
     wrong_other: "Frase de paso incorrecta. Quedan %{count} intentos antes de que empiece una espera. El almacén sigue bloqueado."
     throttled: "Demasiadas frases de paso incorrectas desde tu cuenta en %{machine}. Ese intento no se comprobó. Inténtalo de nuevo en %{seconds} s."
     audit_title: "No se desbloqueó: no se pudo escribir la fila de auditoría"
-    audit_body: "La frase de paso era correcta, pero %{machine} escribe el desbloqueo en su registro de auditoría antes de abrir el almacén, y no pudo (audit_unavailable). El almacén sigue bloqueado y no se aplicó nada. Inténtalo de nuevo; si sigue fallando, revisa la base de datos de auditoría de la máquina."
     failed_title: "No se pudo desbloquear %{machine}"
-    unavailable_one: "1 conexión sigue sin estar disponible"
-    unavailable_other: "%{count} conexiones siguen sin estar disponibles"
-    unavailable_body: "%{names} se reanudan en cuanto el almacén se abre."
-    unavailable_body_plain: "Se reanudan en cuanto el almacén se abre."
-    unavailable_none: "Ninguna conexión espera al almacén todavía"
-    unavailable_none_body: "Ninguna conexión de esta máquina guarda en él una contraseña, un secreto de túnel o una credencial de proxy. Las conexiones que copies y sí lo hagan esperarán mientras esté bloqueado."
     names_and: "%{head} y %{last}"
-    agents_title: "Los agentes son rechazados mientras esté bloqueado"
-    agents_body: "Sus llamadas reciben secrets_locked, %{count} desde el reinicio, y se reanudan en su siguiente llamada después de que desbloquees."
-    memory_title: "La clave vive solo en memoria"
-    memory_body: "Derivada con Argon2id, guardada en memoria no volcable, nunca escrita en disco."
-    audit_note_title: "El desbloqueo se audita"
-    audit_note_body: "Quién desbloqueó, cuándo y desde qué máquina. El contenido del almacén no entra en el registro."
-    no_store_lead: "%{machine} todavía no tiene almacén de secretos, así que no hay nada que desbloquear. Créalo en la máquina y luego desbloquéalo desde aquí. Este aviso se actualiza cuando la máquina informa del almacén."
     run_on: "Ejecuta en %{machine}"
     copy_command: "Copiar comando"
-    no_store_banner: "Las conexiones que necesitan un secreto no pueden funcionar"
-    no_store_body: "%{names} siguen sin estar disponibles, y los agentes reciben store_not_initialized, hasta que exista un almacén y esté desbloqueado."
-    no_store_body_plain: "Siguen sin estar disponibles, y los agentes reciben store_not_initialized, hasta que exista un almacén y esté desbloqueado."
-    cancel: "Cancelar"
+    no_store_banner: "Todavía no hay almacén de secretos"
     confirm: "Desbloquear"
     confirm_wait: "Desbloquear en %{seconds} s"
     done_title: "Secretos desbloqueados en %{machine}"

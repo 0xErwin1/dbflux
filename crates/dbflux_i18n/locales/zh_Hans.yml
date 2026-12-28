@@ -5357,12 +5357,16 @@ settings:
       group: "通知"
     toast_timeout:
       label: "通知停留时间"
-      hint: "成功、信息和警告通知会在此时间后自动关闭。错误通知以及带操作或进度的通知会保留，直到关闭。将指针悬停在通知上会暂停计时。"
+      hint: "成功、信息和警告通知会在此时间后自动关闭。带操作或进度的通知会保留，直到关闭。将指针悬停在通知上会暂停计时。"
       option:
         "4s": "4 秒"
         "8s": "8 秒"
         "15s": "15 秒"
+        "30s": "30 秒"
         never: "保留直到关闭"
+    error_toast_timeout:
+      label: "错误通知停留时间"
+      hint: "错误通知会在此时间后自动关闭，即使带有复制等按钮。将指针悬停在通知上会暂停计时。"
     mcp_approval_notifications:
       label: "MCP 代理请求批准时通知"
       hint: "显示桌面通知；当 DBFlux 处于焦点时显示应用内通知。"
@@ -7258,7 +7262,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "在 %{machine} 上运行。"
-    runs_on_detail: "查询、架构和结果通过 SSH 从 %{machine} 传输。此计算机上不运行任何内容。"
     on_machine: "在 %{machine} 上"
     state:
       unreachable: "无法访问"
@@ -7276,8 +7279,7 @@ machines:
     summary_many: "%{machine}：%{count} 个操作已执行，但不在其审计日志中"
     cause_many: "%{machine} 无法写入这些操作的审计记录。操作已执行，但不在该机器的审计日志中。机器最近返回：%{detail}"
   profiles:
-    listing_failed: "无法列出 %{machine} 上的配置文件"
-    list_failed_detail: "list_profiles 失败：%{cause}"
+    listing_failed: "无法列出配置文件"
     unexpected_reply: "机器返回的内容不是配置文件列表"
   confirm:
     confirmed_on: "在 %{machine} 上确认。机器会检查该短语并仅运行一次。"
@@ -7291,6 +7293,7 @@ machines:
   row:
     attempt: "第 %{attempt} 次尝试"
     attempt_retry: "第 %{attempt} 次尝试 · %{seconds} 秒后重试"
+    retry_in: "%{seconds} 秒后重试"
   state:
     locked: "已锁定"
     no_store: "无存储"
@@ -7531,14 +7534,10 @@ machines:
     hours: "%{count} 小时"
     days: "%{count} 天"
   store:
-    locked_title: "机密已锁定"
     locked_detail: "%{ago}前重启 · %{waiting} 个在等待"
-    no_store_title: "没有机密存储"
     no_store_detail: "在机器上运行 dbflux-server store init"
   egress:
-    strict: "严格"
     relaxed: "宽松"
-    strict_tooltip: "严格出口：此机器只通过已验证的 TLS 连接，并且不打开任何本地端口。"
     relaxed_tooltip: "宽松出口：此机器按每个连接的设置进行连接（包括不使用 TLS），并可能打开本地端口。"
   copy:
     title: "将 %{name} 复制到机器"
@@ -7685,38 +7684,16 @@ machines:
       no_reply: "%{machine} 未回复，但可能已复制该连接：可在其列表中查看。"
   unlock:
     title: "解锁 %{machine}"
-    lead: "用口令解锁 %{machine} 的机密存储。"
-    lead_restarted: "%{machine} 在 %{ago}前重启，因此其机密存储以锁定状态启动。VPS 绝不会自动解锁：那需要你自己控制的物理 TPM，vTPM 不算。"
-    passphrase: "口令"
-    show: "显示口令"
-    hide: "隐藏口令"
     wrong_none: "口令错误。没有剩余尝试次数：将开始等待。存储仍保持锁定。"
     wrong_one: "口令错误。开始等待前还剩 %{count} 次尝试。存储仍保持锁定。"
     wrong_other: "口令错误。开始等待前还剩 %{count} 次尝试。存储仍保持锁定。"
     throttled: "你的账户在 %{machine} 上输入错误口令次数过多。该次尝试未被检查。请在 %{seconds} 秒后重试。"
     audit_title: "未解锁：无法写入审计记录"
-    audit_body: "口令正确，但 %{machine} 在打开存储前会先把解锁写入其审计日志，而这次写入失败了（audit_unavailable）。存储仍保持锁定，没有应用任何内容。请重试；如果持续失败，请检查机器的审计数据库。"
     failed_title: "无法解锁 %{machine}"
-    unavailable_one: "1 个连接仍不可用"
-    unavailable_other: "%{count} 个连接仍不可用"
-    unavailable_body: "存储一打开，%{names} 就会恢复。"
-    unavailable_body_plain: "存储一打开，它们就会恢复。"
-    unavailable_none: "目前没有连接在等待存储"
-    unavailable_none_body: "这台机器上没有连接把密码、隧道机密或代理凭据保存在其中。之后复制的此类连接，会在存储锁定期间等待。"
     names_and: "%{head} 和 %{last}"
-    agents_title: "锁定期间代理会被拒绝"
-    agents_body: "它们的调用会得到 secrets_locked，自重启以来已有 %{count} 次，并在你解锁后的下一次调用恢复。"
-    memory_title: "密钥只存在于内存中"
-    memory_body: "由 Argon2id 派生，保存在不可转储的内存中，从不写入磁盘。"
-    audit_note_title: "解锁会被审计"
-    audit_note_body: "记录谁在何时从哪台机器解锁。存储内容不会进入日志。"
-    no_store_lead: "%{machine} 还没有机密存储，因此没有可解锁的内容。请先在机器上创建，再从这里解锁。机器报告存储后，此提示会自动更新。"
     run_on: "在 %{machine} 上运行"
     copy_command: "复制命令"
-    no_store_banner: "需要机密的连接无法运行"
-    no_store_body: "在存储创建并解锁之前，%{names} 保持不可用，代理会得到 store_not_initialized。"
-    no_store_body_plain: "在存储创建并解锁之前，它们保持不可用，代理会得到 store_not_initialized。"
-    cancel: "取消"
+    no_store_banner: "还没有机密存储"
     confirm: "解锁"
     confirm_wait: "%{seconds} 秒后解锁"
     done_title: "已在 %{machine} 上解锁机密"

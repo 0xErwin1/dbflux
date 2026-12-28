@@ -82,5 +82,7 @@ que genera acaban aquí.
 ## Contacto
 
 Las preguntas y solicitudes de permiso van a un issue en este repositorio con
-el prefijo `[trademark]` en el título. No hay tarifa ni formulario. La mayoría
+el prefijo `[trademark]` en el título, o a
+[hello@dbflux.dev](mailto:hello@dbflux.dev) si prefieres preguntar en
+privado. No hay tarifa ni formulario. La mayoría
 de las solicitudes que explican el caso de uso se responden con un sí.

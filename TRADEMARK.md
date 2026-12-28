@@ -76,5 +76,6 @@ name breaks that expectation, and the bug reports for it land here.
 ## Contact
 
 Questions and permission requests go to an issue in this repository with the
-title prefix `[trademark]`. There is no fee and no form. Most requests that
+title prefix `[trademark]`, or to [hello@dbflux.dev](mailto:hello@dbflux.dev)
+if you prefer to ask in private. There is no fee and no form. Most requests that
 explain the use case are answered with a yes.

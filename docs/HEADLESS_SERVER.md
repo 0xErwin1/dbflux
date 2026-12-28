@@ -2425,10 +2425,10 @@ asks for:
 | Row | Link state | Offers |
 |---|---|---|
 | not enrolled | no pin | Enroll, Unlink |
-| connecting, attempt N | connecting | menu: Disconnect, Unlink |
+| connecting | connecting | menu: Disconnect, Unlink |
 | connected, `vX.Y.Z` | connected | menu: Disconnect, Unlink |
 | disconnected | link closed | Connect, Unlink |
-| unreachable | unreachable, with the reason and `attempt N · retry in S s` | Unlink; menu: Connect (restarts the backoff) |
+| unreachable | unreachable, with the reason and `retry in S s` | Unlink; menu: Connect (restarts the backoff) |
 | host key changed | pin mismatch, host key refused | Details, Unlink |
 | no ed25519 key | the server offers no Ed25519 host key | Unlink |
 | keyring locked | the OS keyring is unavailable | Check again, Unlink |
@@ -2461,8 +2461,7 @@ while the machine lists it: it is never saved, and its id on the desktop is deri
 from the machine and the machine's own id together, so it cannot collide with a local
 connection or another machine's. A machine that cannot list its profiles keeps its
 version and its green dot, and a block under its row shows what it answered
-(`list_profiles failed: …`) with **Check again**, which asks once more; nothing
-retries by itself.
+with **Check again**, which asks once more; nothing retries by itself.
 
 **A remote connection has everything a local one of the same driver has.** The
 machine tunnels the driver protocol (§ The driver tunnel), so the desktop's
@@ -2482,8 +2481,7 @@ A query tab bound to such a connection says where it runs without taking any roo
 above the editor: the machine is a muted segment at the end of the connection chip
 in the context bar (`shop-prod PROD | vps-agents`), and the status bar's connection
 chip carries the same segment. Hovering the segment, or focusing the chip with the
-keyboard, shows "Runs on <machine>. Queries, schema and results travel over SSH from
-<machine>. Nothing runs on this computer." The segment stays muted while the link is
+keyboard, shows "Runs on <machine>." The segment stays muted while the link is
 healthy, turns red with "unreachable" when the machine cannot be reached, and amber
 with "locked" when the machine waits for the keyring to be unlocked, the colours the
 machine's row has in the sidebar. A screen reader announces the chip as one control

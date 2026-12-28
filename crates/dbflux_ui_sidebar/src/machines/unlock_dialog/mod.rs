@@ -22,7 +22,7 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::*;
 use gpui::{Context, Entity, EventEmitter, Subscription, Task, Window};
 
-use super::model::{StoreKind, age_unit};
+use super::model::StoreKind;
 use super::panel::MachinesPanel;
 
 #[cfg(test)]
@@ -63,6 +63,8 @@ pub struct UnlockMachineDialog {
     panel: Entity<MachinesPanel>,
     visible: bool,
     focus: ModalFocus,
+    /// Which shape of the prompt the focus was last placed for.
+    focused_without_store: Option<bool>,
     target: Option<Target>,
     passphrase: Entity<InputState>,
     revealed: bool,
@@ -80,7 +82,11 @@ impl EventEmitter<UnlockMachineClosed> for UnlockMachineDialog {}
 
 impl UnlockMachineDialog {
     pub fn new(panel: Entity<MachinesPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let passphrase = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(dbflux_i18n::t!("modals.tunnel_auth.placeholder"))
+                .masked(true)
+        });
         let subscriptions = vec![
             cx.observe(&passphrase, |_, _, cx| cx.notify()),
             cx.subscribe(&passphrase, |this, _, event: &InputEvent, cx| {
@@ -93,6 +99,7 @@ impl UnlockMachineDialog {
             panel,
             visible: false,
             focus: ModalFocus::new(cx),
+            focused_without_store: None,
             target: None,
             passphrase,
             revealed: false,
@@ -130,7 +137,7 @@ impl UnlockMachineDialog {
             self.prompt.observe(view);
         }
         self.visible = true;
-        self.focus.focus_on_next_render();
+        self.focused_without_store = None;
         if let Some(host) = host {
             self.follow_store(host.subscribe_store(machine_id), cx);
         }
@@ -316,18 +323,6 @@ impl UnlockMachineDialog {
         self.focus.restore(cx);
         cx.emit(UnlockMachineClosed);
         cx.notify();
-    }
-
-    /// What the prompt's lead line says of when the machine started.
-    pub(crate) fn restarted_ago(&self) -> Option<String> {
-        let view = self.store.as_ref()?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as i64)
-            .ok()?;
-        let elapsed = now.saturating_sub(view.started_at_epoch_ms).max(0) as u64;
-        let (unit, count) = age_unit(elapsed);
-        Some(dbflux_i18n::t!(unit, count = count))
     }
 
     pub(crate) fn store_kind(&self) -> Option<StoreKind> {

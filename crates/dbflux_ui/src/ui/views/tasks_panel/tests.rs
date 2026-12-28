@@ -520,6 +520,34 @@ fn start_connect_with_stages(
     (parent, stages)
 }
 
+/// A regular 30 px button fills a task row and overflows a stage row, so row
+/// controls use the inline size.
+#[gpui::test]
+fn row_controls_are_shorter_than_their_rows(cx: &mut TestAppContext) {
+    let app_state = test_app_state(cx);
+    let (_, window) = cx.add_window_view({
+        let app_state = app_state.clone();
+        move |window, cx| TasksPanel::new(app_state, window, cx)
+    });
+    let (parent, stages) = start_connect_with_stages(&app_state, window);
+    window.run_until_parked();
+
+    let rem_size = window.update(|window, _| window.rem_size());
+    let task_row = super::ShellMetrics::TASK_ROW_HEIGHT.to_pixels(rem_size);
+    let stage_row = super::rows::STAGE_ROW_HEIGHT.to_pixels(rem_size);
+
+    for (task_id, row_height) in [(parent, task_row), (stages[0], stage_row)] {
+        let button = window
+            .debug_bounds(selector("cancel-task", task_id))
+            .expect("a running task offers cancel");
+        assert!(
+            button.size.height < row_height,
+            "cancel is {:?} tall in a {row_height:?} row",
+            button.size.height
+        );
+    }
+}
+
 #[gpui::test]
 fn stages_render_under_their_parent_and_not_as_top_level_rows(cx: &mut TestAppContext) {
     let app_state = test_app_state(cx);

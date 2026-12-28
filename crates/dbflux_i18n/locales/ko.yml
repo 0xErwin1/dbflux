@@ -5357,12 +5357,16 @@ settings:
       group: "알림"
     toast_timeout:
       label: "알림 표시 시간"
-      hint: "성공, 정보, 경고 알림은 이 시간이 지나면 자동으로 닫힙니다. 오류 알림과 동작이나 진행률이 있는 알림은 닫을 때까지 남습니다. 알림 위에 포인터를 올리면 타이머가 멈춥니다."
+      hint: "성공, 정보, 경고 알림은 이 시간이 지나면 자동으로 닫힙니다. 동작이나 진행률이 있는 알림은 닫을 때까지 남습니다. 알림 위에 포인터를 올리면 타이머가 멈춥니다."
       option:
         "4s": "4초"
         "8s": "8초"
         "15s": "15초"
+        "30s": "30초"
         never: "닫을 때까지 유지"
+    error_toast_timeout:
+      label: "오류 알림 표시 시간"
+      hint: "오류 알림은 복사 같은 버튼이 있어도 이 시간이 지나면 자동으로 닫힙니다. 알림 위에 포인터를 올리면 타이머가 멈춥니다."
     mcp_approval_notifications:
       label: "MCP 에이전트가 승인을 요청하면 알림"
       hint: "데스크톱 알림을 표시하며, DBFlux가 활성 상태일 때는 앱 내 알림으로 표시합니다."
@@ -7259,7 +7263,6 @@ connection_diagnostics:
 machines:
   editor:
     runs_on: "%{machine}에서 실행됩니다."
-    runs_on_detail: "쿼리, 스키마, 결과는 %{machine}에서 SSH를 통해 전달됩니다. 이 컴퓨터에서는 아무것도 실행되지 않습니다."
     on_machine: "%{machine}에서"
     state:
       unreachable: "연결 불가"
@@ -7277,8 +7280,7 @@ machines:
     summary_many: "%{machine}: 작업 %{count}건이 실행되었지만 감사 로그에 없습니다"
     cause_many: "%{machine}이(가) 이 작업들의 감사 행을 기록하지 못했습니다. 작업은 실행되었지만 해당 머신의 감사 로그에는 없습니다. 머신의 최근 응답: %{detail}"
   profiles:
-    listing_failed: "%{machine}의 프로필을 나열하지 못했습니다"
-    list_failed_detail: "list_profiles 실패: %{cause}"
+    listing_failed: "프로필을 나열하지 못했습니다"
     unexpected_reply: "머신이 프로필 목록이 아닌 응답을 보냈습니다"
   confirm:
     confirmed_on: "%{machine}에서 확인됩니다. 머신이 문구를 검사하고 한 번만 실행합니다."
@@ -7292,6 +7294,7 @@ machines:
   row:
     attempt: "시도 %{attempt}회"
     attempt_retry: "시도 %{attempt}회 · %{seconds}초 후 재시도"
+    retry_in: "%{seconds}초 후 재시도"
   state:
     locked: "잠김"
     no_store: "저장소 없음"
@@ -7532,14 +7535,10 @@ machines:
     hours: "%{count}시간"
     days: "%{count}일"
   store:
-    locked_title: "시크릿 잠김"
     locked_detail: "%{ago} 전에 재시작됨 · %{waiting}개 대기 중"
-    no_store_title: "시크릿 저장소 없음"
     no_store_detail: "머신에서 dbflux-server store init를 실행하세요"
   egress:
-    strict: "엄격"
     relaxed: "완화"
-    strict_tooltip: "엄격한 egress: 이 머신은 검증된 TLS로만 연결하며 로컬 포트를 열지 않습니다."
     relaxed_tooltip: "완화된 egress: 이 머신은 TLS를 사용하지 않는 경우를 포함해 연결에 지정된 대로 접속하며 로컬 포트를 열 수 있습니다."
   copy:
     title: "%{name}을(를) 머신으로 복사"
@@ -7686,38 +7685,16 @@ machines:
       no_reply: "%{machine}에서 응답이 없지만 연결이 복사되었을 수 있습니다. 해당 머신의 목록에서 확인할 수 있습니다."
   unlock:
     title: "%{machine} 잠금 해제"
-    lead: "%{machine}의 시크릿 저장소를 암호문으로 잠금 해제합니다."
-    lead_restarted: "%{machine}이(가) %{ago} 전에 재시작되어 시크릿 저장소가 잠긴 채로 시작했습니다. VPS는 자동으로 잠금 해제되지 않습니다. 직접 제어하는 물리 TPM이 필요하며, vTPM은 인정되지 않습니다."
-    passphrase: "암호문"
-    show: "암호문 표시"
-    hide: "암호문 숨기기"
     wrong_none: "암호문이 틀렸습니다. 남은 시도가 없어 대기가 시작됩니다. 저장소는 계속 잠겨 있습니다."
     wrong_one: "암호문이 틀렸습니다. 대기가 시작되기 전 %{count}회 남았습니다. 저장소는 계속 잠겨 있습니다."
     wrong_other: "암호문이 틀렸습니다. 대기가 시작되기 전 %{count}회 남았습니다. 저장소는 계속 잠겨 있습니다."
     throttled: "%{machine}에서 계정의 잘못된 암호문 입력이 너무 많습니다. 이번 시도는 확인되지 않았습니다. %{seconds}초 후에 다시 시도하세요."
     audit_title: "잠금 해제되지 않음: 감사 행을 쓰지 못했습니다"
-    audit_body: "암호문은 맞았지만 %{machine}은(는) 저장소를 열기 전에 잠금 해제를 감사 로그에 기록하는데, 기록하지 못했습니다(audit_unavailable). 저장소는 계속 잠겨 있고 아무것도 적용되지 않았습니다. 다시 시도하고, 계속 실패하면 머신의 감사 데이터베이스를 확인하세요."
     failed_title: "%{machine}을(를) 잠금 해제할 수 없습니다"
-    unavailable_one: "연결 1개를 사용할 수 없음"
-    unavailable_other: "연결 %{count}개를 사용할 수 없음"
-    unavailable_body: "저장소가 열리면 %{names}이(가) 즉시 재개됩니다."
-    unavailable_body_plain: "저장소가 열리면 즉시 재개됩니다."
-    unavailable_none: "저장소를 기다리는 연결이 아직 없습니다"
-    unavailable_none_body: "이 머신의 연결 중 비밀번호, 터널 시크릿 또는 프록시 자격 증명을 저장소에 보관하는 것이 없습니다. 그런 연결을 복사하면 저장소가 잠겨 있는 동안 대기합니다."
     names_and: "%{head} 및 %{last}"
-    agents_title: "잠겨 있는 동안 에이전트는 거부됩니다"
-    agents_body: "에이전트 호출은 secrets_locked를 받으며 재시작 이후 지금까지 %{count}건이고, 잠금 해제 후 다음 호출부터 재개됩니다."
-    memory_title: "키는 메모리에만 존재합니다"
-    memory_body: "Argon2id로 유도되어 덤프할 수 없는 메모리에 보관되며 디스크에 기록되지 않습니다."
-    audit_note_title: "잠금 해제는 감사됩니다"
-    audit_note_body: "누가, 언제, 어느 머신에서 잠금 해제했는지 기록됩니다. 저장소 내용은 로그에 남지 않습니다."
-    no_store_lead: "%{machine}에는 아직 시크릿 저장소가 없어 잠금 해제할 것이 없습니다. 머신에서 만든 다음 여기서 잠금 해제하세요. 머신이 저장소를 보고하면 이 창이 갱신됩니다."
     run_on: "%{machine}에서 실행"
     copy_command: "명령 복사"
-    no_store_banner: "시크릿이 필요한 연결은 실행할 수 없습니다"
-    no_store_body: "저장소가 만들어지고 잠금 해제될 때까지 %{names}은(는) 사용할 수 없으며, 에이전트는 store_not_initialized를 받습니다."
-    no_store_body_plain: "저장소가 만들어지고 잠금 해제될 때까지 사용할 수 없으며, 에이전트는 store_not_initialized를 받습니다."
-    cancel: "취소"
+    no_store_banner: "아직 시크릿 저장소가 없습니다"
     confirm: "잠금 해제"
     confirm_wait: "%{seconds}초 후 잠금 해제"
     done_title: "%{machine}의 시크릿 잠금을 해제했습니다"

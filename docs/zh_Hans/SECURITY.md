@@ -6,6 +6,8 @@
 
 **https://github.com/0xErwin1/dbflux/security/advisories/new**
 
+如果你没有 GitHub 账号，请发送邮件至 [security@dbflux.dev](mailto:security@dbflux.dev)。
+
 对于疑似漏洞，请不要提交公开的 issue。报告中如果能提供 DBFlux 版本、所在平台、涉及的驱动程序（如有），以及能复现该问题的最少步骤，会更有价值。
 
 机器可读的联系方式发布在 [`/.well-known/security.txt`](https://dbflux.dev/.well-known/security.txt)。

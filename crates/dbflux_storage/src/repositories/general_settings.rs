@@ -59,7 +59,8 @@ impl GeneralSettingsRepository {
                        grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                        accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                        key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                       key_hints_order, key_hints_scope, updated_at
+                       key_hints_order, key_hints_scope, updated_at,
+                       error_toast_auto_dismiss_secs
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -115,6 +116,7 @@ impl GeneralSettingsRepository {
                 key_hints_order: row.get(42)?,
                 key_hints_scope: row.get(43)?,
                 updated_at: row.get(44)?,
+                error_toast_auto_dismiss_secs: row.get(45)?,
             })
         });
 
@@ -153,8 +155,9 @@ impl GeneralSettingsRepository {
                     grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
                     accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
                     key_hints_enabled, key_hints_style, key_hints_delay_ms,
-                    key_hints_order, key_hints_scope, updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, datetime('now'))
+                    key_hints_order, key_hints_scope, updated_at,
+                    error_toast_auto_dismiss_secs
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, datetime('now'), ?44)
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -199,6 +202,7 @@ impl GeneralSettingsRepository {
                     key_hints_delay_ms = excluded.key_hints_delay_ms,
                     key_hints_order = excluded.key_hints_order,
                     key_hints_scope = excluded.key_hints_scope,
+                    error_toast_auto_dismiss_secs = excluded.error_toast_auto_dismiss_secs,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -245,6 +249,7 @@ impl GeneralSettingsRepository {
                     settings.key_hints_delay_ms,
                     settings.key_hints_order,
                     settings.key_hints_scope,
+                    settings.error_toast_auto_dismiss_secs,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -329,6 +334,9 @@ pub struct GeneralSettingsDto {
     /// Auto-dismiss delay for toasts, in seconds; `0` keeps them until the
     /// user dismisses them.
     pub toast_auto_dismiss_secs: i64,
+    /// Auto-dismiss delay for Error toasts, in seconds; `0` keeps them until
+    /// the user dismisses them.
+    pub error_toast_auto_dismiss_secs: i64,
     /// Whether accepting a table completion after `FROM` / `JOIN` appends a
     /// generated alias: 1 on, 0 off.
     pub table_alias_completion: i32,
@@ -472,6 +480,7 @@ mod tests {
             grid_font_family: None,
             grid_font_size: 12.5,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
@@ -549,6 +558,7 @@ mod tests {
                 grid_font_family: None,
                 grid_font_size: 12.5,
                 toast_auto_dismiss_secs: 8,
+                error_toast_auto_dismiss_secs: 0,
                 table_alias_completion: 1,
                 table_alias_use_as: 0,
                 grid_fk_labels: 0,
@@ -650,6 +660,7 @@ mod tests {
             grid_font_family: None,
             grid_font_size: 12.5,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
@@ -769,6 +780,7 @@ mod tests {
             grid_font_family: None,
             grid_font_size: 12.5,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
@@ -840,6 +852,7 @@ mod tests {
             grid_font_family: None,
             grid_font_size: 12.5,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
@@ -939,6 +952,7 @@ mod tests {
             grid_font_family: Some("Fira Code".to_string()),
             grid_font_size: 14.0,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
@@ -1028,6 +1042,7 @@ mod tests {
             grid_font_family: None,
             grid_font_size: 12.5,
             toast_auto_dismiss_secs: 8,
+            error_toast_auto_dismiss_secs: 0,
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 1,
