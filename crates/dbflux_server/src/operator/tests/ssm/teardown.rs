@@ -11,7 +11,7 @@ use dbflux_core::{ConnectionProfile, DbConfig, EgressPlan};
 use serde_json::{Value, json};
 
 use super::super::harness::{FakeDatabase, Harness, Peer, ProfileSetup, ProxyRow};
-use super::fake_cli::{BOUND, Cli, SIGNED_IN, assert_gone, assert_running, isolated};
+use super::fake_cli::{BOUND, Cli, HeldPort, SIGNED_IN, assert_gone, assert_running, isolated};
 use super::{HOST, assert_connected, browse, connect, daemon, daemon_with, ssm_access};
 
 /// A connect that stays inside the driver: it dialled through the tunnel and
@@ -280,12 +280,13 @@ async fn a_port_taken_after_the_plugin_died_is_never_dialled() {
     let plan = planned(&harness).await;
     let dialer = plan.dialer.expect("a tunnel");
     let plugin: u32 = cli.number("plugin").await;
+    // Held before the plugin dies: a free port could go to any process.
+    let held = HeldPort::hold(cli.number("port").await);
     kill_process(plugin);
     assert_process_gone(plugin).await;
     // The CLI still runs, so only the port's owner says the tunnel is gone.
     assert_running(cli.groups()[0]).await;
-    let thief =
-        TcpListener::bind(("127.0.0.1", cli.number::<u16>("port").await)).expect("take the port");
+    let thief = held.listen();
     thief.set_nonblocking(true).expect("nonblocking");
 
     let dialled = dialer.dial(HOST, 5432);
