@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::copy_auth::{config, config_path, daemon, isolated_home_in, seed_config, sso_fields};
-use super::harness::Peer;
-use super::profile_edit::{block_profile_writes, copy, read, saved, unchanged, update};
+use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup};
+use super::profile_edit::{block_profile_writes, copy, postgres, read, saved, unchanged, update};
 
 const MINE: &str = "# mine, no final newline\n[default]\nregion = eu-west-1";
 
@@ -134,4 +134,112 @@ async fn an_update_and_a_copy_with_auth_profiles_do_not_wait_on_each_other() {
     let copied = copier.answer(copied).await;
     assert_eq!(edit["type"], "profile_updated", "{edit}");
     assert_eq!(copied["type"], "profile_copied_with_auth", "{copied}");
+}
+
+#[tokio::test]
+async fn an_update_refused_after_its_auth_profile_was_written_takes_it_back() {
+    let Some(home) = home("an_update_refused_after_its_auth_profile_was_written_takes_it_back")
+    else {
+        return;
+    };
+    let mut database = FakeDatabase::new();
+    database.refused_auth_profile = Some(dbflux_core::auth::aws_profile_uuid("aws-sso", "dev"));
+    let harness = Harness::start_with(
+        database,
+        ProfileSetup {
+            aws: true,
+            unlocked_store: true,
+            with_profile_store: true,
+            egress_mode: dbflux_core::DaemonEgressMode::Relaxed,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let mut peer = harness.full_peer().await;
+    let id = copy(&mut peer, &postgres(), Vec::new()).await;
+    let before = saved(&harness, &id);
+    let auth_id = Uuid::new_v4();
+    let mut change = unchanged(&read(&mut peer, &id).await);
+    change["profile"]["auth_profile_id"] = json!(auth_id);
+    change["auth_profile"] = json!({
+        "id": auth_id,
+        "name": "dev",
+        "provider_id": "aws-sso",
+        "fields": sso_fields(),
+    });
+    seed_config(&home, MINE);
+
+    let answer = update(&mut peer, change).await;
+
+    assert_eq!(answer["code"], "driver_unavailable", "{answer}");
+    assert_eq!(
+        std::fs::read(config_path(&home)).expect("bytes"),
+        MINE.as_bytes()
+    );
+    assert_eq!(saved(&harness, &id), before);
+}
+
+/// The test of a new connection that carries the desktop's auth profile.
+fn test_of_a_new_dynamo_connection() -> Value {
+    let auth_id = Uuid::new_v4();
+    let mut profile = dynamo();
+    profile.auth_profile_id = Some(auth_id);
+    json!({
+        "op": "test_profile",
+        "test_id": "new",
+        "settings": {
+            "profile": serde_json::to_value(&profile).expect("serialize"),
+            "auth_profile": {
+                "id": auth_id,
+                "name": "dev",
+                "provider_id": "aws-sso",
+                "fields": sso_fields(),
+            },
+        },
+    })
+}
+
+#[tokio::test]
+async fn a_test_with_an_auth_profile_the_machine_lacks_is_refused_and_writes_no_config() {
+    let Some(home) =
+        home("a_test_with_an_auth_profile_the_machine_lacks_is_refused_and_writes_no_config")
+    else {
+        return;
+    };
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    seed_config(&home, MINE);
+
+    let answer = peer.call(test_of_a_new_dynamo_connection()).await;
+
+    assert_eq!(answer["code"], "invalid_profile", "{answer}");
+    assert!(
+        answer.to_string().contains("save the connection"),
+        "{answer}"
+    );
+    assert_eq!(
+        std::fs::read(config_path(&home)).expect("bytes"),
+        MINE.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn a_test_with_an_auth_profile_the_machine_has_asks_for_its_login() {
+    let Some(home) = home("a_test_with_an_auth_profile_the_machine_has_asks_for_its_login") else {
+        return;
+    };
+    // As the daemon does at start: no login is ever started by a connect.
+    dbflux_aws::egress::enter_daemon_mode();
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let id = copy(&mut peer, &dynamo(), Vec::new()).await;
+    let change = with_auth(&mut peer, &id).await;
+    assert_eq!(update(&mut peer, change).await["type"], "profile_updated");
+    let before = config(&home);
+
+    let answer = peer.call(test_of_a_new_dynamo_connection()).await;
+
+    assert_eq!(answer["type"], "login_required", "{answer}");
+    assert_eq!(answer["auth_profile"], "dev", "{answer}");
+    assert_eq!(config(&home), before);
 }

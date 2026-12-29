@@ -62,7 +62,11 @@ mod profile_edit_state;
 #[cfg(feature = "postgres")]
 mod profile_edit_strict;
 #[cfg(feature = "postgres")]
+mod profile_test;
+#[cfg(feature = "postgres")]
 mod proxy;
+#[cfg(feature = "postgres")]
+mod proxy_testing;
 #[cfg(feature = "postgres")]
 mod relaxed;
 #[cfg(feature = "postgres")]

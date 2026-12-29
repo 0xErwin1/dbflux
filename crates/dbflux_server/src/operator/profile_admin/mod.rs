@@ -30,12 +30,14 @@
 mod agents;
 mod audit;
 mod challenge;
+mod drivers;
 mod impact;
 mod read;
 mod remove;
 mod replace;
 mod slots;
 mod stored;
+mod test_connection;
 mod update;
 mod withheld;
 
@@ -65,6 +67,9 @@ impl OperatorServer {
         op: OperatorOp,
     ) -> Result<OperatorReply, ChannelError> {
         let (declared, capability) = match op {
+            OperatorOp::ListDrivers | OperatorOp::CancelProfileTest { .. } => {
+                (features.connection_form, "connection_form")
+            }
             OperatorOp::ReadProfile { .. } | OperatorOp::UpdateProfile { .. } => {
                 (features.profile_edit, "profile_edit")
             }
@@ -126,6 +131,13 @@ impl OperatorServer {
                     sessions_closed: replaced.sessions_closed,
                     warning: replaced.warning,
                 })
+            }
+            OperatorOp::ListDrivers => Ok(OperatorReply::Drivers {
+                drivers: self.served_drivers(),
+            }),
+            OperatorOp::CancelProfileTest { test_id } => {
+                self.cancel_test(identity.connection_id, &test_id)?;
+                Ok(OperatorReply::ProfileTestCancelled { test_id })
             }
             OperatorOp::ReadProfile { profile_id } => Ok(OperatorReply::ProfileSettings {
                 settings: Box::new(self.read_profile(&profile_id).await?),

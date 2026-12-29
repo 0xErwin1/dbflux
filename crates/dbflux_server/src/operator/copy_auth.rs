@@ -58,6 +58,8 @@ mod placing {
     pub(in super::super) struct AuthPlacement {
         desktop_id: Uuid,
         desktop_name: String,
+        /// The fields as the desktop sent them.
+        sent: std::collections::BTreeMap<String, String>,
         spec: dbflux_aws::SsoProfileSpec,
     }
 
@@ -90,6 +92,7 @@ mod placing {
             Ok(Some(AuthPlacement {
                 desktop_id: carried.id,
                 desktop_name: carried.name,
+                sent: carried.fields,
                 spec,
             }))
         }
@@ -128,6 +131,45 @@ mod placing {
             }
         }
 
+        /// [`Self::place`] for a test, which writes nothing: points the
+        /// connection at an auth profile the machine already lists with these
+        /// values, and refuses when there is none.
+        pub(in super::super) async fn use_listed(
+            &self,
+            state: &ServerState,
+            copy: &mut NormalizedCopy,
+        ) -> Result<(), String> {
+            state.refresh_reflected_auth_profiles().await;
+            let listed = {
+                let manager = state.auth_profile_manager.read().await;
+                let mut same: Vec<_> = manager
+                    .items
+                    .iter()
+                    .filter(|auth| {
+                        auth.enabled
+                            && auth.provider_id == "aws-sso"
+                            && self.sent.iter().all(|(field, value)| {
+                                value.trim().is_empty()
+                                    || auth.fields.get(field).map(|held| held.trim())
+                                        == Some(value.trim())
+                            })
+                    })
+                    .collect();
+                same.sort_by_key(|auth| auth.name != self.desktop_name);
+                same.first().map(|auth| (auth.id, auth.name.clone()))
+            };
+            let Some((id, name)) = listed else {
+                return Err(format!(
+                    "this server does not have the auth profile '{}' yet, and a test writes \
+                     nothing to its AWS config; save the connection, which adds it, then test it",
+                    self.desktop_name
+                ));
+            };
+            let carried = self.carried(copy);
+            point_at(&mut copy.profile, id);
+            carried.bind(state, &mut copy.profile, &name)
+        }
+
         /// Puts the profile in the AWS config and points the connection at it.
         pub(in super::super) async fn place(
             self,
@@ -147,10 +189,7 @@ mod placing {
                 undo: placed.undo,
                 _gate: gate,
             };
-            connection.auth_profile_id = Some(placed.profile_id);
-            if let Some(AccessKind::Managed { params, .. }) = &mut connection.access_kind {
-                params.insert("auth_profile_id".to_string(), placed.profile_id.to_string());
-            }
+            point_at(connection, placed.profile_id);
             if let Err(reason) = carried.bind(state, connection, &placed_auth.name) {
                 let cleanup = placed_auth.undo().await;
                 return Err(super::super::profile_copy::copy_failure_message(
@@ -160,6 +199,13 @@ mod placing {
                 ));
             }
             Ok(placed_auth)
+        }
+    }
+
+    fn point_at(connection: &mut ConnectionProfile, auth_profile: Uuid) {
+        connection.auth_profile_id = Some(auth_profile);
+        if let Some(AccessKind::Managed { params, .. }) = &mut connection.access_kind {
+            params.insert("auth_profile_id".to_string(), auth_profile.to_string());
         }
     }
 
@@ -420,6 +466,14 @@ mod unsupported {
             &self,
             _state: &ServerState,
             _copy: &NormalizedCopy,
+        ) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub(in super::super) async fn use_listed(
+            &self,
+            _state: &ServerState,
+            _copy: &mut NormalizedCopy,
         ) -> Result<(), String> {
             match *self {}
         }

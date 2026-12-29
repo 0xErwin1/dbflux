@@ -219,6 +219,35 @@ pub(super) fn update_refused_event(
     .with_error(code, "the update was refused")
 }
 
+/// A connection test: of the connection `profile_id`, or of a new one with
+/// `None`, and the code it failed with.
+pub(super) fn test_event(
+    uid: u32,
+    profile_id: Option<&str>,
+    name: &str,
+    failure: Option<&str>,
+) -> EventRecord {
+    let what = match profile_id {
+        Some(id) => format!("profile '{name}' ({id})"),
+        None => format!("a new connection named '{name}'"),
+    };
+    let (outcome, ending) = match failure {
+        None => (EventOutcome::Success, "it connected".to_string()),
+        Some(code) => (EventOutcome::Failure, format!("it failed ({code})")),
+    };
+    let event = base(
+        uid,
+        "operator_test_profile",
+        outcome,
+        profile_id.unwrap_or("new"),
+        format!("Operator uid {uid} tested {what}: {ending}"),
+    );
+    match failure {
+        Some(code) => event.with_error(code, "the connection test failed"),
+        None => event,
+    }
+}
+
 /// What a failed update could not put back.
 pub(super) fn update_incomplete_event(
     uid: u32,

@@ -27,7 +27,7 @@ use crate::operator::{
 use dbflux_core::daemon_egress::STRICT_EGRESS_TLS_SETTING;
 
 /// An update that passed every check.
-pub(super) struct UpdatePlan {
+pub(in crate::operator::profile_admin) struct UpdatePlan {
     /// The new profile, what goes into the store, and the proxy row to write.
     pub copy: NormalizedCopy,
     pub auth: Option<AuthPlacement>,
@@ -207,24 +207,32 @@ impl OperatorServer {
         })
     }
 
-    /// The store entries the connection has now.
+    /// The store entries the connection has now. A locked store cannot say,
+    /// so what the connection is set up to use counts as held: an update is
+    /// refused before this, and a test refuses once it has to read one.
     fn held_entries(&self, old: &ConnectionProfile) -> Vec<String> {
         let own = old
             .value_refs
             .iter()
             .filter(|(field, value_ref)| is_own_entry(old, field, value_ref))
             .map(|(field, _)| field.as_str());
-        own.chain([SSH_SECRET_ENTRY, PROXY_SECRET_ENTRY])
-            .filter(|name| {
-                self.store
-                    .has_entry(&old.id.to_string(), name)
-                    .unwrap_or(false)
-            })
+        let id = old.id.to_string();
+        let held = |name: &str, expected: bool| self.store.has_entry(&id, name).unwrap_or(expected);
+        let hops = [
+            (SSH_SECRET_ENTRY, old.config.ssh_tunnel().is_some()),
+            (PROXY_SECRET_ENTRY, old.names_a_proxy()),
+        ];
+        own.filter(|name| held(name, true))
+            .chain(
+                hops.into_iter()
+                    .filter(|(name, expected)| held(name, *expected))
+                    .map(|(name, _)| name),
+            )
             .map(str::to_string)
             .collect()
     }
 
-    pub(super) async fn plan_update(
+    pub(in crate::operator::profile_admin) async fn plan_update(
         &self,
         features: ClientFeatures,
         old: &ConnectionProfile,

@@ -479,6 +479,10 @@ impl DaemonTransports {
     }
 
     fn load_proxy(&self, id: Uuid) -> Result<ProxyProfile, EgressFailure> {
+        // The unsaved proxy of a connection test has no row.
+        if let Some(proxy) = self.store.staged_proxy(id) {
+            return Ok(proxy);
+        }
         let Some(path) = self.profile_store_path.as_deref() else {
             return Err(EgressFailure::Unverifiable(
                 "this daemon has no profile database to read the proxy from".to_string(),

@@ -19,7 +19,7 @@ use secrecy::SecretString;
 
 use super::copy::SSH_SECRET_ENTRY;
 use super::{ChannelError, lock_or_recover};
-use crate::store::{SecretStoreHandle, StoreError, StoreSecretProvider};
+use crate::store::{SecretStoreHandle, StagedCredentials, StoreError, StoreSecretProvider};
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +49,11 @@ impl AuthWait {
         self.cancel();
     }
 
+    /// Ends once [`Self::close`] was called.
+    pub(super) async fn closed(&self) {
+        self.closing.cancelled().await;
+    }
+
     /// Runs `check`, dropping it as soon as the wait is cancelled or closed.
     /// The end wins over a check that answers at the same moment.
     async fn run<T>(&self, check: impl Future<Output = T>) -> Option<T> {
@@ -67,7 +72,8 @@ impl AuthWait {
 
 /// Connects one remote profile for an operator session. `requester` names the
 /// operator for the audit row of the profile's proxy or tunnel hop, and
-/// `driver_limit` is how long the driver has to connect over one.
+/// `driver_limit` is how long the driver has to connect over one. `staged`
+/// holds the values of a test, kept until the hop has read them.
 pub(super) async fn connect_profile(
     state: &ServerState,
     store: &SecretStoreHandle,
@@ -75,6 +81,7 @@ pub(super) async fn connect_profile(
     requester: &str,
     auth_wait: &AuthWait,
     driver_limit: Duration,
+    staged: Option<Arc<StagedCredentials>>,
 ) -> Result<OpenedConnection, ChannelError> {
     let driver = state.driver_registry.get(&profile.driver_id()).cloned();
     let Some(driver) = driver else {
@@ -129,6 +136,7 @@ pub(super) async fn connect_profile(
         ssh_secret,
         transport,
         requester,
+        staged,
     };
     if !names_a_hop {
         return open(request, None).await;
@@ -154,6 +162,7 @@ struct Opening {
     ssh_secret: Option<SecretString>,
     transport: Option<Arc<dyn EgressTransport>>,
     requester: String,
+    staged: Option<Arc<StagedCredentials>>,
 }
 
 /// Plans the hop and connects the driver over it. Dropping this ends the hop,
@@ -169,6 +178,7 @@ async fn open(
         ssh_secret,
         transport,
         requester,
+        staged,
     } = request;
 
     // The hop (an SSH session, a proxy's login, an SSM session) is opened here,
@@ -176,12 +186,16 @@ async fn open(
     // the daemon opens no listener of its own for it (C6).
     let cancel = CancelOnDrop(CancelToken::new());
     let token = cancel.0.clone();
-    let planning = tokio::task::spawn_blocking(move || match &transport {
-        Some(transport) => transport.plan_cancellable(&resolved, &requester, &token),
-        None => Ok(EgressPlan {
-            profile: resolved,
-            dialer: None,
-        }),
+    let planning = tokio::task::spawn_blocking(move || {
+        // A caller that gave up does not take them from a plan still running.
+        let _staged = staged;
+        match &transport {
+            Some(transport) => transport.plan_cancellable(&resolved, &requester, &token),
+            None => Ok(EgressPlan {
+                profile: resolved,
+                dialer: None,
+            }),
+        }
     });
     let planned = match hop_limit {
         Some(limit) => tokio::time::timeout(limit, planning).await.map_err(|_| {

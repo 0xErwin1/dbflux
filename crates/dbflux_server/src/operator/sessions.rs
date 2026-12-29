@@ -72,7 +72,76 @@ impl Drop for SessionInFlight {
     }
 }
 
+/// The place a running connection test holds among the sessions, so it has
+/// their caps, and ends with its connection and with the daemon. Dropping it
+/// gives the place back.
+pub(super) struct RunningTest {
+    sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<OperatorSession>>>>,
+    key: String,
+    pub(super) session: Arc<OperatorSession>,
+}
+
+impl Drop for RunningTest {
+    fn drop(&mut self) {
+        lock_or_recover(&self.sessions).remove(&self.key);
+    }
+}
+
+fn test_key(connection_id: u64, test_id: &str) -> String {
+    format!("profile-test/{connection_id}/{test_id}")
+}
+
+fn new_session(identity: ConnectionIdentity, profile_id: &str) -> Arc<OperatorSession> {
+    Arc::new(OperatorSession {
+        profile_id: profile_id.to_string(),
+        owner: identity.connection_id,
+        uid: identity.uid,
+        connection: tokio::sync::Mutex::new(None),
+        auth_wait: AuthWait::default(),
+        lease: std::sync::Mutex::new(None),
+        in_flight: AtomicUsize::new(0),
+        cursors: std::sync::Mutex::new(Default::default()),
+        challenges: std::sync::Mutex::new(Default::default()),
+    })
+}
+
 impl OperatorServer {
+    /// Admits a test named `test_id` by its connection.
+    pub(super) fn begin_test(
+        &self,
+        identity: ConnectionIdentity,
+        test_id: &str,
+    ) -> Result<RunningTest, ChannelError> {
+        let key = test_key(identity.connection_id, test_id);
+        let session = new_session(identity, "");
+        let mut sessions = lock_or_recover(&self.sessions);
+        if sessions.contains_key(&key) {
+            return Err(ChannelError::new(
+                error_code::INVALID_REQUEST,
+                format!("a test '{test_id}' is already running on this connection"),
+            ));
+        }
+        refuse_session_over_cap(&sessions, identity)?;
+        sessions.insert(key.clone(), Arc::clone(&session));
+        drop(sessions);
+        Ok(RunningTest {
+            sessions: Arc::clone(&self.sessions),
+            key,
+            session,
+        })
+    }
+
+    pub(super) fn cancel_test(
+        &self,
+        connection_id: u64,
+        test_id: &str,
+    ) -> Result<(), ChannelError> {
+        let session = self.session_of(connection_id, &test_key(connection_id, test_id))?;
+        // For good: a cancel may arrive before the test waits on anything.
+        session.auth_wait.close();
+        Ok(())
+    }
+
     pub(super) async fn open_session(
         &self,
         identity: ConnectionIdentity,
@@ -100,17 +169,7 @@ impl OperatorServer {
         refuse_unavailable_egress(&self.state, &profile, self.egress_mode)?;
 
         let session_id = Uuid::new_v4().to_string();
-        let session = Arc::new(OperatorSession {
-            profile_id: profile_id.to_string(),
-            owner: identity.connection_id,
-            uid: identity.uid,
-            connection: tokio::sync::Mutex::new(None),
-            auth_wait: AuthWait::default(),
-            lease: std::sync::Mutex::new(None),
-            in_flight: AtomicUsize::new(0),
-            cursors: std::sync::Mutex::new(Default::default()),
-            challenges: std::sync::Mutex::new(Default::default()),
-        });
+        let session = new_session(identity, profile_id);
         // The caps are checked and the session inserted under one lock, so
         // two opens racing for the last slot cannot both take it.
         let mut sessions = lock_or_recover(&self.sessions);
@@ -329,6 +388,7 @@ impl OperatorServer {
             &requester,
             &session.auth_wait,
             self.driver_connect_limit,
+            None,
         )
         .await?;
         *session
@@ -410,7 +470,7 @@ fn refuse_session_over_cap(
 
 /// A profile whose driver cannot verify TLS to its database is not served
 /// (C1'): the refusal names the driver.
-fn refuse_unavailable_egress(
+pub(super) fn refuse_unavailable_egress(
     state: &ServerState,
     profile: &ConnectionProfile,
     mode: DaemonEgressMode,
@@ -423,7 +483,7 @@ fn refuse_unavailable_egress(
 /// the daemon can hand its driver a stream for the hop: a listener on a local
 /// port is never opened (C6), and a direct connection would skip the hop the
 /// profile asked for.
-fn refuse_hop_egress(
+pub(super) fn refuse_hop_egress(
     state: &ServerState,
     profile: &ConnectionProfile,
     mode: DaemonEgressMode,
