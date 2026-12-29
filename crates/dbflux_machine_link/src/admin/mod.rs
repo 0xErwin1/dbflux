@@ -1,6 +1,6 @@
 //! Administering a connection that lives on a machine (11, 12): the requests
-//! that remove it, replace one of its stored credentials, read its settings or
-//! update them, the reading of the machine's answer into the states the dialogs show, and the checks that
+//! that remove it, replace one of its stored credentials, read its settings,
+//! update them or test them, the drivers it serves, the reading of the machine's answer into the states the dialogs show, and the checks that
 //! keep a value of the wrong shape from ever leaving this computer.
 //!
 //! The machine decides. Nothing here reads a rule about the connection from
@@ -10,7 +10,8 @@
 use dbflux_core::CarriedFileKind;
 use dbflux_ipc::daemon_socket::{
     ConfirmationChallenge, OperatorOp, OperatorReply, PendingApprovalSummary, ProfileImpact,
-    ProfileSettings, ProfileUpdate, SecretKind, SecretValue, StatementConfirmation, error_code,
+    ProfileSettings, ProfileUpdate, SecretKind, SecretValue, ServedDriver, StatementConfirmation,
+    error_code,
 };
 
 use crate::copy::CopiedAuthProfile;
@@ -61,6 +62,29 @@ pub fn update_op(update: ProfileUpdate) -> OperatorOp {
     OperatorOp::UpdateProfile {
         update: Box::new(update),
     }
+}
+
+/// The request that tests `settings`: of the stored connection
+/// `settings.profile.id` names when `stored`, of a new one otherwise. `test_id`
+/// is the caller's own name for it, for [`cancel_test_op`].
+pub fn test_op(test_id: &str, stored: bool, settings: ProfileUpdate) -> OperatorOp {
+    OperatorOp::TestProfile {
+        test_id: test_id.to_string(),
+        stored,
+        settings: Box::new(settings),
+    }
+}
+
+/// The request that ends a running test.
+pub fn cancel_test_op(test_id: &str) -> OperatorOp {
+    OperatorOp::CancelProfileTest {
+        test_id: test_id.to_string(),
+    }
+}
+
+/// The request that asks which drivers the machine serves.
+pub fn list_drivers_op() -> OperatorOp {
+    OperatorOp::ListDrivers
 }
 
 /// Why the machine did not do what was asked, or could not be asked.
@@ -275,6 +299,53 @@ pub fn read_update(reply: &OperatorReply) -> UpdateResult {
                 _ => None,
             },
         },
+    }
+}
+
+/// How a test ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestResult {
+    Succeeded {
+        rtt_ms: Option<u64>,
+    },
+    /// The auth profile `start_sso_login` takes needs a login first.
+    LoginRequired {
+        auth_profile: String,
+        message: String,
+    },
+    Failed {
+        refusal: AdminRefusal,
+        /// The server file the refusal is about, when it is about one.
+        file_kind: Option<CarriedFileKind>,
+    },
+}
+
+pub fn read_test(reply: &OperatorReply) -> TestResult {
+    match reply {
+        OperatorReply::ProfileTested { rtt_ms, .. } => TestResult::Succeeded { rtt_ms: *rtt_ms },
+        OperatorReply::LoginRequired {
+            auth_profile,
+            message,
+            ..
+        } => TestResult::LoginRequired {
+            auth_profile: auth_profile.clone(),
+            message: message.clone(),
+        },
+        other => TestResult::Failed {
+            refusal: AdminRefusal::from_reply(other),
+            file_kind: match other {
+                OperatorReply::Error { file_kind, .. } => *file_kind,
+                _ => None,
+            },
+        },
+    }
+}
+
+/// What the machine said to `list_drivers`.
+pub fn read_drivers(reply: &OperatorReply) -> Result<Vec<ServedDriver>, AdminRefusal> {
+    match reply {
+        OperatorReply::Drivers { drivers } => Ok(drivers.clone()),
+        other => Err(AdminRefusal::from_reply(other)),
     }
 }
 

@@ -374,10 +374,26 @@ fn starts_a_section(rest: &str) -> bool {
         .is_none_or(|line| line.starts_with('['))
 }
 
-/// Finds a profile of this user's AWS config that means the same as `spec`, or
-/// else appends one under `spec`'s name or the first free `name-N`, with its
-/// `[sso-session]` handled the same way. Blocks.
-pub fn place_sso_profile(spec: &SsoProfileSpec) -> Result<PlacedSsoProfile, String> {
+/// The name of the profile [`place_sso_profile`] would reuse for `spec`, or
+/// `None` when it would add one. Writes nothing. Blocks.
+pub fn find_sso_profile(spec: &SsoProfileSpec) -> Result<Option<String>, String> {
+    let path = written_config_path()?;
+    let _guard = aws_config_lock()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let existing = resolve_links(&path)
+        .and_then(|target| read_if_present(&target))
+        .map_err(|error| format!("the AWS config cannot be read: {error}"))?
+        .unwrap_or_default();
+    let credentials = read_credentials()?;
+    let headers = headers_of(&existing, &credentials);
+    Ok(match slot(&load_config()?, &existing, &headers, spec)? {
+        Slot::Reuse(name) => Some(name),
+        Slot::Free(_) => None,
+    })
+}
+
+fn written_config_path() -> Result<PathBuf, String> {
     let path = config_file_path();
     if std::env::var_os("AWS_CONFIG_FILE")
         .is_some_and(|other| !other.is_empty() && Path::new(&other) != path)
@@ -388,6 +404,46 @@ pub fn place_sso_profile(spec: &SsoProfileSpec) -> Result<PlacedSsoProfile, Stri
                 .to_string(),
         );
     }
+    Ok(path)
+}
+
+/// Where a copied profile goes.
+enum Slot {
+    /// A profile that already means the same.
+    Reuse(String),
+    /// The first name free for adding it.
+    Free(String),
+}
+
+fn slot(
+    sections: &ProfileSet,
+    existing: &str,
+    headers: &[Header<'_>],
+    spec: &SsoProfileSpec,
+) -> Result<Slot, String> {
+    let mut number = 1;
+    loop {
+        let candidate = numbered(&spec.name, number);
+        number += 1;
+        if sections.get_profile(&candidate).is_some()
+            && accepts(sections, existing, &candidate, spec)?
+        {
+            return Ok(Slot::Reuse(candidate));
+        }
+        if !headers
+            .iter()
+            .any(|header| header.names_profile(&candidate))
+        {
+            return Ok(Slot::Free(candidate));
+        }
+    }
+}
+
+/// Finds a profile of this user's AWS config that means the same as `spec`, or
+/// else appends one under `spec`'s name or the first free `name-N`, with its
+/// `[sso-session]` handled the same way. Blocks.
+pub fn place_sso_profile(spec: &SsoProfileSpec) -> Result<PlacedSsoProfile, String> {
+    let path = written_config_path()?;
     let unreadable = |error: io::Error| format!("the AWS config cannot be read: {error}");
 
     let (name, undo) = {
@@ -484,21 +540,9 @@ fn plan(existing: &str, spec: &SsoProfileSpec) -> Result<(String, Option<String>
     let credentials = read_credentials()?;
     let headers = headers_of(existing, &credentials);
 
-    let mut number = 1;
-    let name = loop {
-        let candidate = numbered(&spec.name, number);
-        number += 1;
-        if sections.get_profile(&candidate).is_some()
-            && accepts(&sections, existing, &candidate, spec)?
-        {
-            return Ok((candidate, None));
-        }
-        if !headers
-            .iter()
-            .any(|header| header.names_profile(&candidate))
-        {
-            break candidate;
-        }
+    let name = match slot(&sections, existing, &headers, spec)? {
+        Slot::Reuse(name) => return Ok((name, None)),
+        Slot::Free(name) => name,
     };
 
     let mut content = String::new();

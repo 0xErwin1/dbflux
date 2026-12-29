@@ -74,6 +74,13 @@ pub(super) struct FakeDatabase {
     pub(super) own_connects: AtomicUsize,
     /// Set to make a connection the driver opens on its own fail.
     pub(super) refuse_own_connects: bool,
+    /// Set to make that failure repeat the login it was given.
+    pub(super) refusals_echo_the_login: bool,
+    /// An auth profile whose connections the driver refuses to be served with.
+    pub(super) refused_auth_profile: Option<uuid::Uuid>,
+    /// Set to make a connection the driver opens on its own wait until this is
+    /// sent to or closed, for at most 30 seconds.
+    pub(super) own_connect_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     /// Set to make a connect over a stream wait for the far end to speak.
     pub(super) stall_connect: bool,
     /// The port of each profile the driver was asked to connect on its own.
@@ -120,6 +127,9 @@ impl FakeDatabase {
             own_logins: Mutex::new(Vec::new()),
             own_connects: AtomicUsize::new(0),
             refuse_own_connects: false,
+            refusals_echo_the_login: false,
+            refused_auth_profile: None,
+            own_connect_gate: None,
             stall_connect: false,
             own_ports: Mutex::new(Vec::new()),
             cancel_gate: None,
@@ -248,6 +258,11 @@ impl DbDriver for FakeDriver {
         profile: &ConnectionProfile,
         mode: dbflux_core::DaemonEgressMode,
     ) -> Option<String> {
+        if self.database.refused_auth_profile.is_some()
+            && profile.auth_profile_id == self.database.refused_auth_profile
+        {
+            return Some("this auth profile is not served".to_string());
+        }
         self.real.daemon_egress_refusal(profile, mode)
     }
 
@@ -303,10 +318,19 @@ impl DbDriver for FakeDriver {
         {
             ports.push(port);
         }
+        if let Some(gate) = &self.database.own_connect_gate
+            && let Ok(gate) = gate.lock()
+        {
+            // A timeout ends the wait as a release would.
+            gate.recv_timeout(Duration::from_secs(30)).ok();
+        }
         if self.database.refuse_own_connects {
-            return Err(DbError::connection_failed(
-                "the database said no".to_string(),
-            ));
+            let mut reason = "the database said no".to_string();
+            if self.database.refusals_echo_the_login {
+                let password = password.map(secrecy::ExposeSecret::expose_secret);
+                reason.push_str(&format!(" to {password:?}"));
+            }
+            return Err(DbError::connection_failed(reason));
         }
         Ok(Box::new(FakeConnection {
             database: Arc::clone(&self.database),
@@ -921,6 +945,7 @@ const FULL_CAPABILITIES: &[&str] = &[
     "login_required",
     "copy_managed_access",
     "profile_edit",
+    "connection_form",
 ];
 
 /// An operator server with one profile and the fake database behind it.

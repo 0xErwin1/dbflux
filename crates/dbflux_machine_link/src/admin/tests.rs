@@ -1,6 +1,6 @@
 use dbflux_ipc::daemon_socket::{
-    ConfirmationChallenge, OperatorOp, OperatorReply, PendingApprovalSummary, ProfileImpact,
-    SecretKind, StatementConfirmation,
+    ConfirmationChallenge, OperatorOp, OperatorReply, OperatorResponse, PendingApprovalSummary,
+    ProfileImpact, ProfileUpdate, SecretKind, StatementConfirmation,
 };
 
 use super::*;
@@ -290,7 +290,7 @@ fn a_value_of_the_wrong_shape_is_refused_here_and_named() {
 
 #[test]
 fn reading_and_updating_a_connection_are_asked_and_read() {
-    use dbflux_ipc::daemon_socket::{ProfileSettings, ProfileUpdate, StoredCredential};
+    use dbflux_ipc::daemon_socket::{ProfileSettings, StoredCredential};
 
     assert!(matches!(
         read_profile_op("p"),
@@ -357,4 +357,68 @@ fn reading_and_updating_a_connection_are_asked_and_read() {
             file_kind: Some(dbflux_core::CarriedFileKind::TlsRootCa),
         }
     );
+}
+
+#[test]
+fn the_connection_form_requests_name_what_they_ask_for() {
+    let update = ProfileUpdate {
+        profile: serde_json::json!({"id": "p"}),
+        ..ProfileUpdate::default()
+    };
+    assert!(matches!(
+        test_op("t-1", true, update),
+        OperatorOp::TestProfile { test_id, stored: true, settings }
+            if test_id == "t-1" && settings.profile["id"] == "p"
+    ));
+    assert!(matches!(
+        cancel_test_op("t-1"),
+        OperatorOp::CancelProfileTest { test_id } if test_id == "t-1"
+    ));
+    assert!(matches!(list_drivers_op(), OperatorOp::ListDrivers));
+}
+
+#[test]
+fn a_test_is_read_as_a_success_a_needed_login_or_a_refusal() {
+    assert_eq!(
+        read_test(&OperatorReply::ProfileTested {
+            test_id: "t".to_string(),
+            rtt_ms: Some(7),
+        }),
+        TestResult::Succeeded { rtt_ms: Some(7) }
+    );
+    assert_eq!(
+        read_test(&OperatorReply::LoginRequired {
+            code: "login_required".to_string(),
+            message: "sign in".to_string(),
+            auth_profile: "dev".to_string(),
+        }),
+        TestResult::LoginRequired {
+            auth_profile: "dev".to_string(),
+            message: "sign in".to_string(),
+        }
+    );
+    assert_eq!(
+        read_test(&OperatorResponse::error(1, "connect_failed", "the database said no").reply),
+        TestResult::Failed {
+            refusal: AdminRefusal::Other {
+                code: "connect_failed".to_string(),
+                message: "the database said no".to_string(),
+            },
+            file_kind: None,
+        }
+    );
+}
+
+#[test]
+fn the_drivers_of_a_machine_are_read_from_its_answer() {
+    assert!(matches!(
+        read_drivers(&OperatorReply::Drivers {
+            drivers: Vec::new()
+        }),
+        Ok(drivers) if drivers.is_empty()
+    ));
+    assert!(matches!(
+        read_drivers(&OperatorResponse::error(1, "not_supported", "no").reply),
+        Err(AdminRefusal::NotSupported)
+    ));
 }

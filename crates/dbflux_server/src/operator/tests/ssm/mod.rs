@@ -18,6 +18,7 @@ use super::tunnel_policy::{environment, mutations};
 
 mod fake_cli;
 mod teardown;
+mod testing;
 mod tls;
 
 const HOST: &str = "db.internal";

@@ -1433,6 +1433,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
 | `profile_edit` | `read_profile` and `update_profile`: [editing a connection](#editing-a-connection), and the `profile_updated` event. |
+| `connection_form` | `test_profile`, `cancel_profile_test` and `list_drivers`: [testing settings and listing drivers](#testing-settings-and-listing-drivers). |
 | `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
 | `copy_managed_access` | `copy_profile` takes a connection with [SSM managed access](#ssm-connections), with its auth profile. |
 | `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
@@ -1584,6 +1585,58 @@ The daemon holds the profile registry's write lock for the whole update. In this
 4. The connection's operator sessions and every agent's sessions on it are closed,
    and `profile_updated {profile_id}` is pushed to the connections that declared
    `profile_edit`. The reply, `profile_updated`, says how many sessions were closed.
+
+### Testing settings and listing drivers
+
+A client that declares `connection_form` can test the settings of the connection form
+before saving them, as Test connection does for a local connection, and ask which
+drivers the machine serves.
+
+`test_profile {test_id, stored, settings}` opens the connection and closes it.
+`settings` has the shape of the `update` of `update_profile`. With `stored: true`,
+`settings.profile.id` names a connection of the machine, and what was neither sent nor
+cleared is the stored one, as an update would keep it. With `stored: false` (the
+default) the connection is new, and the rules of `copy_profile` apply. The reply is
+`profile_tested {test_id, rtt_ms?}`; `rtt_ms` is how long opening took, and is absent
+for settings that connect through the pipeline (an auth profile, a value reference or
+an access method), for which the desktop shows no time either.
+
+A failure is answered as for a session: `error` with the code and the driver's own
+message (`connect_failed`, `secrets_locked`, `driver_unavailable`,
+`egress_unverifiable`, the refusals of a copy or an update), or `login_required` with
+the auth profile. A bastion host key the server does not know fails as it does for a
+session. A credential the driver repeats in its message is replaced by `***`, unless
+the same text also appears in the settings that are not secret (a password equal to the
+user name stays, since replacing it would tell what it is). A value shorter than four
+characters is replaced only where it is not part of a word.
+
+Nothing is written: no connection, proxy row, store entry, AWS config section or known
+host. The credentials the connection needs are kept in memory, apart from the store
+file, under a random one-off id for the length of the test. The `egress_hop` audit row
+of a proxy or tunnel names that id beside the connection's name. Temporary files,
+tunnels and SSM sessions end with the test. A cancel or a lost connection cannot
+interrupt a driver that is already connecting: a direct connection's carried TLS files
+stay until the driver returns (or until the next start, if the daemon stops), and the
+values of a tunnel can stay in memory until the blocking connect gives up.
+
+- A locked store refuses only a test that needs a stored credential.
+- A test writes no AWS config, so an AWS SSO auth profile is used when the server
+  already lists one with the same values. Otherwise the answer is `invalid_profile`:
+  saving the connection adds the profile.
+- Connection hooks do not run, as in every operator session.
+
+A running test counts as a session of its connection and uid, with the same caps, and
+runs beside other requests. `cancel_profile_test {test_id}` ends it (`session_not_found`
+when none is running) and is answered `profile_test_cancelled`; the test answers
+`connect_failed`. A driver that is already connecting over its own socket cannot be
+interrupted: its connection is closed when it arrives.
+
+Every test writes one audit row, `operator_test_profile`, with the uid, the connection
+(or the name of a new one) and the outcome, never a value.
+
+`list_drivers` answers `drivers`, one `{id, metadata}` for each driver the daemon
+serves in its [egress mode](#egress-mode). A driver that strict mode refuses is left
+out. Form definitions are not sent: the desktop uses its own.
 
 ### The driver tunnel
 
