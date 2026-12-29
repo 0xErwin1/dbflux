@@ -1706,7 +1706,7 @@ impl ConnectionManagerWindow {
         let state = self.app_state.read(cx);
         let has_tunnels = !state.ssh_tunnels().is_empty();
         let has_selected_tunnel = self.access.selected_ssh_tunnel_id.is_some();
-        let can_save_tunnel = self.access.selected_ssh_tunnel_id.is_none();
+        let can_save_tunnel = self.access.selected_ssh_tunnel_id.is_none() && !self.on_machine();
         SshNavState::new(
             self.access.ssh_enabled,
             has_tunnels,
@@ -1718,8 +1718,7 @@ impl ConnectionManagerWindow {
     }
 
     pub(super) fn proxy_nav_state(&self, cx: &Context<Self>) -> ProxyNavState {
-        let state = self.app_state.read(cx);
-        let has_proxies = !state.proxies().is_empty();
+        let has_proxies = !self.proxy_choices(cx).is_empty();
         let has_selected_proxy = self.access.selected_proxy_id.is_some();
         ProxyNavState::new(has_proxies, has_selected_proxy)
     }
@@ -1745,8 +1744,8 @@ impl ConnectionManagerWindow {
             .password_value_source_selector
             .read(cx)
             .is_literal(cx);
-        let can_save_password =
-            password_source_is_literal && self.app_state.read(cx).secret_store_available();
+        let can_save_password = password_source_is_literal
+            && (self.app_state.read(cx).secret_store_available() || self.on_machine());
 
         MainNavState {
             uses_file_form: self.uses_file_form(),
@@ -1805,6 +1804,8 @@ impl ConnectionManagerWindow {
         if next_focus == CopyTestError && self.test_status != TestStatus::Failed {
             next_focus = TestConnection;
         }
+
+        next_focus = self.redirect_left_out(next_focus, cx);
 
         if next_focus != self.form_focus {
             self.form_focus = next_focus;
@@ -2069,6 +2070,7 @@ impl ConnectionManagerWindow {
         ]
         .into_iter()
         .flatten()
+        .filter(|stop| !self.is_left_out(*stop))
         .collect();
 
         let Some(index) = row.iter().position(|stop| *stop == self.form_focus) else {
@@ -2104,10 +2106,38 @@ impl ConnectionManagerWindow {
         }
     }
 
+    /// Moves the cursor with `step`, past the stops with no control.
+    fn step_focus(
+        &mut self,
+        step: impl Fn(&mut Self, &mut Context<Self>) -> FormFocus,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.form_focus;
+        // Longer than any run of left out stops.
+        for _ in 0..32 {
+            let before = self.form_focus;
+            let next = step(self, cx);
+            self.form_focus = self.redirect_left_out(next, cx);
+            if !self.is_left_out(self.form_focus) {
+                return;
+            }
+            if self.form_focus == before {
+                break;
+            }
+        }
+        self.form_focus = origin;
+    }
+
     pub(super) fn focus_down(&mut self, cx: &mut Context<Self>) {
         self.leave_footer_side_stop();
+        self.step_focus(Self::stop_below, cx);
+        self.normalize_focus_for_state(cx);
+        self.scroll_to_focused();
+        cx.notify();
+    }
 
-        self.form_focus = match self.active_tab {
+    fn stop_below(&mut self, cx: &mut Context<Self>) -> FormFocus {
+        match self.active_tab {
             ActiveTab::Main => self.form_focus.down_main(self.main_nav_state(cx)),
             ActiveTab::Access => self.form_focus.down_access(
                 self.access.access_tab_mode,
@@ -2119,16 +2149,19 @@ impl ConnectionManagerWindow {
                 .down_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(true, cx),
             ActiveTab::Diagnostics => self.step_diagnostics_stop(true),
-        };
+        }
+    }
+
+    fn focus_up(&mut self, cx: &mut Context<Self>) {
+        self.leave_footer_side_stop();
+        self.step_focus(Self::stop_above, cx);
         self.normalize_focus_for_state(cx);
         self.scroll_to_focused();
         cx.notify();
     }
 
-    fn focus_up(&mut self, cx: &mut Context<Self>) {
-        self.leave_footer_side_stop();
-
-        self.form_focus = match self.active_tab {
+    fn stop_above(&mut self, cx: &mut Context<Self>) -> FormFocus {
+        match self.active_tab {
             ActiveTab::Main => self.form_focus.up_main(self.main_nav_state(cx)),
             ActiveTab::Access => self.form_focus.up_access(
                 self.access.access_tab_mode,
@@ -2140,10 +2173,7 @@ impl ConnectionManagerWindow {
                 .up_settings(self.settings_driver_field_count()),
             ActiveTab::Mcp => self.step_mcp_stop(false, cx),
             ActiveTab::Diagnostics => self.step_diagnostics_stop(false),
-        };
-        self.normalize_focus_for_state(cx);
-        self.scroll_to_focused();
-        cx.notify();
+        }
     }
 
     /// Index of the chip under the environment row's roving cursor: the one
@@ -2162,7 +2192,14 @@ impl ConnectionManagerWindow {
             return;
         }
 
-        self.form_focus = match self.active_tab {
+        self.step_focus(Self::stop_left, cx);
+        self.normalize_focus_for_state(cx);
+        self.scroll_to_focused();
+        cx.notify();
+    }
+
+    fn stop_left(&mut self, cx: &mut Context<Self>) -> FormFocus {
+        let next = match self.active_tab {
             ActiveTab::Main => self.form_focus.left_main(self.main_nav_state(cx)),
             ActiveTab::Access => self.form_focus.left_access(
                 self.access.access_tab_mode,
@@ -2177,15 +2214,12 @@ impl ConnectionManagerWindow {
         if self.active_tab == ActiveTab::Access
             && (self.access.access_tab_mode == AccessTabMode::ManagedSsm
                 || self.access.access_tab_mode == AccessTabMode::Direct)
-            && self.form_focus == FormFocus::SsmAuthLogin
+            && next == FormFocus::SsmAuthLogin
             && !self.ssm_auth_login_enabled(cx)
         {
-            self.form_focus = FormFocus::SsmAuthManage;
+            return FormFocus::SsmAuthManage;
         }
-
-        self.normalize_focus_for_state(cx);
-        self.scroll_to_focused();
-        cx.notify();
+        next
     }
 
     fn focus_right(&mut self, cx: &mut Context<Self>) {
@@ -2193,7 +2227,14 @@ impl ConnectionManagerWindow {
             return;
         }
 
-        self.form_focus = match self.active_tab {
+        self.step_focus(Self::stop_right, cx);
+        self.normalize_focus_for_state(cx);
+        self.scroll_to_focused();
+        cx.notify();
+    }
+
+    fn stop_right(&mut self, cx: &mut Context<Self>) -> FormFocus {
+        let next = match self.active_tab {
             ActiveTab::Main => self.form_focus.right_main(self.main_nav_state(cx)),
             ActiveTab::Access => self.form_focus.right_access(
                 self.access.access_tab_mode,
@@ -2208,27 +2249,32 @@ impl ConnectionManagerWindow {
         if self.active_tab == ActiveTab::Access
             && (self.access.access_tab_mode == AccessTabMode::ManagedSsm
                 || self.access.access_tab_mode == AccessTabMode::Direct)
-            && self.form_focus == FormFocus::SsmAuthLogin
+            && next == FormFocus::SsmAuthLogin
             && !self.ssm_auth_login_enabled(cx)
         {
-            self.form_focus = FormFocus::SsmAuthRefresh;
+            return FormFocus::SsmAuthRefresh;
         }
-
-        self.normalize_focus_for_state(cx);
-        self.scroll_to_focused();
-        cx.notify();
+        next
     }
 
     fn next_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.enter_tab(next_active_tab(self.active_tab, has_access_tab), cx);
+        let mut tab = next_active_tab(self.active_tab, has_access_tab);
+        while self.tab_is_left_out(tab) {
+            tab = next_active_tab(tab, has_access_tab);
+        }
+        self.enter_tab(tab, cx);
     }
 
     fn prev_tab(&mut self, cx: &mut Context<Self>) {
         let has_access_tab = !self.uses_file_form();
 
-        self.enter_tab(prev_active_tab(self.active_tab, has_access_tab), cx);
+        let mut tab = prev_active_tab(self.active_tab, has_access_tab);
+        while self.tab_is_left_out(tab) {
+            tab = prev_active_tab(tab, has_access_tab);
+        }
+        self.enter_tab(tab, cx);
     }
 
     /// A click on a tab trigger leaves edit mode first, even on the active
@@ -2504,13 +2550,13 @@ impl ConnectionManagerWindow {
                     .password_value_source_selector
                     .read(cx)
                     .is_literal(cx)
-                    && self.app_state.read(cx).secret_store_available()
+                    && (self.app_state.read(cx).secret_store_available() || self.on_machine())
                 {
                     self.form.form_save_password = !self.form.form_save_password;
                 }
             }
             FormFocus::ProxySelector => {
-                let proxies = self.app_state.read(cx).proxies().to_vec();
+                let proxies = self.proxy_choices(cx);
                 let proxy_items: Vec<DropdownItem> = proxies
                     .iter()
                     .map(|p| {

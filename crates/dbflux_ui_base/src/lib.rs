@@ -22,6 +22,7 @@ pub mod interface_size;
 pub mod keyboard_coverage;
 pub mod keymap;
 pub mod machine_approvals;
+pub mod machine_text;
 pub mod modals;
 pub mod notifications;
 pub mod object_tree;
@@ -56,9 +57,9 @@ mod style_guardrails;
 #[cfg(feature = "mcp")]
 pub use app_state_entity::McpRuntimeEventRaised;
 pub use app_state_entity::{
-    AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, OpenAuditRequested,
-    OpenDiagnosticsRequested, SaveTargetOutcome, SaveTargetProvider, SaveTargetRequest,
-    UserErrorReported, drain_hook_load_diagnostics,
+    AppStateChanged, AppStateEntity, AppStateGlobal, AuthProfileCreated, MachineProfilesChanged,
+    MachineSignInRequested, OpenAuditRequested, OpenDiagnosticsRequested, SaveTargetOutcome,
+    SaveTargetProvider, SaveTargetRequest, UserErrorReported, drain_hook_load_diagnostics,
 };
 pub use async_ext::AsyncUpdateResultExt;
 pub use dashboard_manager::{

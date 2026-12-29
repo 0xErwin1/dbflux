@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **Connections of a linked machine** — A linked machine now offers **New Connection**, and its connections offer **Edit** and **Rename**. They use the same window as a local connection, including **Test connection**, which runs on the machine. Stored passwords and keys are never sent back: leave a field empty to keep it. What a machine does not support is left out of the window. See `docs/HEADLESS_SERVER.md`
 * **Headless server: editing connections** — The server can now return the settings of one of its connections and update or rename it, without ever sending a stored credential back. It can also test a connection's settings before they are saved, writing nothing, and list the drivers it serves. The desktop screens for it are not in place yet. See `docs/HEADLESS_SERVER.md`.
 * **Error toast timeout** — A new setting in **Settings > General > Notifications** closes error toasts after 8, 15 or 30 seconds, including those with buttons such as **Copy**. It is off by default, so errors stay until you dismiss them. See `docs/SETTINGS.md`.
 * **AWS SSO sign-in for a linked machine** — Opening a machine's connection that needs an AWS SSO login now shows the same sign-in dialog as a local connection, naming the machine, and opens the connection once you approve it. The token stays on the server and gives access to every account and role you have. The server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.

@@ -1,3 +1,4 @@
+use crate::machines::RemoteEditing;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -401,7 +402,7 @@ fn a_click_resolves_its_row_against_the_tree_that_is_installed(cx: &mut TestAppC
 }
 
 fn remote_profile_actions(connected: bool, failed: bool) -> Vec<&'static str> {
-    Sidebar::remote_profile_menu(connected, failed, false)
+    Sidebar::remote_profile_menu(connected, failed, false, RemoteEditing::None)
         .into_iter()
         .filter(|item| !item.is_separator)
         .map(|item| match item.action {
@@ -430,7 +431,7 @@ fn a_machines_profile_menu_offers_what_the_desktop_does_with_it_and_nothing_that
 #[test]
 fn a_machine_that_administers_its_connections_adds_replace_and_remove_to_the_menu() {
     for connected in [false, true] {
-        let items = Sidebar::remote_profile_menu(connected, false, true);
+        let items = Sidebar::remote_profile_menu(connected, false, true, RemoteEditing::None);
         let tail: Vec<(String, bool)> = items
             .iter()
             .filter(|item| !item.is_separator)
@@ -459,7 +460,7 @@ fn a_machine_that_administers_its_connections_adds_replace_and_remove_to_the_men
     }
     for connected in [false, true] {
         assert!(
-            !Sidebar::remote_profile_menu(connected, false, false)
+            !Sidebar::remote_profile_menu(connected, false, false, RemoteEditing::None)
                 .iter()
                 .any(|item| matches!(
                     item.action,

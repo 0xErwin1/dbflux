@@ -207,6 +207,9 @@ impl ConnectionManagerWindow {
     /// Validates and builds the profile like Test connection does, switches to
     /// the Diagnostics tab and runs the diagnostic. Ignored while one runs.
     pub(super) fn start_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_machine() {
+            return;
+        }
         if self.diagnostics.is_running() {
             return;
         }

@@ -145,7 +145,9 @@ impl ConnectionManagerWindow {
         tested: Option<&SshTunnelConfig>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.access.ssh_enabled || !is_ssh_host_key_refusal(error) {
+        // A machine's tunnel is opened by the machine: its refusal is only
+        // shown.
+        if self.on_machine() || !self.access.ssh_enabled || !is_ssh_host_key_refusal(error) {
             return false;
         }
 
@@ -214,6 +216,9 @@ impl ConnectionManagerWindow {
     /// re-test after a trust, which runs from a task completion where no
     /// window handle is at hand.
     pub(super) fn start_ssh_test(&mut self, cx: &mut Context<Self>) {
+        if self.on_machine() {
+            return;
+        }
         if !self.access.ssh_enabled {
             return;
         }

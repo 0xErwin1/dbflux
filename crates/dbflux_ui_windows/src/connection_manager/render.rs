@@ -154,23 +154,30 @@ impl ConnectionManagerWindow {
             password_input = password_input.suffix(toggle);
         }
 
+        let shows_source = self.shows_value_source(&self.form.password_value_source_selector, cx);
         let controls = layout::inline_controls()
-            .child(
-                layout::cursor_ring(
-                    selector_focused,
-                    div()
-                        .w(ConnectionFormMetrics::SOURCE_SELECT_WIDTH)
-                        .child(self.form.password_value_source_selector.clone()),
-                    cx,
+            .when(shows_source, |row| {
+                row.child(
+                    layout::cursor_ring(
+                        selector_focused,
+                        div()
+                            .w(ConnectionFormMetrics::SOURCE_SELECT_WIDTH)
+                            .child(self.form.password_value_source_selector.clone()),
+                        cx,
+                    )
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.enter_edit_mode_for_field(
+                                FormFocus::PasswordValueSource,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
                 )
-                .flex_shrink_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.enter_edit_mode_for_field(FormFocus::PasswordValueSource, window, cx);
-                    }),
-                ),
-            )
+            })
             .child(
                 layout::field_frame(password_focused, None, true, password_input, cx)
                     .on_mouse_down(
@@ -254,11 +261,11 @@ impl ConnectionManagerWindow {
         let driver_name = driver.display_name().to_string();
         let validation_errors = self.validation_errors.clone();
         let is_editing = self.editing_profile_id.is_some();
-        let title = if is_editing {
+        let title = self.titled(if is_editing {
             crate::labels::connection_manager_window_title_edit(&driver_name)
         } else {
             crate::labels::connection_manager_window_title_new(&driver_name)
-        };
+        });
 
         let show_focus = self.edit_state == EditState::Navigating;
         let focus = self.form_focus;
@@ -339,32 +346,40 @@ impl ConnectionManagerWindow {
                     .gap(FormMetrics::INLINE_GAP)
                     .h(crate::tokens::SettingsMetrics::FOOTER_HEIGHT)
                     .px(crate::tokens::SettingsMetrics::FOOTER_PADDING_X)
-                    .child(
-                        Button::new(
-                            "test-connection",
-                            dbflux_i18n::t!("connection_manager.action.test_connection"),
+                    .when(self.offers_test(), |footer| {
+                        footer.child(
+                            Button::new(
+                                "test-connection",
+                                dbflux_i18n::t!("connection_manager.action.test_connection"),
+                            )
+                            .secondary()
+                            .icon(AppIcon::Plug)
+                            .focused(test_focused)
+                            .disabled(self.test_status == TestStatus::Testing)
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.test_connection(window, cx);
+                                },
+                            )),
                         )
-                        .secondary()
-                        .icon(AppIcon::Plug)
-                        .focused(test_focused)
-                        .disabled(self.test_status == TestStatus::Testing)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.test_connection(window, cx);
-                        })),
-                    )
-                    .child(
-                        Button::new(
-                            "conn-diagnose",
-                            dbflux_i18n::t!("connection_diagnostics.action.diagnose"),
+                    })
+                    .when(!self.on_machine(), |footer| {
+                        footer.child(
+                            Button::new(
+                                "conn-diagnose",
+                                dbflux_i18n::t!("connection_diagnostics.action.diagnose"),
+                            )
+                            .secondary()
+                            .icon(AppIcon::Activity)
+                            .focused(diagnose_focused)
+                            .disabled(self.diagnostics.is_running())
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.start_diagnostics(window, cx);
+                                },
+                            )),
                         )
-                        .secondary()
-                        .icon(AppIcon::Activity)
-                        .focused(diagnose_focused)
-                        .disabled(self.diagnostics.is_running())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_diagnostics(window, cx);
-                        })),
-                    )
+                    })
                     .child(div().flex_1())
                     .child(
                         Button::new(
@@ -681,21 +696,22 @@ impl ConnectionManagerWindow {
                         )
                     });
 
-                    let control = layout::inline_controls()
-                        .child(
-                            self.cm_control_frame(
-                                selector_focused,
-                                Some(selector_focus),
-                                field_enabled,
-                                Some(ConnectionFormMetrics::SOURCE_SELECT_WIDTH),
-                                false,
-                                selector,
-                                cx,
-                            )
-                            .when(!field_enabled, |frame| {
-                                frame.opacity(dbflux_components::tokens::Fields::DISABLED_OPACITY)
-                            }),
+                    let selector_frame = self.shows_value_source(&selector, cx).then(|| {
+                        self.cm_control_frame(
+                            selector_focused,
+                            Some(selector_focus),
+                            field_enabled,
+                            Some(ConnectionFormMetrics::SOURCE_SELECT_WIDTH),
+                            false,
+                            selector,
+                            cx,
                         )
+                        .when(!field_enabled, |frame| {
+                            frame.opacity(dbflux_components::tokens::Fields::DISABLED_OPACITY)
+                        })
+                    });
+                    let control = layout::inline_controls()
+                        .children(selector_frame)
                         .child(
                             self.cm_control_frame(
                                 input_focused,
@@ -1190,8 +1206,9 @@ impl ConnectionManagerWindow {
         let input_focused = show_focus && self.form_focus == FormFocus::Host;
         let port_focused = show_focus && self.form_focus == FormFocus::Port;
 
-        let control = layout::inline_controls()
-            .child(
+        let selector_frame = self
+            .shows_value_source(&self.form.host_value_source_selector, cx)
+            .then(|| {
                 self.cm_control_frame(
                     selector_focused,
                     Some(FormFocus::HostValueSource),
@@ -1203,8 +1220,10 @@ impl ConnectionManagerWindow {
                 )
                 .when(!primary_enabled, |frame| {
                     frame.opacity(dbflux_components::tokens::Fields::DISABLED_OPACITY)
-                }),
-            )
+                })
+            });
+        let control = layout::inline_controls()
+            .children(selector_frame)
             .child(
                 self.cm_control_frame(
                     input_focused,
@@ -1349,12 +1368,9 @@ impl Render for ConnectionManagerWindow {
 
         if let Some(proxy_id) = self.pending.proxy_selection.take() {
             let proxy = self
-                .app_state
-                .read(cx)
-                .proxies()
-                .iter()
-                .find(|p| p.id == proxy_id)
-                .cloned();
+                .proxy_choices(cx)
+                .into_iter()
+                .find(|p| p.id == proxy_id);
             if let Some(proxy) = proxy {
                 self.apply_proxy(&proxy, cx);
             }
@@ -1409,11 +1425,12 @@ impl Render for ConnectionManagerWindow {
             state.set_masked(!show_ssh_password, window, cx);
         });
 
-        let csd_title_bar = platform::render_csd_title_bar(
-            window,
-            cx,
-            &dbflux_i18n::t!("connection_manager.window_title"),
-        );
+        let window_title = dbflux_i18n::t!("connection_manager.window_title");
+        let window_title = match self.machine_name() {
+            Some(machine) => format!("{window_title} — {machine}"),
+            None => window_title,
+        };
+        let csd_title_bar = platform::render_csd_title_bar(window, cx, &window_title);
 
         let desk = ChromeColors::desk(cx.theme());
         let has_title_row = csd_title_bar.is_some();

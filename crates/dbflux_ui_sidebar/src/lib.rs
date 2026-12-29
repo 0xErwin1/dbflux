@@ -216,6 +216,11 @@ pub enum SidebarEvent {
     RequestCopyToMachine {
         profile_id: Uuid,
     },
+    /// Request to open the connection window for a new connection of a linked
+    /// machine.
+    RequestNewConnectionOnMachine {
+        machine_id: String,
+    },
     /// Request to open the replace-secret dialog of a connection that lives on
     /// a linked machine (12).
     RequestReplaceRemoteSecret {
@@ -1822,6 +1827,10 @@ impl Sidebar {
             .iter()
             .find(|profile| profile.id == profile_id)
             .map(|profile| profile.name.clone())
+            .or_else(|| {
+                let remote = app_state.read(cx).remote_profile(profile_id)?;
+                Some(remote.summary.name.clone())
+            })
             .unwrap_or_else(|| dbflux_i18n::t!("sidebar.status.profile_fallback_name"));
 
         let app_state_for_action = app_state.clone();

@@ -22,6 +22,10 @@ dbflux_storage.workspace = true
 dbflux_portability.workspace = true
 dbflux_ssh.workspace = true
 dbflux_i18n.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link" }
+dbflux_ipc.workspace = true
+dbflux_driver_remote.workspace = true
+futures = "0.3"
 dbflux_mcp = { workspace = true, optional = true }
 dbflux_policy = { workspace = true, optional = true }
 uuid.workspace = true
@@ -38,6 +42,10 @@ dbflux_components = { workspace = true, features = ["test-support"] }
 dbflux_ui_base = { workspace = true, features = ["test-support"] }
 dbflux_sync_client = { workspace = true, features = ["test-support"] }
 dbflux_sync_protocol.workspace = true
+dbflux_machine_link = { path = "../dbflux_machine_link", features = ["test-support"] }
+tempfile = "3"
+serde_json.workspace = true
+async-trait.workspace = true
 
 [features]
 telemetry = ["dbflux_app/telemetry"]

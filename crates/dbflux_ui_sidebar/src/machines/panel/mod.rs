@@ -15,7 +15,7 @@ use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_ipc::daemon_socket::OperatorEvent;
 use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkEvent, LinkState, LinksError, MachineRecord};
-use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity};
+use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity, MachineProfilesChanged};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
@@ -130,6 +130,12 @@ impl MachinesPanel {
             #[cfg(test)]
             test_rows: None,
         };
+        if let Some(app_state) = &panel.app_state {
+            cx.subscribe(app_state, |this, _, event: &MachineProfilesChanged, cx| {
+                this.reload_listing(&event.machine_id, cx);
+            })
+            .detach();
+        }
         panel.refresh(cx);
         panel
     }
@@ -178,15 +184,12 @@ impl MachinesPanel {
         if self.test_rows.is_some() {
             return true;
         }
+        self.advertises(machine_id, OperatorCapability::ProfileAdmin)
+    }
+
+    pub(crate) fn advertises(&self, machine_id: &str, capability: OperatorCapability) -> bool {
         self.host()
-            .and_then(|host| host.link_state(machine_id))
-            .is_some_and(|state| {
-                matches!(
-                    state,
-                    LinkState::Connected { capabilities, .. }
-                        if capabilities.contains(&OperatorCapability::ProfileAdmin)
-                )
-            })
+            .is_some_and(|host| host.advertises(machine_id, capability))
     }
 
     /// Whether any machine is linked, enrolled or not.
@@ -439,7 +442,11 @@ impl MachinesPanel {
                 let updated = match event {
                     LinkEvent::Resync => this.update(cx, |this, cx| this.link_connected(&id, cx)),
                     LinkEvent::Frame(frame)
-                        if matches!(frame.event, OperatorEvent::ProfileRemoved { .. }) =>
+                        if matches!(
+                            frame.event,
+                            OperatorEvent::ProfileRemoved { .. }
+                                | OperatorEvent::ProfileUpdated { .. }
+                        ) =>
                     {
                         this.update(cx, |this, cx| this.reload_listing(&id, cx))
                     }

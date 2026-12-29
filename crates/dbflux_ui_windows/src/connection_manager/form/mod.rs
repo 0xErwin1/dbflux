@@ -128,7 +128,7 @@ impl ConnectionManagerWindow {
                     }
 
                     let field_enabled = self.is_field_enabled(field);
-                    if !field_enabled {
+                    if !field_enabled || self.is_stored(&field.id) {
                         continue;
                     }
 
@@ -235,7 +235,9 @@ impl ConnectionManagerWindow {
         // longer resolves to any entry in the current reflected+stored union,
         // block the connect with a user-facing message. When the stored profile
         // is present but marked dangling, tailor the message to the origin.
-        if let Some(auth_profile_id) = self.auth_profile.selected_auth_profile_id {
+        if let Some(auth_profile_id) = self.auth_profile.selected_auth_profile_id
+            && self.machine_auth_profile() != Some(auth_profile_id)
+        {
             let bound_profile = self
                 .app_state
                 .read(cx)
@@ -272,7 +274,9 @@ impl ConnectionManagerWindow {
         // A custom environment the catalog no longer has (deleted while this
         // form was open) must not be saved onto the profile: the row the id
         // points at is gone.
+        // One the machine has and this computer does not is kept.
         if let Some(custom_environment_id) = self.form.custom_environment_id
+            && self.machine_environment() != Some(custom_environment_id)
             && self
                 .app_state
                 .read(cx)
@@ -585,6 +589,12 @@ impl ConnectionManagerWindow {
             return;
         };
 
+        if self.on_machine() {
+            self.push_save_warnings(&profile, cx);
+            self.save_on_machine(profile, window, cx);
+            return;
+        }
+
         let saved_profile_id = profile.id;
 
         let mut password = self.form.input_password.read(cx).value().to_string();
@@ -621,26 +631,7 @@ impl ConnectionManagerWindow {
             self.access.ssh_auth_method
         );
 
-        if self.settings_tab.conn_override_refresh_interval
-            && profile
-                .settings_overrides
-                .as_ref()
-                .is_none_or(|ov| ov.refresh_interval_secs.is_none())
-        {
-            Toast::warning(dbflux_i18n::t!("form.warning.refresh_interval_invalid"))
-                .meta_right(now_hms())
-                .push(cx);
-        }
-
-        if let Some(ref conn_settings) = profile.connection_settings
-            && let Some(driver) = &self.form.selected_driver
-            && let Some(schema) = driver.settings_schema()
-        {
-            let warnings = form_renderer::validate_values(&schema, conn_settings);
-            for warning in warnings {
-                Toast::warning(warning).meta_right(now_hms()).push(cx);
-            }
-        }
+        self.push_save_warnings(&profile, cx);
 
         let stored_password = self.form.stored_password;
         let stored_ssh_secret = self.form.stored_ssh_secret;
@@ -781,6 +772,30 @@ impl ConnectionManagerWindow {
         }
     }
 
+    /// What a save warns about without refusing it.
+    fn push_save_warnings(&self, profile: &ConnectionProfile, cx: &mut Context<Self>) {
+        if self.settings_tab.conn_override_refresh_interval
+            && profile
+                .settings_overrides
+                .as_ref()
+                .is_none_or(|ov| ov.refresh_interval_secs.is_none())
+        {
+            Toast::warning(dbflux_i18n::t!("form.warning.refresh_interval_invalid"))
+                .meta_right(now_hms())
+                .push(cx);
+        }
+
+        if let Some(ref conn_settings) = profile.connection_settings
+            && let Some(driver) = &self.form.selected_driver
+            && let Some(schema) = driver.settings_schema()
+        {
+            let warnings = form_renderer::validate_values(&schema, conn_settings);
+            for warning in warnings {
+                Toast::warning(warning).meta_right(now_hms()).push(cx);
+            }
+        }
+    }
+
     /// Waits for the row write of the profile just saved. The window stays as
     /// the user left it until the write lands.
     fn finish_profile_save_when_written(
@@ -874,6 +889,11 @@ impl ConnectionManagerWindow {
             cx.notify();
             return;
         };
+
+        if self.on_machine() {
+            self.test_on_machine(profile, window, cx);
+            return;
+        }
 
         let profile_name = profile.name.clone();
         let app_state = self.app_state.clone();
@@ -1121,15 +1141,15 @@ impl ConnectionManagerWindow {
 /// What the foreground catch site needs to present a finished test: the
 /// merged result for the inline form, plus the probe and cleanup outcomes kept
 /// apart so each is reported by the one place that owns it.
-struct TestSettlement {
-    profile_name: String,
-    result: Result<TestConnectionOrchestrationResult, String>,
-    probe_failure: Option<String>,
-    hook_failure: Option<String>,
-    cleanup_failure: Option<String>,
+pub(super) struct TestSettlement {
+    pub(super) profile_name: String,
+    pub(super) result: Result<TestConnectionOrchestrationResult, String>,
+    pub(super) probe_failure: Option<String>,
+    pub(super) hook_failure: Option<String>,
+    pub(super) cleanup_failure: Option<String>,
     /// The inline or saved SSH tunnel the test dialled, so a host-key refusal
     /// is routed only while the form still names it.
-    ssh_target: Option<SshTunnelConfig>,
+    pub(super) ssh_target: Option<SshTunnelConfig>,
 }
 
 impl TestSettlement {
@@ -1165,7 +1185,7 @@ impl ConnectionManagerWindow {
     /// and aborting hook failures are reported here once and shown inline; a
     /// hook's own task row is not a user-facing report, and the hook runner
     /// does not report.
-    fn apply_test_settlement(
+    pub(super) fn apply_test_settlement(
         &mut self,
         settlement: TestSettlement,
         cancelled: bool,
@@ -1305,9 +1325,9 @@ impl Drop for TestConnectionProbeResource {
     }
 }
 
-struct TestConnectionOrchestrationResult {
-    test_result: dbflux_core::TestConnectionResult,
-    warnings: Vec<String>,
+pub(super) struct TestConnectionOrchestrationResult {
+    pub(super) test_result: dbflux_core::TestConnectionResult,
+    pub(super) warnings: Vec<String>,
 }
 
 /// Why the probe half of a connection test failed; each kind is reported

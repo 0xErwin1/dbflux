@@ -295,6 +295,23 @@ pub struct AuthProfileCreated {
     pub profile_id: Uuid,
 }
 
+/// Emitted when the connections a linked machine keeps were changed from here,
+/// so its list is read again.
+#[derive(Clone)]
+pub struct MachineProfilesChanged {
+    pub machine_id: String,
+}
+
+/// Emitted when a machine asks for a login outside a connect: the workspace
+/// shows its sign-in dialog and follows `watcher`.
+#[derive(Clone)]
+pub struct MachineSignInRequested {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    pub machine_name: String,
+    pub watcher: dbflux_core::StateWatcher,
+}
+
 /// Emitted when an MCP runtime event occurs.
 #[cfg(feature = "mcp")]
 #[derive(Clone)]
@@ -713,6 +730,8 @@ impl std::ops::DerefMut for AppStateEntity {
 
 impl EventEmitter<AppStateChanged> for AppStateEntity {}
 impl EventEmitter<AuthProfileCreated> for AppStateEntity {}
+impl EventEmitter<MachineProfilesChanged> for AppStateEntity {}
+impl EventEmitter<MachineSignInRequested> for AppStateEntity {}
 impl EventEmitter<ObjectTreeEvent> for AppStateEntity {}
 impl EventEmitter<UserErrorReported> for AppStateEntity {}
 impl EventEmitter<OpenAuditRequested> for AppStateEntity {}

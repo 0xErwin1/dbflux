@@ -139,66 +139,70 @@ impl ConnectionManagerWindow {
                                                 }),
                                             ),
                                         )
-                                        .child(
-                                            self.render_focus_shell(
-                                                show_focus
-                                                    && self.form_focus == FormFocus::SsmAuthLogin,
-                                                ring_color,
-                                                Button::new(
-                                                    "auth-login-selected",
-                                                    dbflux_i18n::t!("access.login"),
+                                        .when(!self.on_machine(), |row| {
+                                            row.child(
+                                                self.render_focus_shell(
+                                                    show_focus
+                                                        && self.form_focus
+                                                            == FormFocus::SsmAuthLogin,
+                                                    ring_color,
+                                                    Button::new(
+                                                        "auth-login-selected",
+                                                        dbflux_i18n::t!("access.login"),
+                                                    )
+                                                    .ghost()
+                                                    .disabled(!login_enabled)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.login_selected_auth_profile(cx);
+                                                    })),
+                                                    cx,
                                                 )
-                                                .ghost()
-                                                .disabled(!login_enabled)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.login_selected_auth_profile(cx);
-                                                })),
-                                                cx,
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.enter_edit_mode_for_field(
+                                                            FormFocus::SsmAuthLogin,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
                                             )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.enter_edit_mode_for_field(
-                                                        FormFocus::SsmAuthLogin,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            self.render_focus_shell(
-                                                show_focus
-                                                    && self.form_focus == FormFocus::SsmAuthRefresh,
-                                                ring_color,
-                                                Button::new(
-                                                    "auth-refresh-session",
-                                                    dbflux_i18n::t!("access.refresh"),
+                                            .child(
+                                                self.render_focus_shell(
+                                                    show_focus
+                                                        && self.form_focus
+                                                            == FormFocus::SsmAuthRefresh,
+                                                    ring_color,
+                                                    Button::new(
+                                                        "auth-refresh-session",
+                                                        dbflux_i18n::t!("access.refresh"),
+                                                    )
+                                                    .ghost()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_auth_profile_statuses(cx);
+                                                    })),
+                                                    cx,
                                                 )
-                                                .ghost()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.refresh_auth_profile_statuses(cx);
-                                                })),
-                                                cx,
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.enter_edit_mode_for_field(
+                                                            FormFocus::SsmAuthRefresh,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                ),
                                             )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.enter_edit_mode_for_field(
-                                                        FormFocus::SsmAuthRefresh,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        ),
+                                        }),
                                 )
                                 .child(Text::caption(dbflux_i18n::t!("access.auth_profile_hint"))),
                         )
-                        .when_some(self.selected_auth_profile_status_text(cx), |d, status| {
+                        .when_some(self.local_auth_profile_status(cx), |d, status| {
                             d.child(Text::caption(status))
                         })
-                        .when(auth_profile_is_valid, |d| {
+                        .when(auth_profile_is_valid && !self.on_machine(), |d| {
                             d.child(
                                 StatusIndicator::new(Status::Connected)
                                     .label(dbflux_i18n::t!("access.session_valid")),
@@ -217,6 +221,13 @@ impl ConnectionManagerWindow {
         }
 
         sections
+    }
+
+    /// The session state is this computer's, so a machine's form leaves it
+    /// out.
+    fn local_auth_profile_status(&self, cx: &Context<Self>) -> Option<String> {
+        self.selected_auth_profile_status_text(cx)
+            .filter(|_| !self.on_machine())
     }
 
     #[expect(
@@ -340,66 +351,70 @@ impl ConnectionManagerWindow {
                                         }),
                                     ),
                                 )
-                                .child(
-                                    self.render_focus_shell(
-                                        show_focus && self.form_focus == FormFocus::SsmAuthLogin,
-                                        ring_color,
-                                        Button::new(
-                                            "ssm-auth-login-selected",
-                                            dbflux_i18n::t!("access.login"),
+                                .when(!self.on_machine(), |row| {
+                                    row.child(
+                                        self.render_focus_shell(
+                                            show_focus
+                                                && self.form_focus == FormFocus::SsmAuthLogin,
+                                            ring_color,
+                                            Button::new(
+                                                "ssm-auth-login-selected",
+                                                dbflux_i18n::t!("access.login"),
+                                            )
+                                            .ghost()
+                                            .disabled(!login_enabled)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.login_selected_auth_profile(cx);
+                                                }),
+                                            ),
+                                            cx,
                                         )
-                                        .ghost()
-                                        .disabled(!login_enabled)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.login_selected_auth_profile(cx);
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.enter_edit_mode_for_field(
+                                                    FormFocus::SsmAuthLogin,
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ),
-                                        cx,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.enter_edit_mode_for_field(
-                                                FormFocus::SsmAuthLogin,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    self.render_focus_shell(
-                                        show_focus && self.form_focus == FormFocus::SsmAuthRefresh,
-                                        ring_color,
-                                        Button::new(
-                                            "ssm-auth-refresh-session",
-                                            dbflux_i18n::t!("access.refresh"),
+                                    .child(
+                                        self.render_focus_shell(
+                                            show_focus
+                                                && self.form_focus == FormFocus::SsmAuthRefresh,
+                                            ring_color,
+                                            Button::new(
+                                                "ssm-auth-refresh-session",
+                                                dbflux_i18n::t!("access.refresh"),
+                                            )
+                                            .ghost()
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.refresh_auth_profile_statuses(cx);
+                                                }),
+                                            ),
+                                            cx,
                                         )
-                                        .ghost()
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.refresh_auth_profile_statuses(cx);
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.enter_edit_mode_for_field(
+                                                    FormFocus::SsmAuthRefresh,
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         ),
-                                        cx,
                                     )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.enter_edit_mode_for_field(
-                                                FormFocus::SsmAuthRefresh,
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    ),
-                                ),
+                                }),
                         )
-                        .when_some(self.selected_auth_profile_status_text(cx), |d, status| {
+                        .when_some(self.local_auth_profile_status(cx), |d, status| {
                             d.child(Text::caption(status))
                         })
-                        .when(auth_profile_is_valid, |d| {
+                        .when(auth_profile_is_valid && !self.on_machine(), |d| {
                             d.child(
                                 StatusIndicator::new(Status::Connected)
                                     .label(dbflux_i18n::t!("access.session_valid")),
@@ -437,16 +452,18 @@ impl ConnectionManagerWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        self.render_focus_shell(selector_focused, ring_color, selector, cx)
-                            .w(px(170.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.enter_edit_mode_for_field(selector_focus, window, cx);
-                                }),
-                            ),
-                    )
+                    .when(self.shows_value_source(&selector, cx), |row| {
+                        row.child(
+                            self.render_focus_shell(selector_focused, ring_color, selector, cx)
+                                .w(px(170.0))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.enter_edit_mode_for_field(selector_focus, window, cx);
+                                    }),
+                                ),
+                        )
+                    })
                     .child(
                         self.render_control_focus_shell(
                             focused,
@@ -473,7 +490,7 @@ impl ConnectionManagerWindow {
         reason = "legacy; split into helpers before extending"
     )]
     pub(super) fn render_proxy_tab(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let proxies = self.app_state.read(cx).proxies().to_vec();
+        let proxies = self.proxy_choices(cx);
         let selected_proxy_id = self.access.selected_proxy_id;
 
         let show_focus =
@@ -640,7 +657,8 @@ impl ConnectionManagerWindow {
         self.drop_stale_ssh_host_key_banner(cx);
         let ssh_enabled = self.access.ssh_enabled;
         let ssh_auth_method = self.access.ssh_auth_method;
-        let keyring_available = self.app_state.read(cx).secret_store_available();
+        let keyring_available =
+            self.app_state.read(cx).secret_store_available() || self.on_machine();
         let save_ssh_secret = self.form.form_save_ssh_secret;
         let ssh_tunnels = self.app_state.read(cx).ssh_tunnels().to_vec();
         let selected_tunnel_id = self.access.selected_ssh_tunnel_id;
@@ -893,7 +911,7 @@ impl ConnectionManagerWindow {
                         .flex()
                         .flex_col()
                         .gap_3()
-                        .child(picker_column)
+                        .when(!self.on_machine(), |section| section.child(picker_column))
                         .child(
                             div()
                                 .id(2usize)
@@ -943,7 +961,8 @@ impl ConnectionManagerWindow {
             (None, None, None)
         };
 
-        let ssh_test_section: Option<AnyElement> = if ssh_enabled {
+        // Testing and saving the tunnel both act on this computer.
+        let ssh_test_section: Option<AnyElement> = if ssh_enabled && !self.on_machine() {
             let ssh_test_status = self.ssh_test_status;
             let ssh_test_error = self.ssh_test_error.clone();
 

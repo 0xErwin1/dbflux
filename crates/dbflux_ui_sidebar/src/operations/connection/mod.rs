@@ -1,3 +1,4 @@
+use crate::machines::RemoteEditing;
 use crate::*;
 use dbflux_app::{ExternalDriverDiagnostic, ExternalDriverStage};
 use dbflux_core::observability::actions::CONNECTION_DISCONNECT;
@@ -715,8 +716,10 @@ impl Sidebar {
     }
 
     pub(crate) fn edit_profile(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
-        // A machine's profile is edited on the machine.
         if self.app_state.read(cx).is_remote_profile(profile_id) {
+            if self.remote_editing(profile_id, cx) == RemoteEditing::Full {
+                cx.emit(SidebarEvent::RequestEditConnection { profile_id });
+            }
             return;
         }
 

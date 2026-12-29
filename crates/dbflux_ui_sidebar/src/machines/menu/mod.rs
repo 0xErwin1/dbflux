@@ -5,6 +5,7 @@
 use dbflux_core::SchemaNodeId;
 use gpui::{App, Context};
 
+use super::editing::RemoteEditing;
 use super::model::{MachineAction, MachineRow};
 use crate::{ContextMenuAction, ContextMenuItem, Sidebar};
 
@@ -25,18 +26,22 @@ impl Sidebar {
             return Vec::new();
         };
 
-        row.menu_actions()
-            .into_iter()
-            .map(|action| {
-                let label = dbflux_i18n::t!(action.label_key(true));
-                let menu_action = ContextMenuAction::Machine(action);
-                if action == MachineAction::Unlink {
-                    ContextMenuItem::danger(label, menu_action)
-                } else {
-                    ContextMenuItem::item(label, menu_action)
-                }
-            })
-            .collect()
+        let new_connection = self.offers_new_connection(&machine_id, cx).then(|| {
+            ContextMenuItem::item(
+                dbflux_i18n::t!("sidebar.menu.new_connection"),
+                ContextMenuAction::NewConnection,
+            )
+        });
+        let actions = row.menu_actions().into_iter().map(|action| {
+            let label = dbflux_i18n::t!(action.label_key(true));
+            let menu_action = ContextMenuAction::Machine(action);
+            if action == MachineAction::Unlink {
+                ContextMenuItem::danger(label, menu_action)
+            } else {
+                ContextMenuItem::item(label, menu_action)
+            }
+        });
+        new_connection.into_iter().chain(actions).collect()
     }
 
     /// The menu of a profile that lives on a machine: only what the desktop
@@ -45,6 +50,7 @@ impl Sidebar {
         is_connected: bool,
         connect_failed: bool,
         administrable: bool,
+        editing: RemoteEditing,
     ) -> Vec<ContextMenuItem> {
         let mut items = Vec::new();
         if is_connected {
@@ -75,6 +81,22 @@ impl Sidebar {
                 ));
             }
             Self::append_menu_section(&mut items, section);
+        }
+        let mut editing_section = Vec::new();
+        if editing == RemoteEditing::Full {
+            editing_section.push(ContextMenuItem::item(
+                dbflux_i18n::t!("sidebar.menu.edit"),
+                ContextMenuAction::Edit,
+            ));
+        }
+        if editing != RemoteEditing::None {
+            editing_section.push(ContextMenuItem::item(
+                dbflux_i18n::t!("sidebar.menu.rename"),
+                ContextMenuAction::RenameFolder,
+            ));
+        }
+        if !editing_section.is_empty() {
+            Self::append_menu_section(&mut items, editing_section);
         }
         if administrable {
             Self::append_menu_section(
