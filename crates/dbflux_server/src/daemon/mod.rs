@@ -529,7 +529,8 @@ fn read_proxy_ca(settings: &DaemonSettings) -> Result<Option<Vec<u8>>, DaemonErr
 
 /// The daemon's storage, opened only after the sockets are verified.
 fn open_state(settings: &DaemonSettings) -> Result<ServerState, DaemonError> {
-    let mut state = ServerState::for_daemon(None).map_err(DaemonError::Storage)?;
+    let drivers = dbflux_app::AppState::build_builtin_drivers();
+    let mut state = ServerState::for_daemon(None, drivers).map_err(DaemonError::Storage)?;
     state.hooks_enabled = settings.hooks_enabled();
     Ok(state)
 }

@@ -14,8 +14,11 @@ pub mod state;
 mod telemetry_usage;
 pub mod tools;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use dbflux_core::DbDriver;
 
 use rmcp::{ServiceExt, transport::stdio};
 
@@ -28,7 +31,12 @@ pub struct McpServerArgs {
     pub config_dir: Option<PathBuf>,
 }
 
-pub async fn run_mcp_server(args: McpServerArgs) -> anyhow::Result<()> {
+/// Serves `drivers`, keyed by driver id, on stdio. The caller owns the list of
+/// built-in drivers (`dbflux_app`), so there is only one.
+pub async fn run_mcp_server(
+    args: McpServerArgs,
+    drivers: HashMap<String, Arc<dyn DbDriver>>,
+) -> anyhow::Result<()> {
     use dbflux_core::observability::tracing_bridge::{BridgeConfig, FmtWriter, init_tracing};
 
     let log_path = resolve_mcp_log_path();
@@ -51,7 +59,7 @@ pub async fn run_mcp_server(args: McpServerArgs) -> anyhow::Result<()> {
 
     log::info!("dbflux-mcp-server starting, client_id={}", args.client_id);
 
-    let state = ServerState::new(args.client_id.clone(), args.config_dir)
+    let state = ServerState::new(args.client_id.clone(), args.config_dir, drivers)
         .map_err(|e| anyhow::anyhow!("Failed to initialize MCP server: {}", e))?;
 
     // Install the audit sink into the bridge so tracing events are routed

@@ -1283,7 +1283,9 @@ impl AppState {
         }
     }
 
-    pub(super) fn build_builtin_drivers() -> HashMap<String, Arc<dyn DbDriver>> {
+    /// The one list of built-in drivers, for the desktop, `dbflux mcp` and the
+    /// headless server.
+    pub fn build_builtin_drivers() -> HashMap<String, Arc<dyn DbDriver>> {
         #[allow(unused_mut)]
         let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
 

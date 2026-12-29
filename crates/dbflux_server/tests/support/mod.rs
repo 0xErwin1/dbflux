@@ -133,8 +133,20 @@ impl DaemonProcess {
         }
         std::fs::write(&config, body).expect("write the daemon configuration");
 
+        // The daemon reads and writes `~/.aws`: it gets a home of its own, and
+        // none of the runner's AWS or proxy variables. `environment` adds back
+        // what a test wants.
+        let home = directory.path().join("home");
+        std::fs::create_dir_all(&home).expect("create the daemon's home");
+
         let stderr = directory.path().join("daemon.stderr");
         let mut command = server_command();
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_uppercase();
+            if upper.starts_with("AWS_") || upper.ends_with("_PROXY") {
+                command.env_remove(&name);
+            }
+        }
         command
             .arg("daemon")
             .arg("--config")
@@ -142,6 +154,7 @@ impl DaemonProcess {
             .arg("--dev-bind")
             .arg(&sockets)
             .env_remove("CREDENTIALS_DIRECTORY")
+            .env("HOME", &home)
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
