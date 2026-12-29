@@ -22,6 +22,13 @@
 
 mod support;
 
+#[cfg(all(
+    feature = "mssql",
+    feature = "influxdb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
 #[path = "daemon_operator_socket/drivers.rs"]
 mod drivers;
 

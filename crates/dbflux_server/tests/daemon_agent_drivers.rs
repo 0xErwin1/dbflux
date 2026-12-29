@@ -2,7 +2,14 @@
 //! Manager through the daemon's MCP tools, against fake endpoints on this
 //! machine.
 
-#![cfg(unix)]
+#![cfg(all(
+    unix,
+    feature = "mssql",
+    feature = "influxdb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
 #![expect(
     clippy::expect_used,
     clippy::panic,

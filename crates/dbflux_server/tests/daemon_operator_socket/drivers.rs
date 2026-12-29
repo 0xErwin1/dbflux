@@ -3,8 +3,8 @@
 //! under `.invalid` is only ever named to the fake proxy, so nothing resolves
 //! it and nothing leaves the machine.
 
-use std::io::Read;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
@@ -79,9 +79,16 @@ impl Endpoint {
             .expect("the driver reaches the fake endpoint")
     }
 
+    /// Connections are recorded in order, also one that sent nothing, so any
+    /// dial comes out before this one.
     fn assert_untouched(&self) {
-        assert!(
-            self.requests.try_recv().is_err(),
+        let mut mark = TcpStream::connect(("127.0.0.1", self.port)).expect("mark the endpoint");
+        mark.write_all(b"MARK").expect("write the mark");
+        drop(mark);
+
+        assert_eq!(
+            self.request(),
+            "MARK",
             "nothing is dialled for a refused connection"
         );
     }
