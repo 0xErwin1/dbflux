@@ -161,6 +161,93 @@ fn text_of_another_language_is_not_checked_as_sql() {
     ));
 }
 
+mod rating_parity {
+    //! The desktop rates a linked connection's text as the machine rates it,
+    //! from the metadata alone.
+
+    use dbflux_core::{ExecutionClassification, classify_user_query};
+
+    use super::*;
+
+    fn rated(
+        category: DatabaseCategory,
+        language: QueryLanguage,
+        query: &str,
+    ) -> ExecutionClassification {
+        let (_, connection) = connect_as(
+            category,
+            language,
+            DriverCapabilities::SCHEMAS,
+            SchemaLoadingStrategy::LazyPerDatabase,
+        );
+
+        classify_user_query(
+            &connection.metadata().query_language,
+            query,
+            Some(connection.language_service()),
+        )
+    }
+
+    #[test]
+    fn influxdb_text_is_rated_by_its_dialect() {
+        for language in [QueryLanguage::InfluxQuery, QueryLanguage::Flux] {
+            for (query, class) in [
+                ("SELECT usage FROM cpu", ExecutionClassification::Read),
+                (
+                    r#"from(bucket:"b") |> range(start:-1h)"#,
+                    ExecutionClassification::Read,
+                ),
+                (
+                    "SELECT usage INTO copy FROM (SELECT usage FROM cpu) WHERE tag = '|>'",
+                    ExecutionClassification::Write,
+                ),
+                ("DROP MEASUREMENT cpu", ExecutionClassification::Destructive),
+            ] {
+                assert_eq!(
+                    rated(DatabaseCategory::TimeSeries, language.clone(), query),
+                    class,
+                    "{query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_pipeline_reads_and_sql_on_the_same_connection_keeps_its_rating() {
+        let logs = |query| rated(DatabaseCategory::LogStream, QueryLanguage::Sql, query);
+
+        assert_eq!(
+            logs("fields @timestamp | filter @message like /x/"),
+            ExecutionClassification::Read
+        );
+        assert_eq!(logs("DELETE FROM t"), ExecutionClassification::Destructive);
+
+        let relational = rated(
+            DatabaseCategory::Relational,
+            QueryLanguage::Sql,
+            "fields @timestamp",
+        );
+        assert_ne!(relational, ExecutionClassification::Read);
+    }
+
+    #[test]
+    fn a_log_pipeline_is_not_checked_as_sql() {
+        let (_, connection) = connect_as(
+            DatabaseCategory::LogStream,
+            QueryLanguage::Sql,
+            DriverCapabilities::SCHEMAS,
+            SchemaLoadingStrategy::LazyPerDatabase,
+        );
+
+        assert!(matches!(
+            connection
+                .language_service()
+                .validate("fields @timestamp | filter @message like /error/"),
+            dbflux_core::ValidationResult::Valid
+        ));
+    }
+}
+
 mod tree_parity {
     //! The calls the connections tree makes for each category, through the
     //! tunnel: what it asks and what it gets are what a local connection's.

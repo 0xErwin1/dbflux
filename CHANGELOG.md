@@ -29,6 +29,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
+* **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema
 - The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them
 - An S3 connection with an access key but no secret key is refused with that reason. It used the computer's default AWS credentials, which can belong to another account
 - A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect

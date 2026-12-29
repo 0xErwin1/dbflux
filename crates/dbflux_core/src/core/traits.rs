@@ -408,6 +408,13 @@ pub trait DbDriver: Send + Sync {
         None
     }
 
+    /// The driver's language service when it needs no connection, so a
+    /// statement can be rated before one is opened. It must rate as the
+    /// connection's own service does. `None` means only a connection can.
+    fn offline_language_service(&self) -> Option<&dyn crate::LanguageService> {
+        None
+    }
+
     /// Build a DbConfig from form values collected by the UI.
     ///
     /// The `values` map contains field IDs as keys and user input as values.

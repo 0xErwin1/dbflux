@@ -10,10 +10,10 @@ use std::time::Instant;
 use dbflux_core::{
     CollectionBrowseRequest, CollectionCountRequest, CollectionPresentation, Connection,
     DatabaseInfo, DbError, DbKind, DbSchemaInfo, DefaultSqlDialect, DriverMetadata,
-    ExecutionSourceContext, InfluxVersion, InstanceCatalog, LanguageService, MeasurementInfo,
-    QueryLanguage, QueryRequest, QueryResult, ResolvedWindow, SchemaFeatures,
-    SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode, TableInfo,
-    TimeSeriesSchema, contains_time_macros,
+    ExecutionSourceContext, FLUX_MODE, INFLUXQL_MODE, InfluxVersion, InstanceCatalog,
+    LanguageService, MeasurementInfo, QueryLanguage, QueryRequest, QueryResult, ResolvedWindow,
+    SchemaFeatures, SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode,
+    TableInfo, TimeSeriesSchema, contains_time_macros,
 };
 
 use crate::error_formatter::InfluxErrorFormatter;
@@ -27,9 +27,6 @@ use crate::metadata::InfluxQueryMetadata;
 use crate::parser::flux::parse_flux_csv;
 use crate::parser::influxql::parse_influxql_json;
 use crate::query_generator::InfluxQueryGenerator;
-
-const INFLUXQL_MODE: &str = "influxql";
-const FLUX_MODE: &str = "flux";
 
 /// Active connection to an InfluxDB instance.
 pub struct InfluxConnection {
@@ -554,20 +551,24 @@ impl Connection for InfluxConnection {
         // Enumerate all accessible buckets/databases so the UI can populate
         // the "Bucket"/"Database" source-context dropdown with every reachable
         // target, not just the profile default.
-        let databases = self.list_databases().unwrap_or_else(|e| {
-            // Permission to list all buckets/databases is not always granted.
-            // Log the failure at warn level so operators can diagnose it, then
-            // fall back to showing only the profile default so the UI is not empty.
-            log::warn!("list_databases failed (falling back to profile default bucket): {e}");
+        let databases = match self.list_databases() {
+            Ok(databases) => databases,
+            // Permission to list all buckets/databases is not always granted:
+            // show the profile default so the UI is not empty. Any other
+            // failure is reported, so it does not look like an empty server.
+            Err(e @ (DbError::AuthFailed(_) | DbError::PermissionDenied(_))) => {
+                log::warn!("list_databases denied (falling back to profile default bucket): {e}");
 
-            match &self.default_bucket {
-                Some(bucket) => vec![DatabaseInfo {
-                    name: bucket.clone(),
-                    is_current: true,
-                }],
-                None => vec![],
+                self.default_bucket
+                    .iter()
+                    .map(|bucket| DatabaseInfo {
+                        name: bucket.clone(),
+                        is_current: true,
+                    })
+                    .collect()
             }
-        });
+            Err(error) => return Err(error),
+        };
 
         // Mark the profile default as current so the UI can pre-select it.
         // When no default is set, no bucket is pre-selected.
@@ -1408,6 +1409,115 @@ mod tests {
             Some("org".into()),
         );
         (conn, server)
+    }
+
+    fn connection_to(endpoint: String) -> InfluxConnection {
+        let http = HttpClient::new(endpoint, crate::http::AuthCreds::None, InfluxVersion::V2)
+            .expect("client");
+        InfluxConnection::new(
+            http,
+            InfluxVersion::V2,
+            QueryLanguage::InfluxQuery,
+            None,
+            Some("org".into()),
+        )
+    }
+
+    #[test]
+    fn schema_reports_a_server_that_cannot_be_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local listener");
+        let address = listener.local_addr().expect("listener address");
+        drop(listener);
+
+        let error = connection_to(format!("http://{address}"))
+            .schema()
+            .expect_err("an unreachable server is not an empty schema");
+
+        assert!(matches!(error, DbError::ConnectionFailed(_)), "{error}");
+    }
+
+    #[test]
+    fn schema_reports_a_failed_bucket_listing() {
+        let (endpoint, server) = serve_once_with_status(
+            "500 Internal Server Error",
+            "application/json",
+            r#"{"code":"internal error","message":"boom"}"#,
+        );
+
+        let error = connection_to(endpoint)
+            .schema()
+            .expect_err("a failed listing is not an empty schema");
+        server.join().expect("server thread");
+
+        assert!(matches!(error, DbError::QueryFailed(_)), "{error}");
+    }
+
+    #[test]
+    fn schema_is_empty_when_the_bucket_listing_is_denied() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let (endpoint, server) = serve_once_with_status(
+                status,
+                "application/json",
+                r#"{"code":"forbidden","message":"denied"}"#,
+            );
+
+            let schema = connection_to(endpoint)
+                .schema()
+                .expect("a denied listing still opens the connection");
+            server.join().expect("server thread");
+
+            assert!(schema.databases().is_empty(), "{status}");
+        }
+    }
+
+    /// Answers one request after another with the given statuses and bodies.
+    fn serve_in_turn(
+        answers: &'static [(&'static str, &'static str)],
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("read timeout");
+                let mut buffer = [0; 4096];
+                let _request_bytes = stream.read(&mut buffer).expect("request bytes");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("response");
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn a_denied_bucket_listing_keeps_the_default_bucket() {
+        let (endpoint, server) =
+            serve_in_turn(&[("200 OK", ""), ("403 Forbidden", r#"{"message":"denied"}"#)]);
+        let http = HttpClient::new(endpoint, crate::http::AuthCreds::None, InfluxVersion::V2)
+            .expect("client");
+        let conn = InfluxConnection::new(
+            http,
+            InfluxVersion::V2,
+            QueryLanguage::InfluxQuery,
+            Some("metrics".into()),
+            Some("org".into()),
+        );
+
+        let schema = conn.schema().expect("a denied listing still opens");
+        server.join().expect("server thread");
+
+        let buckets: Vec<(&str, bool)> = schema
+            .databases()
+            .iter()
+            .map(|bucket| (bucket.name.as_str(), bucket.is_current))
+            .collect();
+        assert_eq!(buckets, [("metrics", true)]);
     }
 
     #[test]

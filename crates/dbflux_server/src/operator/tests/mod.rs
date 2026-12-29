@@ -70,6 +70,8 @@ mod proxy;
 #[cfg(feature = "postgres")]
 mod proxy_testing;
 #[cfg(feature = "postgres")]
+mod reads;
+#[cfg(feature = "postgres")]
 mod relaxed;
 #[cfg(feature = "postgres")]
 mod schema;

@@ -167,6 +167,10 @@ impl Default for InfluxDriver {
 // ---------------------------------------------------------------------------
 
 impl DbDriver for InfluxDriver {
+    fn offline_language_service(&self) -> Option<&dyn dbflux_core::LanguageService> {
+        Some(&crate::language_service::InfluxLanguageService)
+    }
+
     fn daemon_egress_refusal(
         &self,
         profile: &ConnectionProfile,

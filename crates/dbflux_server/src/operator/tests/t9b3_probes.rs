@@ -1,12 +1,7 @@
 //! The driver tunnel's raw SQL (T9b3): a read that carries text the database
-//! parses (a browse or count filter, an explained query) must run where the
-//! database itself refuses writes, because the text classifier cannot see a
-//! write hidden in a function call.
-//!
-//! The statement path already runs under `ReadOnlyEnforcement::Required`; these
-//! tests pin that the tunnelled reads do too, on every profile whose writes
-//! are gated, and that a driver that cannot enforce it is refused instead of
-//! run unguarded.
+//! parses (a browse or count filter, an explained query) runs as the
+//! operator's own read: the database is asked to refuse writes on a read-only
+//! connection whose driver can, and nowhere else.
 
 use std::sync::{Arc, Mutex};
 
@@ -68,24 +63,31 @@ fn raw_sql_reads() -> [(&'static str, DriverRequestBody); 3] {
 }
 
 #[tokio::test]
-async fn raw_sql_reads_reach_the_driver_only_under_required_read_only_where_writes_are_gated() {
-    for rule in GATED_RULES {
-        for (call, body) in raw_sql_reads() {
-            let harness = Harness::start_with(FakeDatabase::new(), setup(rule)).await;
-            let mut peer = harness.full_peer().await;
-            let session = peer.open_session(&harness.profile_id).await;
+async fn raw_sql_reads_ask_for_no_enforcement_where_the_profile_is_not_read_only() {
+    let rules = [EnvironmentRule::None, EnvironmentRule::WarnOnly]
+        .into_iter()
+        .chain(GATED_RULES);
+    for rule in rules {
+        for enforces in [true, false] {
+            for (call, body) in raw_sql_reads() {
+                let mut database = FakeDatabase::new();
+                database.cannot_enforce_read_only = !enforces;
+                let harness = Harness::start_with(database, setup(rule)).await;
+                let mut peer = harness.full_peer().await;
+                let session = peer.open_session(&harness.profile_id).await;
 
-            let answer = tunnel(&mut peer, &session, body).await;
+                let answer = tunnel(&mut peer, &session, body).await;
 
-            assert_eq!(
-                answer["type"], "driver_response",
-                "{rule:?} {call}: {answer}"
-            );
-            assert_eq!(
-                harness.database.enforcements_of(call),
-                vec![ReadOnlyEnforcement::Required],
-                "{rule:?} {call}: the raw text must run where the database refuses writes"
-            );
+                assert_eq!(
+                    answer["type"], "driver_response",
+                    "{rule:?} {call}: {answer}"
+                );
+                assert_eq!(
+                    harness.database.enforcements_of(call),
+                    vec![ReadOnlyEnforcement::None],
+                    "{rule:?} {call}, enforcing {enforces}"
+                );
+            }
         }
     }
 }
@@ -116,38 +118,7 @@ async fn raw_sql_reads_on_a_read_only_profile_run_under_required_read_only() {
 }
 
 #[tokio::test]
-async fn raw_sql_reads_are_refused_unrun_when_the_driver_cannot_enforce_read_only_and_writes_are_gated()
- {
-    for rule in GATED_RULES {
-        for (call, body) in raw_sql_reads() {
-            let mut database = FakeDatabase::new();
-            database.cannot_enforce_read_only = true;
-            let harness = Harness::start_with(database, setup(rule)).await;
-            let mut peer = harness.full_peer().await;
-            let session = peer.open_session(&harness.profile_id).await;
-
-            let answer = tunnel(&mut peer, &session, body).await;
-
-            assert_eq!(answer["type"], "error", "{rule:?} {call}: {answer}");
-            assert_eq!(
-                answer["code"], "read_only_unenforceable",
-                "{rule:?} {call}: {answer}"
-            );
-            assert!(
-                harness
-                    .database
-                    .calls()
-                    .iter()
-                    .all(|made| !made.starts_with(call)),
-                "{rule:?} {call}: the raw text reached a driver that cannot guard it: {:?}",
-                harness.database.calls()
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn a_read_only_profile_refuses_raw_sql_reads_on_a_driver_that_cannot_enforce_read_only() {
+async fn a_read_only_profile_runs_raw_sql_reads_on_a_driver_that_cannot_enforce_read_only() {
     for (call, body) in raw_sql_reads() {
         let mut database = FakeDatabase::new();
         database.cannot_enforce_read_only = true;
@@ -164,42 +135,12 @@ async fn a_read_only_profile_refuses_raw_sql_reads_on_a_driver_that_cannot_enfor
 
         let answer = tunnel(&mut peer, &session, body).await;
 
+        assert_eq!(answer["type"], "driver_response", "{call}: {answer}");
         assert_eq!(
-            answer["code"], "read_only_unenforceable",
-            "{call}: {answer}"
+            harness.database.enforcements_of(call),
+            vec![ReadOnlyEnforcement::None],
+            "{call}"
         );
-        assert!(
-            harness
-                .database
-                .calls()
-                .iter()
-                .all(|made| !made.starts_with(call))
-        );
-    }
-}
-
-#[tokio::test]
-async fn raw_sql_reads_run_on_a_driver_that_cannot_enforce_read_only_where_writes_are_not_gated() {
-    for rule in [EnvironmentRule::None, EnvironmentRule::WarnOnly] {
-        for (call, body) in raw_sql_reads() {
-            let mut database = FakeDatabase::new();
-            database.cannot_enforce_read_only = true;
-            let harness = Harness::start_with(database, setup(rule)).await;
-            let mut peer = harness.full_peer().await;
-            let session = peer.open_session(&harness.profile_id).await;
-
-            let answer = tunnel(&mut peer, &session, body).await;
-
-            assert_eq!(
-                answer["type"], "driver_response",
-                "{rule:?} {call}: {answer}"
-            );
-            assert_eq!(
-                harness.database.enforcements_of(call),
-                vec![ReadOnlyEnforcement::None],
-                "{rule:?} {call}: a write is allowed on this profile, so there is nothing to guard"
-            );
-        }
     }
 }
 
@@ -241,11 +182,7 @@ async fn structured_reads_still_run_on_a_driver_that_cannot_enforce_read_only() 
 /// believed, and one that leaves it out is given what the policy calls for.
 #[tokio::test]
 async fn a_client_cannot_switch_the_enforcement_off_on_the_wire() {
-    let harness = Harness::start_with(
-        FakeDatabase::new(),
-        setup(EnvironmentRule::TypedConfirmation),
-    )
-    .await;
+    let harness = Harness::start_with(FakeDatabase::new(), setup(EnvironmentRule::ReadOnly)).await;
     let mut peer = harness.full_peer().await;
     let session = peer.open_session(&harness.profile_id).await;
     let mut body = serde_json::to_value(browse(UNLISTED_WRITE_FUNCTION)).expect("a request");
@@ -283,7 +220,7 @@ async fn the_same_text_as_a_statement_runs_under_required_read_only() {
             Ok(QueryResult::empty())
         }
     });
-    let harness = Harness::start_with(database, setup(EnvironmentRule::TypedConfirmation)).await;
+    let harness = Harness::start_with(database, setup(EnvironmentRule::ReadOnly)).await;
     let mut peer = harness.full_peer().await;
     let session = peer.open_session(&harness.profile_id).await;
 
@@ -297,8 +234,7 @@ async fn the_same_text_as_a_statement_runs_under_required_read_only() {
     .await;
 
     let seen = seen.lock().expect("lock").clone();
-    assert_eq!(seen.len(), 1, "{seen:?}");
-    assert!(seen[0].is_required(), "{seen:?}");
+    assert_eq!(seen, vec![ReadOnlyEnforcement::Required]);
 }
 
 /// A stacked write hidden behind a filter is rated by what would run.

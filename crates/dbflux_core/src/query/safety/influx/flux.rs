@@ -1,6 +1,6 @@
-use dbflux_core::ExecutionClassification;
+use dbflux_policy::ExecutionClassification;
 
-use super::{FLUX_RULES, Token, rate_both_readings};
+use super::{FLUX_RULES, Token, rate_all_readings};
 
 /// Packages that only compute on data already in the query. Any other import
 /// can write (`experimental`, `influxdata/influxdb`, `sql`, `kafka`, ...) or
@@ -51,7 +51,7 @@ pub(crate) fn classify_flux(query: &str) -> ExecutionClassification {
         return ExecutionClassification::Metadata;
     }
 
-    rate_both_readings(
+    rate_all_readings(
         query,
         FLUX_RULES,
         ExecutionClassification::Write,

@@ -57,6 +57,8 @@ pub(super) struct FakeDatabase {
     /// Set to make the driver declare that it cannot enforce read-only
     /// execution.
     pub(super) cannot_enforce_read_only: bool,
+    /// The language of the driver and of its service, when not PostgreSQL's.
+    pub(super) dialect: Option<FakeDialect>,
     /// Driver calls that reached the connection beyond statements and catalog
     /// calls, by the name of the call.
     pub(super) calls: Mutex<Vec<String>>,
@@ -118,6 +120,7 @@ impl FakeDatabase {
             catalog_calls: AtomicUsize::new(0),
             catalog_unsupported: false,
             cannot_enforce_read_only: false,
+            dialect: None,
             calls: Mutex::new(Vec::new()),
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
@@ -271,6 +274,13 @@ impl DbDriver for FakeDriver {
         &self.metadata
     }
 
+    fn offline_language_service(&self) -> Option<&dyn dbflux_core::LanguageService> {
+        match self.database.dialect? {
+            FakeDialect::ConnectedOnly => None,
+            dialect => Some(dialect.service()),
+        }
+    }
+
     fn form_definition(&self) -> &DriverFormDef {
         self.real.form_definition()
     }
@@ -398,6 +408,106 @@ impl dbflux_core::LanguageService for DriverLanguage {
             return Some(dbflux_core::DangerousQueryKind::Alter);
         }
         dbflux_core::detect_dangerous_query(query)
+    }
+}
+
+/// A driver whose text the shared SQL heuristic does not rate alone, with the
+/// language service shaped like the real driver's.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FakeDialect {
+    /// InfluxDB's: the language is InfluxQL and the service reads Flux too.
+    Influx,
+    /// CloudWatch's: a SQL driver whose editor also takes log pipelines.
+    LogPipeline,
+    /// DynamoDB's: a language of its own, rated only by the open connection.
+    ConnectedOnly,
+}
+
+impl FakeDialect {
+    fn query_language(self) -> dbflux_core::QueryLanguage {
+        match self {
+            Self::Influx => dbflux_core::QueryLanguage::InfluxQuery,
+            Self::LogPipeline => dbflux_core::QueryLanguage::Sql,
+            Self::ConnectedOnly => dbflux_core::QueryLanguage::Custom("Fake".to_string()),
+        }
+    }
+
+    fn service(self) -> &'static dyn dbflux_core::LanguageService {
+        match self {
+            Self::Influx => &InfluxLanguage,
+            Self::LogPipeline => &LogLanguage,
+            Self::ConnectedOnly => &OwnLanguage,
+        }
+    }
+}
+
+struct InfluxLanguage;
+struct LogLanguage;
+struct OwnLanguage;
+
+impl dbflux_core::LanguageService for InfluxLanguage {
+    fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+        dbflux_core::ValidationResult::Valid
+    }
+
+    fn detect_dangerous(&self, query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        #[cfg(feature = "influxdb")]
+        {
+            static DRIVER: std::sync::LazyLock<dbflux_driver_influxdb::InfluxDriver> =
+                std::sync::LazyLock::new(dbflux_driver_influxdb::InfluxDriver::new);
+            DRIVER
+                .offline_language_service()
+                .and_then(|service| service.detect_dangerous(query))
+        }
+        #[cfg(not(feature = "influxdb"))]
+        {
+            let _unused = query;
+            None
+        }
+    }
+
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        Some(dbflux_core::classify_influx_query(query))
+    }
+
+    fn classify_in_mode(&self, query: &str, mode: &str) -> Option<ExecutionClassification> {
+        dbflux_core::classify_influx_query_in_mode(query, mode)
+    }
+}
+
+impl dbflux_core::LanguageService for LogLanguage {
+    fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+        dbflux_core::ValidationResult::Valid
+    }
+
+    fn detect_dangerous(&self, _query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        None
+    }
+
+    fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
+        Some(ExecutionClassification::Read)
+    }
+
+    fn classify_non_sql_text(&self, query: &str) -> Option<ExecutionClassification> {
+        dbflux_core::classify_log_pipeline(query)
+    }
+}
+
+impl dbflux_core::LanguageService for OwnLanguage {
+    fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+        dbflux_core::ValidationResult::Valid
+    }
+
+    fn detect_dangerous(&self, _query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        None
+    }
+
+    fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
+        Some(if query.starts_with("SELECT ") {
+            ExecutionClassification::Read
+        } else {
+            ExecutionClassification::Destructive
+        })
     }
 }
 
@@ -631,7 +741,10 @@ impl Connection for FakeConnection {
     }
 
     fn language_service(&self) -> &dyn dbflux_core::LanguageService {
-        &DriverLanguage
+        match self.database.dialect {
+            Some(dialect) => dialect.service(),
+            None => &DriverLanguage,
+        }
     }
 
     fn kind(&self) -> DbKind {
@@ -1007,6 +1120,9 @@ impl Harness {
                         metadata
                             .capabilities
                             .remove(dbflux_core::DriverCapabilities::PROVIDED_STREAM);
+                    }
+                    if let Some(dialect) = database.dialect {
+                        metadata.query_language = dialect.query_language();
                     }
                     if database.cannot_enforce_read_only
                         && let Some(transactions) = metadata.transactions.as_mut()

@@ -490,28 +490,6 @@ async fn the_absolute_refusals_stay_absolute_with_a_confirmation_attached() {
 }
 
 #[tokio::test]
-async fn a_read_on_a_driver_that_cannot_enforce_read_only_stays_refused() {
-    let mut database = FakeDatabase::new();
-    database.cannot_enforce_read_only = true;
-    let harness = Harness::start(database).await;
-    let mut peer = harness.full_peer().await;
-    let session = peer.open_session(&harness.profile_id).await;
-
-    let plain = peer.execute(&session, "SELECT 1").await;
-    assert_eq!(plain["code"], "read_only_unenforceable", "{plain}");
-    let forged = peer
-        .call(confirm_op(
-            &session,
-            "SELECT 1",
-            "00000000000000000000000000000000",
-            "prod-orders",
-        ))
-        .await;
-    assert_eq!(forged["code"], "read_only_unenforceable", "{forged}");
-    assert!(harness.database.executed().is_empty());
-}
-
-#[tokio::test]
 async fn a_client_that_did_not_declare_confirmation_gets_the_old_refusal_and_cannot_confirm() {
     let harness = Harness::start_with(FakeDatabase::new(), typed_environment()).await;
     let mut peer = harness

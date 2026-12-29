@@ -12,7 +12,10 @@
 //! syntax the SQL grammar cannot parse. This service reports honestly instead:
 //! never dangerous, never a syntax diagnostic, always a read.
 
-use dbflux_core::{DangerousQueryKind, ExecutionClassification, LanguageService, ValidationResult};
+use dbflux_core::{
+    DangerousQueryKind, ExecutionClassification, LanguageService, ValidationResult,
+    classify_log_pipeline,
+};
 
 pub struct CloudWatchLanguageService;
 
@@ -28,11 +31,16 @@ impl LanguageService for CloudWatchLanguageService {
     fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
         Some(ExecutionClassification::Read)
     }
+
+    fn classify_non_sql_text(&self, query: &str) -> Option<ExecutionClassification> {
+        classify_log_pipeline(query)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbflux_core::{QueryLanguage, classify_user_query};
 
     #[test]
     fn validate_is_always_permissive() {
@@ -68,6 +76,33 @@ mod tests {
     fn ppl_pipeline_is_never_dangerous() {
         let query = "source=my-log-group | where status_code >= 500 | stats count() by service";
         assert_eq!(CloudWatchLanguageService.detect_dangerous(query), None);
+    }
+
+    #[test]
+    fn a_pipeline_reads_and_sql_typed_on_the_same_connection_keeps_its_rating() {
+        let rated = |query| {
+            classify_user_query(&QueryLanguage::Sql, query, Some(&CloudWatchLanguageService))
+        };
+
+        for read in [
+            "fields @timestamp, @message | filter @message like /DROP/",
+            "# note\nstats count() by service",
+            "source = `group` | where status >= 500",
+            "SELECT * FROM `group`",
+        ] {
+            assert_eq!(rated(read), ExecutionClassification::Read, "{read:?}");
+        }
+        for write in [
+            "DELETE FROM t",
+            "SELECT * INTO copy FROM t",
+            "EXEC sp_who",
+            "DROP TABLE t",
+            "WITH gone AS (SELECT 1) DELETE FROM t",
+            "# fields\nDELETE FROM t",
+            "SELECT 1; DROP TABLE t",
+        ] {
+            assert_ne!(rated(write), ExecutionClassification::Read, "{write:?}");
+        }
     }
 
     #[test]
