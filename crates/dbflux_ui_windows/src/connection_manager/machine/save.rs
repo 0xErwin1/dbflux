@@ -136,25 +136,31 @@ fn copy_saved(outcome: CopyOutcome, machine: &str) -> Saved {
     }
 }
 
+/// The id this computer gives a connection of the machine.
+fn local_id(target: &MachineTarget, remote_id: &str) -> uuid::Uuid {
+    ConnectionOrigin {
+        machine_id: target.machine_id.clone(),
+        machine_name: target.machine_name.clone(),
+        profile_id: remote_id.to_string(),
+    }
+    .local_profile_id()
+}
+
 /// What follows a connection stored on a machine, whether or not the window
-/// that saved it is still open.
+/// that saved it is still open. `was_open` is the connection this computer had
+/// open when it asked: the machine closes its sessions, which may be noticed
+/// before its answer is.
 fn after_save(
     app_state: &Entity<AppStateEntity>,
     target: &MachineTarget,
     remote_id: Option<&str>,
+    was_open: bool,
     cx: &mut App,
 ) {
-    let local_id = remote_id.map(|remote_id| {
-        ConnectionOrigin {
-            machine_id: target.machine_id.clone(),
-            machine_name: target.machine_name.clone(),
-            profile_id: remote_id.to_string(),
-        }
-        .local_profile_id()
-    });
+    let local_id = remote_id.map(|remote_id| local_id(target, remote_id));
     app_state.update(cx, |state, cx| {
         if let Some(local_id) = local_id
-            && state.connections().contains_key(&local_id)
+            && (was_open || state.connections().contains_key(&local_id))
         {
             state.pending_edit_reconnect_prompt = Some(local_id);
         }
@@ -192,6 +198,12 @@ impl ConnectionManagerWindow {
             listed: listed.clone(),
         });
         let pending = self.gather_for_machine(profile, true, cx);
+        let was_open = remote_id.as_deref().is_some_and(|remote_id| {
+            self.app_state
+                .read(cx)
+                .connections()
+                .contains_key(&local_id(&target, remote_id))
+        });
         let app_state = self.app_state.clone();
         let window_handle = window.window_handle();
         self.profile_save_in_flight = true;
@@ -218,7 +230,7 @@ impl ConnectionManagerWindow {
 
             cx.update(|cx| match saved {
                 Saved::Stored { warning } => {
-                    after_save(&app_state, &target, remote_id.as_deref(), cx);
+                    after_save(&app_state, &target, remote_id.as_deref(), was_open, cx);
                     if let Some(warning) = warning {
                         Toast::warning(warning).meta_right(now_hms()).push(cx);
                     }

@@ -396,3 +396,122 @@ fn the_keyboard_picks_the_machines_auth_profile_on_its_row(cx: &mut TestAppConte
         Some(auth)
     );
 }
+
+/// An open connection under the id this computer gives the machine's.
+fn connect_as_machines(cx: &mut TestAppContext, rig: &Rig) -> uuid::Uuid {
+    let id = dbflux_core::ConnectionOrigin {
+        machine_id: rig.target.machine_id.clone(),
+        machine_name: rig.target.machine_name.clone(),
+        profile_id: "remote-1".to_string(),
+    }
+    .local_profile_id();
+    let mut profile = ConnectionProfile::new("open", DbConfig::default_sqlite());
+    if let DbConfig::SQLite { path, .. } = &mut profile.config {
+        *path = ":memory:".into();
+    }
+    profile.id = id;
+    rig.app_state.update(cx, |state, _| {
+        let connection = state.drivers()["sqlite"]
+            .connect_with_secrets(&profile, None, None)
+            .expect("an open connection");
+        state.apply_connect_profile(
+            profile,
+            connection.into(),
+            None,
+            None,
+            false,
+            dbflux_core::WritePrivilege::Unknown,
+        );
+    });
+    id
+}
+
+fn disconnect(cx: &mut TestAppContext, rig: &Rig, id: uuid::Uuid) {
+    rig.app_state.update(cx, |state, _| {
+        let _teardown = state.disconnect(id);
+    });
+}
+
+fn reconnect_offered(cx: &mut TestAppContext, rig: &Rig) -> Option<uuid::Uuid> {
+    cx.read(|cx| rig.app_state.read(cx).pending_edit_reconnect_prompt)
+}
+
+/// Saves an edit of an open connection and answers after `meanwhile`.
+fn save_open_connection(
+    cx: &mut TestAppContext,
+    meanwhile: fn(&mut TestAppContext, &Rig, uuid::Uuid),
+) {
+    let (rig, _answers) = plain(cx);
+    let open = connect_as_machines(cx, &rig);
+    let window = open_edit(cx, &rig);
+    rig.machine
+        .hold(|op| matches!(op, OperatorOp::UpdateProfile { .. }));
+    save(cx, window);
+    wait_until(cx, |_| updates(&rig.machine).len() == 1);
+
+    meanwhile(cx, &rig, open);
+    rig.machine.release(updated());
+    wait_closed(cx, window);
+
+    assert_eq!(reconnect_offered(cx, &rig), Some(open));
+}
+
+#[gpui::test]
+fn reconnect_is_offered_when_the_session_is_dropped_before_the_reply(cx: &mut TestAppContext) {
+    save_open_connection(cx, disconnect);
+}
+
+#[gpui::test]
+fn reconnect_is_offered_when_the_reply_comes_first(cx: &mut TestAppContext) {
+    save_open_connection(cx, |_, _, _| {});
+}
+
+#[gpui::test]
+fn a_connection_that_was_not_open_offers_no_reconnect(cx: &mut TestAppContext) {
+    let (rig, _answers) = plain(cx);
+    let window = open_edit(cx, &rig);
+
+    save(cx, window);
+    wait_closed(cx, window);
+
+    assert_eq!(reconnect_offered(cx, &rig), None);
+}
+
+fn create_profile_elsewhere(cx: &mut TestAppContext, rig: &Rig) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    rig.app_state.update(cx, |_, cx| {
+        cx.emit(AuthProfileCreated { profile_id: id });
+        cx.emit(dbflux_ui_base::AppStateChanged);
+    });
+    cx.run_until_parked();
+    id
+}
+
+#[gpui::test]
+fn a_local_window_takes_its_wizards_profile_after_other_changes(cx: &mut TestAppContext) {
+    let (rig, _answers) = plain(cx);
+    let (app_state, profile) = (rig.app_state.clone(), postgres());
+    let window = open_window(cx, move |window, cx| {
+        ConnectionManagerWindow::new_for_edit(app_state, &profile, window, cx)
+    });
+    window
+        .update(cx, |manager, _, cx| manager.open_sso_wizard(cx))
+        .expect("the wizard is asked for");
+    cx.run_until_parked();
+
+    // A connection test or anything else changes the state meanwhile.
+    rig.app_state
+        .update(cx, |_, cx| cx.emit(dbflux_ui_base::AppStateChanged));
+    cx.run_until_parked();
+    let created = create_profile_elsewhere(cx, &rig);
+
+    let selected = |cx: &mut TestAppContext| {
+        read(cx, window, |manager| {
+            manager.auth_profile.selected_auth_profile_id
+        })
+    };
+    assert_eq!(selected(cx), Some(created));
+
+    create_profile_elsewhere(cx, &rig);
+    assert_eq!(selected(cx), Some(created), "only the one it asked for");
+}

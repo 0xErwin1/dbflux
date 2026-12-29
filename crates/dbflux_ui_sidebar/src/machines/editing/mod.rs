@@ -69,6 +69,12 @@ impl Sidebar {
             return;
         }
         let app_state = self.app_state.clone();
+        // The machine closes the sessions of a changed connection, which may
+        // be noticed before its answer is.
+        let was_open = app_state
+            .read(cx)
+            .connections()
+            .contains_key(&entry.local_id);
         let read = host.request(&entry.machine_id, read_profile_op(&entry.summary.id));
 
         cx.spawn(async move |_, cx| {
@@ -108,8 +114,7 @@ impl Sidebar {
                             .meta_right(now_hms())
                             .push(cx);
                     }
-                    // The machine closes the sessions of a changed connection.
-                    if state.connections().contains_key(&entry.local_id) {
+                    if was_open || state.connections().contains_key(&entry.local_id) {
                         state.pending_edit_reconnect_prompt = Some(entry.local_id);
                     }
                     cx.emit(MachineProfilesChanged {

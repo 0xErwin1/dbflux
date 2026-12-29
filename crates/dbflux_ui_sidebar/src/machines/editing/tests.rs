@@ -316,3 +316,64 @@ fn a_rename_shows_the_machines_durability_warning(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn a_rename_offers_reconnect_though_the_session_is_dropped_first(cx: &mut TestAppContext) {
+    let scripted = machine(OperatorReply::ProfileUpdated {
+        profile_id: "remote-1".to_string(),
+        sessions_closed: 1,
+        warning: None,
+        auth_profile_name: None,
+        auth_profile_added: None,
+    });
+    let (fixture, window) = fixture(cx, &scripted);
+    let mut profile =
+        dbflux_core::ConnectionProfile::new("open", dbflux_core::DbConfig::default_sqlite());
+    if let dbflux_core::DbConfig::SQLite { path, .. } = &mut profile.config {
+        *path = ":memory:".into();
+    }
+    profile.id = fixture.profile;
+    fixture.state.update(window, |state, _| {
+        let connection = state.drivers()["sqlite"]
+            .connect_with_secrets(&profile, None, None)
+            .expect("an open connection");
+        state.apply_connect_profile(
+            profile,
+            connection.into(),
+            None,
+            None,
+            false,
+            dbflux_core::WritePrivilege::Unknown,
+        );
+    });
+    scripted.hold(|op| matches!(op, OperatorOp::UpdateProfile { .. }));
+
+    rename(&fixture, "shop-emea", window);
+    wait_until(window, |_| {
+        scripted
+            .requests()
+            .iter()
+            .any(|op| matches!(op, OperatorOp::UpdateProfile { .. }))
+    });
+    fixture.state.update(window, |state, _| {
+        let _teardown = state.disconnect(fixture.profile);
+    });
+    scripted.release(OperatorReply::ProfileUpdated {
+        profile_id: "remote-1".to_string(),
+        sessions_closed: 1,
+        warning: None,
+        auth_profile_name: None,
+        auth_profile_added: None,
+    });
+
+    let offered = crate::labels::profile_updated_label("shop-eu");
+    wait_until(window, |window| {
+        window.update(|_, cx| {
+            cx.global::<dbflux_ui_base::toast::ToastGlobal>()
+                .host
+                .read(cx)
+                .last_toast_title()
+                .is_some_and(|title| title == offered)
+        })
+    });
+}

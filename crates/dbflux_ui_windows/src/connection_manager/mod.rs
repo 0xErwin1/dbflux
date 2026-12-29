@@ -4091,9 +4091,9 @@ impl ConnectionManagerWindow {
                 self.auth_profile.auth_profile_action_message = Some(dbflux_i18n::t!(
                     "connection_manager.auth.profile_created_sso"
                 ));
+                // Kept waiting until then: any other change may come first.
+                self.auth_profile.pending_wizard_auth_profile_selection = false;
             }
-
-            self.auth_profile.pending_wizard_auth_profile_selection = false;
         }
 
         self.auth_profile.known_auth_profile_ids = current_ids;
