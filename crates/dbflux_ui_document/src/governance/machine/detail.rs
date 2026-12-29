@@ -19,7 +19,7 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme;
 
-use super::{MachineSource, Reach};
+use super::MachineSource;
 use crate::governance::McpApprovalsView;
 
 /// Fields per row of the grid, as the artboard lays them out.
@@ -96,9 +96,9 @@ fn with_hint(value: impl IntoElement, hint: String, cx: &App) -> Div {
     )
 }
 
-/// A section under its label and the muted line that says where it comes
-/// from.
-fn section(title: String, hint: String, body: impl IntoElement) -> Div {
+/// A section under its label, with the muted line that qualifies it when it
+/// has one.
+fn section(title: String, hint: Option<String>, body: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
@@ -109,7 +109,7 @@ fn section(title: String, hint: String, body: impl IntoElement) -> Div {
                 .items_baseline()
                 .gap(ApprovalsMetrics::TITLE_GAP)
                 .child(Text::label(title).font_size(ApprovalsMetrics::SECTION_LABEL_FONT))
-                .child(Text::caption(hint)),
+                .when_some(hint, |line, hint| line.child(Text::caption(hint))),
         )
         .child(body)
 }
@@ -121,38 +121,32 @@ impl McpApprovalsView {
         detail: &ApprovalDetail,
         cx: &App,
     ) -> AnyElement {
-        let machine = source.name.clone();
-        let plan_hint = if detail.plan.text.is_some() {
-            dbflux_i18n::t!(
-                "document.governance.machine.plan_hint",
-                machine = machine.clone()
-            )
-        } else {
+        let plan_hint = detail.plan.text.is_none().then(|| {
             dbflux_i18n::t!(
                 "document.governance.machine.plan_arguments_hint",
-                machine = machine.clone()
+                machine = source.name.clone()
             )
-        };
+        });
 
         div()
             .flex()
             .flex_col()
             .gap(ApprovalsMetrics::SECTION_GAP)
-            .child(Self::field_grid(source, detail, cx))
+            .child(Self::field_grid(detail, cx))
             .child(section(
-                dbflux_i18n::t!("document.governance.machine.plan_title"),
+                dbflux_i18n::t!("document.governance.execution_plan"),
                 plan_hint,
                 Self::plan_block(detail, cx),
             ))
-            .when_some(Self::sample_table(detail, &machine, cx), |body, sample| {
+            .when_some(Self::sample_table(detail, cx), |body, sample| {
                 body.child(sample)
             })
             .into_any_element()
     }
 
     /// The fields of the call in rows of [`DETAIL_GRID_COLUMNS`].
-    fn field_grid(source: &MachineSource, detail: &ApprovalDetail, cx: &App) -> Div {
-        let fields = Self::detail_fields(source, detail, cx);
+    fn field_grid(detail: &ApprovalDetail, cx: &App) -> Div {
+        let fields = Self::detail_fields(detail, cx);
         let mut grid_rows = Vec::new();
         let mut fields = fields.into_iter().peekable();
         while fields.peek().is_some() {
@@ -174,25 +168,15 @@ impl McpApprovalsView {
             .children(grid_rows)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
-    fn detail_fields(source: &MachineSource, detail: &ApprovalDetail, cx: &App) -> Vec<AnyElement> {
+    fn detail_fields(detail: &ApprovalDetail, cx: &App) -> Vec<AnyElement> {
         let theme = cx.theme();
         let tint = ChromeColors::tint(theme);
-        let machine = source.name.clone();
-        let client_name = detail
-            .client
-            .label
-            .clone()
-            .unwrap_or_else(|| detail.client.id.clone());
-        let machine_state = match &source.reach {
-            Reach::Connected { version } => dbflux_i18n::t!(
-                "document.governance.machine.connected_line",
-                version = version.clone()
-            ),
-            Reach::Down { .. } => dbflux_i18n::t!("document.governance.machine.down_line"),
+        let client_id = detail.client.id.clone();
+        let client = match &detail.client.label {
+            Some(label) if *label != client_id => {
+                with_hint(icon_value(AppIcon::Bot, tint, label.clone()), client_id, cx)
+            }
+            _ => icon_value(AppIcon::Bot, tint, client_id),
         };
         let connection = detail
             .connection
@@ -215,25 +199,7 @@ impl McpApprovalsView {
             grid_field(
                 "approval-field-client",
                 dbflux_i18n::t!("document.governance.machine.client"),
-                with_hint(
-                    icon_value(AppIcon::Bot, tint, client_name),
-                    dbflux_i18n::t!(
-                        "document.governance.machine.client_id",
-                        id = detail.client.id.clone()
-                    ),
-                    cx,
-                ),
-                cx,
-            )
-            .into_any_element(),
-            grid_field(
-                "approval-field-machine",
-                dbflux_i18n::t!("document.governance.machine.machine"),
-                with_hint(
-                    icon_value(AppIcon::Server, theme.info, machine.clone()),
-                    machine_state,
-                    cx,
-                ),
+                client,
                 cx,
             )
             .into_any_element(),
@@ -276,14 +242,14 @@ impl McpApprovalsView {
             grid_field(
                 "approval-field-rows-affected",
                 dbflux_i18n::t!("document.governance.machine.rows_affected"),
-                Self::estimate_value(detail, &machine, cx),
+                Self::estimate_value(detail, cx),
                 cx,
             )
             .into_any_element(),
             grid_field(
                 "approval-field-runs-as",
                 dbflux_i18n::t!("document.governance.machine.runs_as"),
-                Self::runs_as_value(detail, &connection, cx),
+                Self::runs_as_value(detail, &connection),
                 cx,
             )
             .into_any_element(),
@@ -297,23 +263,16 @@ impl McpApprovalsView {
         ]
     }
 
-    fn estimate_value(detail: &ApprovalDetail, machine: &str, cx: &App) -> Div {
+    fn estimate_value(detail: &ApprovalDetail, cx: &App) -> Div {
         match estimate_line(&detail.estimate) {
-            EstimateLine::Rows { rows, exact } => with_hint(
-                if exact {
-                    group_thousands(rows)
-                } else {
-                    dbflux_i18n::t!(
-                        "document.governance.machine.rows_estimated",
-                        rows = group_thousands(rows)
-                    )
-                },
+            EstimateLine::Rows { rows, exact } => div().child(if exact {
+                group_thousands(rows)
+            } else {
                 dbflux_i18n::t!(
-                    "document.governance.machine.rows_source",
-                    machine = machine.to_string()
-                ),
-                cx,
-            ),
+                    "document.governance.machine.rows_estimated",
+                    rows = group_thousands(rows)
+                )
+            }),
             EstimateLine::Unavailable { reason } => with_hint(
                 dbflux_i18n::t!("document.governance.machine.rows_unavailable"),
                 reason,
@@ -322,20 +281,15 @@ impl McpApprovalsView {
         }
     }
 
-    fn runs_as_value(detail: &ApprovalDetail, connection: &str, cx: &App) -> Div {
-        let value = match &detail.runs_as {
+    fn runs_as_value(detail: &ApprovalDetail, connection: &str) -> String {
+        match &detail.runs_as {
             Some(user) => dbflux_i18n::t!(
                 "document.governance.machine.runs_as_value",
                 user = user.clone(),
                 connection = connection.to_string()
             ),
             None => dbflux_i18n::t!("document.governance.machine.runs_as_unknown"),
-        };
-        with_hint(
-            value,
-            dbflux_i18n::t!("document.governance.machine.runs_as_hint"),
-            cx,
-        )
+        }
     }
 
     /// The statement the machine would run, highlighted in its language, or
@@ -363,7 +317,7 @@ impl McpApprovalsView {
             .child(code)
     }
 
-    fn sample_table(detail: &ApprovalDetail, machine: &str, cx: &App) -> Option<AnyElement> {
+    fn sample_table(detail: &ApprovalDetail, cx: &App) -> Option<AnyElement> {
         let title = dbflux_i18n::t!("document.governance.machine.sample_title");
         match &detail.sample {
             RowSample::Available {
@@ -380,14 +334,12 @@ impl McpApprovalsView {
                     dbflux_i18n::t!(
                         "document.governance.machine.sample_hint",
                         shown = rows.len(),
-                        total = total,
-                        machine = machine
+                        total = total
                     )
                 } else {
                     dbflux_i18n::t!(
                         "document.governance.machine.sample_hint_all",
-                        shown = rows.len(),
-                        machine = machine
+                        shown = rows.len()
                     )
                 };
                 let lines: Vec<Vec<String>> = rows
@@ -408,15 +360,17 @@ impl McpApprovalsView {
                             .collect()
                     })
                     .collect();
-                Some(section(title, hint, sample_frame(columns, lines, cx)).into_any_element())
+                Some(
+                    section(title, Some(hint), sample_frame(columns, lines, cx)).into_any_element(),
+                )
             }
             RowSample::Unavailable { reason } => Some(
                 section(
                     title,
-                    dbflux_i18n::t!(
+                    Some(dbflux_i18n::t!(
                         "document.governance.machine.sample_unavailable",
                         reason = reason.clone()
-                    ),
+                    )),
                     div(),
                 )
                 .into_any_element(),

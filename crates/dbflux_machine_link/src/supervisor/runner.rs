@@ -119,13 +119,13 @@ impl Runner {
             process,
         } = transport;
 
-        let connecting = OperatorClient::connect(reader, writer, &self.config.client);
+        let connecting = OperatorClient::connect_subscribed(reader, writer, &self.config.client);
         let connected = tokio::select! {
             result = connecting => result,
             _ = self.shutdown.wait_for(|stop| *stop) => return Outcome::Shutdown,
         };
-        let (client, hello) = match connected {
-            Ok(pair) => pair,
+        let (client, hello, frames) = match connected {
+            Ok(connected) => connected,
             Err(error) => return self.handshake_failed(error, process).await,
         };
 
@@ -139,7 +139,12 @@ impl Runner {
         });
 
         let since = self.deps.clock.now();
-        let pump = super::pump::spawn(client.clone(), self.events.clone(), self.store.clone());
+        let pump = super::pump::spawn(
+            client.clone(),
+            frames,
+            self.events.clone(),
+            self.store.clone(),
+        );
         let end = self.serve(&client).await;
         pump.abort();
         self.store.send_replace(None);

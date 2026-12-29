@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **Headless server: editing connections** — The server can now return the settings of one of its connections and update or rename it, without ever sending a stored credential back. The desktop screens for it are not in place yet. See `docs/HEADLESS_SERVER.md`.
 * **Error toast timeout** — A new setting in **Settings > General > Notifications** closes error toasts after 8, 15 or 30 seconds, including those with buttons such as **Copy**. It is off by default, so errors stay until you dismiss them. See `docs/SETTINGS.md`.
 * **AWS SSO sign-in for a linked machine** — Opening a machine's connection that needs an AWS SSO login now shows the same sign-in dialog as a local connection, naming the machine, and opens the connection once you approve it. The token stays on the server and gives access to every account and role you have. The server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.
 * **AWS SSO profiles on a linked machine** — **Copy to machine…** now takes a connection's AWS SSO auth profile with it, without credentials: the headless server reuses an identical one in its `~/.aws/config`, or adds it, under a free name when yours is taken by other values. A server that needs updating first says so. The dialog is shorter: what travels is one line, and the footer note, the name hint and the ready banner are gone. See `docs/HEADLESS_SERVER.md`.
@@ -21,12 +22,15 @@ All notable changes to DBFlux will be documented in this file.
 * **Shorter remove and unlink dialogs for linked machines** — **Remove from machine…** and **Unlink machine…** now use the delete-connection dialog, adding only what the server makes necessary
 * **Less text for linked machines** — The block under a machine in the sidebar keeps the actions, the reason of a failure, the retry countdown and what a locked store holds up, without repeating the state. Only a relaxed machine carries an egress mark, and the connection chip tooltip is one line naming the machine
 * **Shorter unlock dialog for linked machines** — Unlocking a machine now uses the password prompt of SSH tunnels, with the machine's name, the attempts left and the retry wait
+* **Less text for approvals on linked machines** — A call held by a machine, the confirmation of a statement that runs there and the warning for a missing audit row now name the machine in one line, without the explanations around it
 * **Shorter link and changed-key dialogs for linked machines** — Linking a machine keeps the fingerprint command, the fingerprint DBFlux saw, the field for the server's own and one warning. A changed host key or an altered pin still stops the link and warns about a compromise, with less text
 * **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
 
 ### Fixed
 
 - The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them
+- A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect
+- The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
 - A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked

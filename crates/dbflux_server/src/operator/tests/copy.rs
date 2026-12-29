@@ -1329,6 +1329,7 @@ fn a_relaxed_copy_binds_a_pinned_key_to_the_tunnel_the_daemon_opens_for_any_driv
             Some("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"),
             Default::default(),
             &Default::default(),
+            &Default::default(),
         )
     };
 

@@ -110,13 +110,13 @@ impl OperatorServer {
             return Err(ChannelError::new(error_code::AUDIT_UNAVAILABLE, failure));
         }
 
-        let orphan_proxy = profile.proxy_profile_id.filter(|proxy_id| {
+        let orphan_proxy = super::proxy_of(&profile).filter(|proxy_id| {
             !manager
                 .profiles
                 .iter()
-                .any(|other| other.id != profile_id && other.proxy_profile_id == Some(*proxy_id))
+                .any(|other| other.id != profile_id && super::proxy_of(other) == Some(*proxy_id))
         });
-        self.delete_profile_rows(profile_id, orphan_proxy).await?;
+        let leftover_proxy = self.delete_profile_rows(profile_id, orphan_proxy).await?;
         if let Some(index) = manager
             .profiles
             .iter()
@@ -126,7 +126,12 @@ impl OperatorServer {
         }
         drop(manager);
 
-        let warning = self.remove_stored_credentials(uid, &profile).await;
+        let leftover_credentials = self.remove_stored_credentials(uid, &profile).await;
+        let warnings: Vec<String> = leftover_proxy
+            .into_iter()
+            .chain(leftover_credentials)
+            .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("; "));
         self.close_profile_sessions(&id_text).await;
         self.events.announce(&OperatorEvent::ProfileRemoved {
             profile_id: id_text,
@@ -138,12 +143,13 @@ impl OperatorServer {
     }
 
     /// Deletes the profile row, and the saved proxy row only this connection
-    /// used, on the blocking pool.
+    /// used, on the blocking pool. The removal goes on when only the proxy row
+    /// stays behind: the warning names it.
     async fn delete_profile_rows(
         &self,
         profile_id: uuid::Uuid,
         orphan_proxy: Option<uuid::Uuid>,
-    ) -> Result<(), ChannelError> {
+    ) -> Result<Option<String>, ChannelError> {
         let Some(path) = self.state.profile_store_path.clone() else {
             return Err(ChannelError::new(
                 error_code::INTERNAL,
@@ -153,11 +159,16 @@ impl OperatorServer {
         tokio::task::spawn_blocking(move || {
             dbflux_app::config_loader::delete_profile_at(&path, profile_id)
                 .map_err(|error| format!("the profile row was not deleted: {error}"))?;
-            if let Some(proxy_id) = orphan_proxy {
+            Ok::<_, String>(orphan_proxy.and_then(|proxy_id| {
                 dbflux_app::config_loader::delete_proxy_profile_at(&path, proxy_id)
-                    .map_err(|error| format!("the proxy row was not deleted: {error}"))?;
-            }
-            Ok::<(), String>(())
+                    .err()
+                    .map(|error| {
+                        format!(
+                            "the connection was removed, but its proxy row {proxy_id} was not: \
+                             {error}"
+                        )
+                    })
+            }))
         })
         .await
         .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?

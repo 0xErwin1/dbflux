@@ -378,10 +378,10 @@ fn an_action_without_an_audit_row_is_a_warning_that_names_the_machine() {
         warning.summary,
         "vps-agents: the action ran, but it is not in its audit log"
     );
-    let cause = warning.cause.expect("the machine's own words are kept");
-    assert!(cause.contains("vps-agents"), "{cause}");
-    assert!(cause.contains("not in that machine's audit log"), "{cause}");
-    assert!(cause.ends_with("the audit row was not written"), "{cause}");
+    assert_eq!(
+        warning.cause.as_deref(),
+        Some("the audit row was not written")
+    );
 }
 
 #[test]
@@ -389,7 +389,6 @@ fn the_audit_notice_strings_exist_in_every_shipped_language() {
     for locale in ["en", "es", "ko", "zh_Hans"] {
         for key in [
             "machines.audit_unavailable.summary",
-            "machines.audit_unavailable.cause",
             "machines.audit_unavailable.footer",
         ] {
             let text = dbflux_i18n::t!(key, locale = locale);
@@ -400,11 +399,6 @@ fn the_audit_notice_strings_exist_in_every_shipped_language() {
                 "{locale} {key} names no machine"
             );
         }
-        let cause = dbflux_i18n::t!("machines.audit_unavailable.cause", locale = locale);
-        assert!(
-            cause.contains("%{detail}"),
-            "{locale} cause keeps no detail"
-        );
     }
 }
 
@@ -479,9 +473,7 @@ fn several_actions_without_an_audit_row_say_how_many_and_keep_the_latest_words()
         warning.summary,
         "vps-agents: 3 actions ran, but they are not in its audit log"
     );
-    let cause = warning.cause.expect("the machine's own words are kept");
-    assert!(cause.contains("vps-agents"), "{cause}");
-    assert!(cause.ends_with("disk full"), "{cause}");
+    assert_eq!(warning.cause.as_deref(), Some("disk full"));
 }
 
 #[test]
@@ -496,27 +488,14 @@ fn one_action_without_an_audit_row_reads_as_before() {
 #[test]
 fn the_counted_audit_notice_strings_exist_in_every_shipped_language() {
     for locale in ["en", "es", "ko", "zh_Hans"] {
-        for key in [
-            "machines.audit_unavailable.summary_many",
-            "machines.audit_unavailable.cause_many",
-        ] {
-            let text = dbflux_i18n::t!(key, locale = locale);
-
-            assert_ne!(text, format!("{locale}.{key}"), "{locale} lacks {key}");
-            assert!(
-                text.contains("%{machine}"),
-                "{locale} {key} names no machine"
-            );
-        }
         let summary = dbflux_i18n::t!("machines.audit_unavailable.summary_many", locale = locale);
+        assert!(
+            summary.contains("%{machine}"),
+            "{locale} summary names no machine"
+        );
         assert!(
             summary.contains("%{count}"),
             "{locale} summary has no count"
-        );
-        let cause = dbflux_i18n::t!("machines.audit_unavailable.cause_many", locale = locale);
-        assert!(
-            cause.contains("%{detail}"),
-            "{locale} cause keeps no detail"
         );
     }
 }

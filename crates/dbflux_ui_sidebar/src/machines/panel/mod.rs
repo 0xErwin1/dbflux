@@ -59,20 +59,21 @@ pub struct MachinesPanel {
     records: Vec<MachineRecord>,
     /// What each machine listed when its link last connected.
     listings: HashMap<String, Vec<RemoteProfileEntry>>,
-    /// Machines whose connected link has been asked for its profiles.
+    /// Machines asked for their profiles since their link was last seen down.
     listed_for_link: HashSet<String>,
     /// What a machine answered when it could not list its profiles, until it
     /// lists them or its link leaves the connected state. Nothing asks again
     /// by itself: the machine's row offers Check again.
     listing_failures: HashMap<String, String>,
-    /// Bumped by every listing request, so a slow answer cannot replace a
-    /// newer one.
+    /// Numbers the listing requests.
     listing_generation: u64,
+    /// Each machine's latest listing request: only its answer is taken.
+    latest_listings: HashMap<String, u64>,
     watchers: HashMap<String, Task<()>>,
     /// The connections a machine is removing or replacing a credential of.
     remote_busy: HashMap<uuid::Uuid, RemoteBusy>,
-    /// Reads each connected machine's pushed events, to list its connections
-    /// again when another desktop removes one.
+    /// Reads each machine's pushed events, across its links, to list its
+    /// connections when one connects and when another desktop removes one.
     event_followers: HashMap<String, Task<()>>,
     /// Redraws a machine's row when it reports its store again.
     store_watchers: HashMap<String, Task<()>>,
@@ -118,6 +119,7 @@ impl MachinesPanel {
             listed_for_link: HashSet::new(),
             listing_failures: HashMap::new(),
             listing_generation: 0,
+            latest_listings: HashMap::new(),
             watchers: HashMap::new(),
             remote_busy: HashMap::new(),
             event_followers: HashMap::new(),
@@ -271,10 +273,18 @@ impl MachinesPanel {
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         self.retry_deadlines
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
-        for machine in &machines {
-            self.watch_link(machine.id(), true, cx);
-        }
+        self.event_followers
+            .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
+        self.latest_listings
+            .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
+        let ids: Vec<String> = machines
+            .iter()
+            .map(|machine| machine.id().to_string())
+            .collect();
         self.records = machines;
+        for machine_id in ids {
+            self.watch_link(&machine_id, true, cx);
+        }
         cx.notify();
     }
 
@@ -292,11 +302,17 @@ impl MachinesPanel {
             self.retry_deadlines.remove(machine_id);
         }
         self.watch_store(machine_id, cx);
+        // Before the state is read, so a connect this misses is seen there.
+        self.follow_events(machine_id, cx);
         let Some(mut receiver) = self.host().and_then(|host| host.subscribe(machine_id)) else {
             self.watchers.remove(machine_id);
             return;
         };
         self.note_link_state(machine_id, cx);
+        // A link that connected before this panel could list it.
+        if !self.listed_for_link.contains(machine_id) {
+            self.link_connected(machine_id, cx);
+        }
         let id = machine_id.to_string();
         let task = cx.spawn(async move |this, cx| {
             while receiver.changed().await.is_ok() {
@@ -337,7 +353,7 @@ impl MachinesPanel {
     /// attempt is seen, so the row can count down to it.
     fn note_link_state(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         let state = self.host().and_then(|host| host.link_state(machine_id));
-        self.note_listing(machine_id, state.as_ref(), cx);
+        self.note_listing(machine_id, state.as_ref());
         let Some(LinkState::Unreachable {
             attempt, retry_in, ..
         }) = state
@@ -356,24 +372,26 @@ impl MachinesPanel {
         self.ensure_ticker(cx);
     }
 
-    /// Asks a machine for its profiles each time its link connects, and
-    /// forgets that it did when the link leaves the connected state.
-    fn note_listing(
-        &mut self,
-        machine_id: &str,
-        state: Option<&LinkState>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Forgets that a machine was asked for its profiles, and what it failed
+    /// with, when its link leaves the connected state.
+    fn note_listing(&mut self, machine_id: &str, state: Option<&LinkState>) {
         if !matches!(state, Some(LinkState::Connected { .. })) {
             self.listed_for_link.remove(machine_id);
             self.listing_failures.remove(machine_id);
+        }
+    }
+
+    /// Checks the sessions of a connected machine's open connections and
+    /// lists its profiles.
+    fn link_connected(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        let state = self.host().and_then(|host| host.link_state(machine_id));
+        if !matches!(state, Some(LinkState::Connected { .. })) || self.record(machine_id).is_none()
+        {
             return;
         }
-        if self.listed_for_link.insert(machine_id.to_string()) {
-            self.drop_lost_sessions(machine_id, cx);
-            self.load_profiles(machine_id.to_string(), cx);
-            self.follow_events(machine_id, cx);
-        }
+        self.listed_for_link.insert(machine_id.to_string());
+        self.drop_lost_sessions(machine_id, cx);
+        self.load_profiles(machine_id.to_string(), cx);
     }
 
     /// A link that connected again may no longer hold the sessions of the
@@ -405,35 +423,35 @@ impl MachinesPanel {
         }
     }
 
-    /// Lists the machine's connections again when it announces that one was
-    /// removed, whoever removed it. One follower per connected link: the
-    /// previous one ends with the link's event stream.
+    /// Follows what the machine pushes. The link sends a `Resync` on every
+    /// connect, also one whose drop the state channel never showed.
     fn follow_events(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+        if self.event_followers.contains_key(machine_id) {
+            return;
+        }
         let Some(host) = self.host() else {
             return;
         };
         let mut events = host.subscribe_events(machine_id);
         let id = machine_id.to_string();
-        let follower = cx.spawn({
-            let id = id.clone();
-            async move |this, cx| {
-                while let Some(event) = events.next().await {
-                    let removed = matches!(
-                        &event,
-                        LinkEvent::Frame(frame)
-                            if matches!(frame.event, OperatorEvent::ProfileRemoved { .. })
-                    );
-                    if removed
-                        && this
-                            .update(cx, |this, cx| this.reload_listing(&id, cx))
-                            .is_err()
+        let follower = cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let updated = match event {
+                    LinkEvent::Resync => this.update(cx, |this, cx| this.link_connected(&id, cx)),
+                    LinkEvent::Frame(frame)
+                        if matches!(frame.event, OperatorEvent::ProfileRemoved { .. }) =>
                     {
-                        return;
+                        this.update(cx, |this, cx| this.reload_listing(&id, cx))
                     }
+                    LinkEvent::Frame(_) => continue,
+                };
+                if updated.is_err() {
+                    return;
                 }
             }
         });
-        self.event_followers.insert(id, follower);
+        self.event_followers
+            .insert(machine_id.to_string(), follower);
     }
 
     fn load_profiles(&mut self, machine_id: String, cx: &mut Context<Self>) {
@@ -446,6 +464,7 @@ impl MachinesPanel {
         };
         self.listing_generation += 1;
         let generation = self.listing_generation;
+        self.latest_listings.insert(machine_id.clone(), generation);
         let request = host.request(&machine_id, OperatorOp::ListProfiles);
 
         cx.spawn(async move |this, cx| {
@@ -460,7 +479,7 @@ impl MachinesPanel {
                 Err(error) => Err(error.to_string()),
             };
             this.update(cx, |this, cx| {
-                if this.listing_generation != generation {
+                if this.latest_listings.get(&machine_id) != Some(&generation) {
                     return;
                 }
                 match summaries {
@@ -479,10 +498,10 @@ impl MachinesPanel {
     }
 
     /// The machine could not list its profiles: the row says so, with what
-    /// the machine answered, and the profiles it listed before are gone.
+    /// the machine answered. What it listed before stays, and with it the open
+    /// connections, which a failed request says nothing about.
     fn fail_listing(&mut self, machine_id: &str, cause: String, cx: &mut Context<Self>) {
         self.listing_failures.insert(machine_id.to_string(), cause);
-        self.drop_listing(machine_id, cx);
         cx.notify();
     }
 
@@ -525,11 +544,6 @@ impl MachinesPanel {
     fn forget_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         self.listed_for_link.remove(machine_id);
         self.listing_failures.remove(machine_id);
-        self.drop_listing(machine_id, cx);
-    }
-
-    /// Forgets the profiles a machine listed, here and in the app state.
-    fn drop_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         self.listings.remove(machine_id);
         if let Some(app_state) = &self.app_state {
             let id = machine_id.to_string();

@@ -49,6 +49,48 @@ pub(crate) fn server_command() -> Command {
     command
 }
 
+/// Spawns the daemon of the fixture directory `directory`.
+///
+/// The daemon reads and writes `~/.aws`: it gets a home of its own, and none of
+/// the runner's AWS or proxy variables. `environment` adds back what a test
+/// wants.
+fn spawn_daemon(directory: &Path, environment: &[(String, String)]) -> Child {
+    let home = directory.join("home");
+    std::fs::create_dir_all(&home).expect("create the daemon's home");
+    let stderr = directory.join("daemon.stderr");
+    let mut command = server_command();
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_uppercase();
+        if upper.starts_with("AWS_") || upper.ends_with("_PROXY") {
+            command.env_remove(&name);
+        }
+    }
+    command
+        .arg("daemon")
+        .arg("--config")
+        .arg(directory.join("daemon.toml"))
+        .arg("--dev-bind")
+        .arg(directory.join("sockets"))
+        .env_remove("CREDENTIALS_DIRECTORY")
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", directory.join("data"))
+        .env("XDG_CONFIG_HOME", directory.join("config"))
+        .env("XDG_STATE_HOME", directory.join("state"))
+        .env("XDG_CACHE_HOME", directory.join("cache"))
+        .env_remove("WAYLAND_DISPLAY");
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(
+            std::fs::File::create(&stderr).expect("create the daemon log"),
+        ))
+        .spawn()
+        .expect("start the daemon")
+}
+
 /// One daemon process with its own data directory, socket directory and
 /// configuration.
 pub(crate) struct DaemonProcess {
@@ -133,44 +175,7 @@ impl DaemonProcess {
         }
         std::fs::write(&config, body).expect("write the daemon configuration");
 
-        // The daemon reads and writes `~/.aws`: it gets a home of its own, and
-        // none of the runner's AWS or proxy variables. `environment` adds back
-        // what a test wants.
-        let home = directory.path().join("home");
-        std::fs::create_dir_all(&home).expect("create the daemon's home");
-
-        let stderr = directory.path().join("daemon.stderr");
-        let mut command = server_command();
-        for (name, _) in std::env::vars_os() {
-            let upper = name.to_string_lossy().to_uppercase();
-            if upper.starts_with("AWS_") || upper.ends_with("_PROXY") {
-                command.env_remove(&name);
-            }
-        }
-        command
-            .arg("daemon")
-            .arg("--config")
-            .arg(&config)
-            .arg("--dev-bind")
-            .arg(&sockets)
-            .env_remove("CREDENTIALS_DIRECTORY")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", &data_home)
-            .env("XDG_CONFIG_HOME", directory.path().join("config"))
-            .env("XDG_STATE_HOME", directory.path().join("state"))
-            .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .env_remove("WAYLAND_DISPLAY");
-        for (name, value) in environment {
-            command.env(name, value);
-        }
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(
-                std::fs::File::create(&stderr).expect("create the daemon log"),
-            ))
-            .spawn()
-            .expect("start the daemon");
+        let mut child = spawn_daemon(directory.path(), environment);
         let stdout = child.stdout.take();
 
         Self {
@@ -178,6 +183,16 @@ impl DaemonProcess {
             child,
             stdout,
         }
+    }
+
+    /// Stops the daemon and starts it again on the same data, sockets and
+    /// configuration, and returns once it is ready.
+    pub(crate) fn restart(&mut self) {
+        self.send_sigterm();
+        self.wait_for_exit();
+        self.child = spawn_daemon(self.directory.path(), &[]);
+        self.stdout = self.child.stdout.take();
+        self.wait_until_ready();
     }
 
     /// Starts the daemon expecting it to serve, and asserts it came up

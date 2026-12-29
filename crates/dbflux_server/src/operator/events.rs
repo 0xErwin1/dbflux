@@ -56,6 +56,9 @@ pub(super) struct Subscription {
     state: StdMutex<QueueState>,
     ready: Notify,
     cap: usize,
+    /// Whether the connection declared `profile_edit`: a client that did not
+    /// is never sent `profile_updated`.
+    profile_edit: bool,
 }
 
 struct QueueState {
@@ -74,6 +77,7 @@ impl Subscription {
             }),
             ready: Notify::new(),
             cap: cap.max(1),
+            profile_edit: false,
         }
     }
 
@@ -191,6 +195,9 @@ impl EventHub {
             .cloned()
             .collect();
         for subscription in subscribers {
+            if matches!(event, OperatorEvent::ProfileUpdated { .. }) && !subscription.profile_edit {
+                continue;
+            }
             subscription.push(event.clone());
         }
     }
@@ -221,8 +228,15 @@ impl OperatorServer {
     /// not announced. A connection registers *before* its hello reply is
     /// written, so nothing that happens after the reply is missed, and starts
     /// its writer *after* it, so the reply is always the first frame.
-    pub(super) async fn register_events(&self, connection_id: u64) -> Arc<Subscription> {
-        let subscription = Arc::new(Subscription::new(self.events.queue_cap));
+    pub(super) async fn register_events(
+        &self,
+        connection_id: u64,
+        profile_edit: bool,
+    ) -> Arc<Subscription> {
+        let subscription = Arc::new(Subscription {
+            profile_edit,
+            ..Subscription::new(self.events.queue_cap)
+        });
         let mut polling = self.events.polling.lock().await;
         lock_or_recover(&self.events.subscribers).insert(connection_id, Arc::clone(&subscription));
         if !*polling {

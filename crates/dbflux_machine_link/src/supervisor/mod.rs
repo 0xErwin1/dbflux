@@ -129,6 +129,8 @@ pub struct MachineLink {
     state: watch::Receiver<LinkState>,
     client: ClientSlot,
     events: broadcast::Sender<LinkEvent>,
+    /// Older than the supervisor task, for the first follower.
+    first_events: Mutex<Option<broadcast::Receiver<LinkEvent>>>,
     store: watch::Receiver<Option<StoreView>>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
@@ -141,7 +143,7 @@ impl MachineLink {
         let (state_sender, state) = watch::channel(LinkState::Connecting { attempt: 1 });
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let client: ClientSlot = Arc::new(Mutex::new(None));
-        let (events, _) = broadcast::channel(LINK_EVENT_BUFFER);
+        let (events, first_events) = broadcast::channel(LINK_EVENT_BUFFER);
         let (store_sender, store) = watch::channel(None);
 
         let alive = Arc::new(());
@@ -165,6 +167,7 @@ impl MachineLink {
             state,
             client,
             events,
+            first_events: Mutex::new(Some(first_events)),
             store,
             shutdown,
             task: Some(task),
@@ -190,9 +193,14 @@ impl MachineLink {
     /// Follows the events the machine pushes, across reconnects. The link
     /// sends [`LinkEvent::Resync`] each time it connects, so a follower
     /// subscribes first and reads the lists after, and reads them again on
-    /// every `Resync`.
+    /// every `Resync`. The first call also gets what was sent since the link
+    /// started, so a link that connects at once loses nothing.
     pub fn events(&self) -> broadcast::Receiver<LinkEvent> {
-        self.events.subscribe()
+        self.first_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.events.subscribe())
     }
 
     /// What the machine last reported about its encrypted store: kept up to

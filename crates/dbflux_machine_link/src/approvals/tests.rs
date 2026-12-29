@@ -235,3 +235,60 @@ fn the_estimate_reads_as_a_count_or_as_the_reason_it_is_missing() {
         }
     );
 }
+
+#[test]
+fn a_list_keeps_what_was_pushed_after_its_request() {
+    let mut book = ApprovalBook::new();
+    book.replace(vec![approval("a", 10)]);
+    let read = book.begin_read();
+    book.apply(&OperatorEvent::ApprovalPending {
+        approval: approval("b", 20),
+    });
+    book.apply(&OperatorEvent::ApprovalDecided {
+        approval: approval("a", 10),
+    });
+
+    assert!(book.finish_read(read, Some(vec![approval("a", 10)])));
+
+    assert_eq!(ids(&book), ["b"]);
+    assert!(book.is_fresh("b"));
+}
+
+#[test]
+fn the_reply_of_a_superseded_read_is_discarded() {
+    let mut book = ApprovalBook::new();
+    let older = book.begin_read();
+    let newer = book.begin_read();
+
+    assert!(book.finish_read(newer, Some(vec![approval("b", 20)])));
+    assert!(!book.finish_read(older, Some(vec![approval("a", 10)])));
+
+    assert_eq!(ids(&book), ["b"]);
+}
+
+#[test]
+fn a_failed_read_keeps_the_list_and_stops_recording() {
+    let mut book = ApprovalBook::new();
+    book.replace(vec![approval("a", 10)]);
+    let read = book.begin_read();
+
+    assert!(book.finish_read(read, None));
+
+    assert_eq!(ids(&book), ["a"]);
+    assert!(book.since_read.is_none());
+}
+
+#[test]
+fn a_call_opened_during_a_read_is_not_marked_new_again() {
+    let mut book = ApprovalBook::new();
+    let read = book.begin_read();
+    book.apply(&OperatorEvent::ApprovalPending {
+        approval: approval("b", 20),
+    });
+    book.seen("b");
+
+    assert!(book.finish_read(read, Some(Vec::new())));
+
+    assert_eq!(ids(&book), ["b"]);
+    assert!(!book.is_fresh("b"));
+}

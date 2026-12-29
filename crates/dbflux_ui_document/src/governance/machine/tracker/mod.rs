@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use dbflux_app::machine_links::LinkEvent;
 use dbflux_ipc::daemon_socket::{PendingApprovalSummary, ProfileSummary};
-use dbflux_machine_link::{ApprovalBook, EventIntake};
+use dbflux_machine_link::{ApprovalBook, EventIntake, ListRead};
 use dbflux_ui_base::machine_approvals::MachineApproval;
 
 struct Followed {
@@ -67,11 +67,23 @@ impl ApprovalTracker {
         intake.resync
     }
 
-    /// Takes the list a machine reported as it stands.
-    pub(super) fn apply_list(&mut self, machine_id: &str, pending: Vec<PendingApprovalSummary>) {
-        if let Some(followed) = self.machines.get_mut(machine_id) {
-            followed.book.replace(pending);
-        }
+    /// See [`ApprovalBook::begin_read`].
+    pub(super) fn begin_read(&mut self, machine_id: &str) -> Option<ListRead> {
+        self.machines
+            .get_mut(machine_id)
+            .map(|followed| followed.book.begin_read())
+    }
+
+    /// See [`ApprovalBook::finish_read`].
+    pub(super) fn finish_read(
+        &mut self,
+        machine_id: &str,
+        read: ListRead,
+        pending: Option<Vec<PendingApprovalSummary>>,
+    ) -> bool {
+        self.machines
+            .get_mut(machine_id)
+            .is_some_and(|followed| followed.book.finish_read(read, pending))
     }
 
     pub(super) fn apply_profiles(&mut self, machine_id: &str, profiles: Vec<ProfileSummary>) {

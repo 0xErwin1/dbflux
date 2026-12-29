@@ -31,14 +31,18 @@ mod agents;
 mod audit;
 mod challenge;
 mod impact;
+mod read;
 mod remove;
 mod replace;
 mod slots;
+mod stored;
+mod update;
+mod withheld;
 
 pub use agents::AgentSessions;
 pub(super) use challenge::RemovalChallenges;
 
-use dbflux_core::{ConnectionEnvironment, ConnectionProfile};
+use dbflux_core::{AccessKind, ConnectionEnvironment, ConnectionProfile, ProxyProfile};
 use uuid::Uuid;
 
 use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, error_code};
@@ -53,18 +57,26 @@ pub(super) fn is_production(profile: &ConnectionProfile) -> bool {
 
 impl OperatorServer {
     /// Serves one of the profile administration operations, for a connection
-    /// that declared `profile_admin`.
+    /// that declared the capability it needs.
     pub(super) async fn handle_profile_admin_op(
         &self,
         identity: ConnectionIdentity,
         features: ClientFeatures,
         op: OperatorOp,
     ) -> Result<OperatorReply, ChannelError> {
-        if !features.profile_admin {
+        let (declared, capability) = match op {
+            OperatorOp::ReadProfile { .. } | OperatorOp::UpdateProfile { .. } => {
+                (features.profile_edit, "profile_edit")
+            }
+            _ => (features.profile_admin, "profile_admin"),
+        };
+        if !declared {
             return Err(ChannelError::new(
                 error_code::NOT_SUPPORTED,
-                "this connection did not declare the profile_admin capability in its hello, so \
-                 the daemon does not administer connections on it",
+                format!(
+                    "this connection did not declare the {capability} capability in its hello, \
+                     so the daemon does not administer connections on it"
+                ),
             ));
         }
         match op {
@@ -113,6 +125,22 @@ impl OperatorServer {
                     kind: replaced.kind,
                     sessions_closed: replaced.sessions_closed,
                     warning: replaced.warning,
+                })
+            }
+            OperatorOp::ReadProfile { profile_id } => Ok(OperatorReply::ProfileSettings {
+                settings: Box::new(self.read_profile(&profile_id).await?),
+            }),
+            OperatorOp::UpdateProfile { update } => {
+                let updated = self.update_profile(identity.uid, features, *update).await?;
+                let (auth_profile_name, auth_profile_added) = updated
+                    .auth
+                    .map_or((None, None), |(name, added)| (Some(name), Some(added)));
+                Ok(OperatorReply::ProfileUpdated {
+                    profile_id: updated.profile_id,
+                    sessions_closed: updated.sessions_closed,
+                    warning: updated.warning,
+                    auth_profile_name,
+                    auth_profile_added,
                 })
             }
             _ => Err(ChannelError::new(
@@ -165,5 +193,39 @@ impl OperatorServer {
                     format!("no profile with id {profile_id}"),
                 )
             })
+    }
+}
+
+/// The id of the saved proxy `profile` goes through.
+fn proxy_of(profile: &ConnectionProfile) -> Option<Uuid> {
+    match profile.access_kind {
+        Some(AccessKind::Proxy { proxy_profile_id }) => Some(proxy_profile_id),
+        _ => profile.proxy_profile_id,
+    }
+}
+
+impl OperatorServer {
+    /// The row of the saved proxy `profile` goes through, when it has one.
+    async fn saved_proxy(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Result<Option<ProxyProfile>, ChannelError> {
+        let (Some(proxy_id), Some(path)) =
+            (proxy_of(profile), self.state.profile_store_path.clone())
+        else {
+            return Ok(None);
+        };
+        let internal = |reason: String| {
+            ChannelError::new(
+                error_code::INTERNAL,
+                format!("the saved proxy could not be read: {reason}"),
+            )
+        };
+        tokio::task::spawn_blocking(move || {
+            dbflux_app::config_loader::load_proxy_profile_at(&path, proxy_id)
+        })
+        .await
+        .map_err(|error| internal(error.to_string()))?
+        .map_err(|error| internal(error.to_string()))
     }
 }

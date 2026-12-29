@@ -81,6 +81,7 @@ mod operator_protocol;
 #[cfg(unix)]
 mod peer;
 mod profile_admin;
+mod profile_edit;
 mod sso_login;
 #[cfg(unix)]
 pub use activation::{
@@ -119,6 +120,7 @@ pub use peer::{
     AcceptOutcome, PeerConnection, PeerPolicy, PeerRefusal, connect_daemon_socket, current_uid,
 };
 pub use profile_admin::{BoundAgent, ProfileImpact, ProfileSecretSlot, SecretKind};
+pub use profile_edit::{ProfileSettings, ProfileUpdate, StoredCredential};
 pub use sso_login::{SsoLoginOutcome, is_aws_verification_url};
 
 #[cfg(test)]

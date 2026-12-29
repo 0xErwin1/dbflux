@@ -188,19 +188,7 @@ impl OperatorServer {
         }
         let proxy_authenticates = self.proxy_authenticates(&profile).await;
         if !carried_kinds(&profile, proxy_authenticates).contains(&kind) {
-            return Err(self
-                .refuse_replacement(
-                    uid,
-                    profile_id,
-                    kind,
-                    error_code::SECRET_NOT_CARRIED,
-                    format!(
-                        "the connection '{}' does not carry a {}; nothing was stored",
-                        profile.name,
-                        kind.wire_name()
-                    ),
-                )
-                .await);
+            return Err(self.refuse_not_carried(uid, &profile, kind).await);
         }
         if let Err(refusal) = self.require_writable_store("replacing a stored credential") {
             return Err(self
@@ -219,8 +207,9 @@ impl OperatorServer {
         .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?
     }
 
-    /// Writes the required audit row, then the store, then closes the
-    /// connection's sessions and announces the change.
+    /// Under the registry's write lock: checks the connection again, writes
+    /// the required audit row, then the store. Then closes the connection's
+    /// sessions and announces the change.
     async fn finish_replacement(
         &self,
         uid: u32,
@@ -228,6 +217,17 @@ impl OperatorServer {
         kind: SecretKind,
         plan: Plan,
     ) -> Result<ReplacedSecret, ChannelError> {
+        let manager = self.state.profile_manager.write().await;
+        let Some(profile) = manager.find_by_id(profile.id).cloned() else {
+            return Err(ChannelError::new(
+                error_code::UNKNOWN_PROFILE,
+                format!("no profile with id {}", profile.id),
+            ));
+        };
+        let proxy_authenticates = self.proxy_authenticates(&profile).await;
+        if !carried_kinds(&profile, proxy_authenticates).contains(&kind) {
+            return Err(self.refuse_not_carried(uid, &profile, kind).await);
+        }
         if let Err(failure) = operator_audit::write_required(
             &self.state,
             audit::replacement_event(uid, &profile, kind),
@@ -281,6 +281,8 @@ impl OperatorServer {
             }
         };
 
+        drop(manager);
+
         let sessions_closed = self.close_profile_sessions(&profile.id.to_string()).await;
         self.events.announce(&OperatorEvent::SecretReplaced {
             profile_id: profile.id.to_string(),
@@ -291,6 +293,26 @@ impl OperatorServer {
             sessions_closed,
             warning,
         })
+    }
+
+    async fn refuse_not_carried(
+        &self,
+        uid: u32,
+        profile: &ConnectionProfile,
+        kind: SecretKind,
+    ) -> ChannelError {
+        self.refuse_replacement(
+            uid,
+            &profile.id.to_string(),
+            kind,
+            error_code::SECRET_NOT_CARRIED,
+            format!(
+                "the connection '{}' does not carry a {}; nothing was stored",
+                profile.name,
+                kind.wire_name()
+            ),
+        )
+        .await
     }
 
     async fn refuse_replacement(

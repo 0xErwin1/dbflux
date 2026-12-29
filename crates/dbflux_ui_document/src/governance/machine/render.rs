@@ -406,14 +406,10 @@ impl McpApprovalsView {
                     ),
                 )
                 .id("approval-machine-unreachable")
-                .with_body(dbflux_i18n::t!(
-                    "document.governance.machine.unreachable_body",
-                    detail = detail.clone(),
-                    machine = machine.clone()
-                ))
+                .with_body(detail.clone())
                 .into_any_element(),
             ),
-            (None, super::Reach::Connected { .. }) => None,
+            (None, super::Reach::Connected) => None,
         };
 
         let body: AnyElement = match state {
@@ -433,6 +429,23 @@ impl McpApprovalsView {
             ))
             .into_any_element(),
         };
+
+        let machine_line = div()
+            .id("approval-machine-line")
+            .flex()
+            .items_center()
+            .gap(ApprovalsMetrics::VALUE_ICON_GAP)
+            .text_size(ApprovalsMetrics::META_FONT)
+            .text_color(theme.muted_foreground)
+            .child(
+                Icon::new(AppIcon::Server)
+                    .size(ApprovalsMetrics::VALUE_ICON)
+                    .color(theme.muted_foreground),
+            )
+            .child(dbflux_i18n::t!(
+                "machines.editor.runs_on",
+                machine = machine.clone()
+            ));
 
         let decidable =
             source.reachable() && note.is_none() && matches!(state, Some(DetailState::Loaded(_)));
@@ -488,6 +501,7 @@ impl McpApprovalsView {
                     .gap(ApprovalsMetrics::SECTION_GAP)
                     .px(ApprovalsMetrics::DETAIL_PADDING_X)
                     .py(ApprovalsMetrics::SECTION_GAP)
+                    .child(machine_line)
                     .when_some(banner, |detail, banner| detail.child(banner))
                     .child(body),
             )
@@ -496,8 +510,8 @@ impl McpApprovalsView {
     }
 
     /// The reason field and the decision buttons, shared by the call of this
-    /// computer and the call of a machine. A machine's call adds the line
-    /// that says what Approve does there.
+    /// computer and the call of a machine. Approve does not run a machine's
+    /// call, so its button does not say it does.
     pub(in crate::governance) fn render_decision_footer(
         &self,
         enabled: bool,
@@ -568,17 +582,5 @@ impl McpApprovalsView {
                             })),
                     ),
             )
-            .when(machine_call, |footer| {
-                footer.child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .px(ApprovalsMetrics::DETAIL_PADDING_X)
-                        .pb(ApprovalsMetrics::FOOTER_PADDING_Y)
-                        .text_size(ApprovalsMetrics::META_FONT)
-                        .text_color(theme.muted_foreground)
-                        .child(dbflux_i18n::t!("document.governance.machine.approve_hint")),
-                )
-            })
     }
 }

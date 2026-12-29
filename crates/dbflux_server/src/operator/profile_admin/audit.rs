@@ -160,3 +160,84 @@ pub(super) fn replacement_refused_event(
     )
     .with_error(code, "the replacement was refused")
 }
+
+/// The settings of a connection changed, written before anything is. It names
+/// the fields and credentials that change and never a value of one.
+pub(super) fn update_event(
+    uid: u32,
+    profile_id: &str,
+    name: &str,
+    fields: &[String],
+    stored: &[&str],
+    removed: &[String],
+) -> EventRecord {
+    base(
+        uid,
+        "operator_update_profile",
+        EventOutcome::Success,
+        profile_id,
+        format!(
+            "Operator uid {uid} updated profile '{name}' ({profile_id}): fields [{}], \
+             credentials stored [{}], credentials removed [{}]",
+            fields.join(", "),
+            stored.join(", "),
+            removed.join(", ")
+        ),
+    )
+    .with_details_json(
+        serde_json::json!({
+            "profile_id": profile_id,
+            "fields": fields,
+            "stored": stored,
+            "removed": removed,
+        })
+        .to_string(),
+    )
+}
+
+/// An update that was refused or failed, with the names of the credentials it
+/// sent and cleared.
+pub(super) fn update_refused_event(
+    uid: u32,
+    profile_id: &str,
+    code: &str,
+    sent: &[String],
+    cleared: &[String],
+) -> EventRecord {
+    base(
+        uid,
+        "operator_update_profile",
+        EventOutcome::Failure,
+        profile_id,
+        format!(
+            "Operator uid {uid} tried to update profile {profile_id} and the daemon refused it \
+             ({code}); credentials sent [{}], cleared [{}]",
+            sent.join(", "),
+            cleared.join(", ")
+        ),
+    )
+    .with_error(code, "the update was refused")
+}
+
+/// What a failed update could not put back.
+pub(super) fn update_incomplete_event(
+    uid: u32,
+    profile_id: &str,
+    cleanup: &[String],
+) -> EventRecord {
+    base(
+        uid,
+        "operator_update_profile",
+        EventOutcome::Failure,
+        profile_id,
+        format!(
+            "Operator uid {uid} tried to update profile {profile_id}; the update failed and \
+             could not be fully undone ({})",
+            cleanup.join("; ")
+        ),
+    )
+    .with_error(
+        "update_incomplete",
+        "the previous settings may not be whole",
+    )
+}

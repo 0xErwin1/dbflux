@@ -640,7 +640,7 @@ fn the_reason_field_says_what_the_text_is_for(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_detail_lays_its_eight_fields_out_in_two_rows_of_four(cx: &mut TestAppContext) {
+fn the_detail_lays_its_seven_fields_out_in_rows_of_four(cx: &mut TestAppContext) {
     let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
     select(&opened, window, "a");
 
@@ -648,14 +648,16 @@ fn the_detail_lays_its_eight_fields_out_in_two_rows_of_four(cx: &mut TestAppCont
     let client = bounds_of(&frame, "approval-field-client");
     let classification = bounds_of(&frame, "approval-field-classification");
     let policy = bounds_of(&frame, "approval-field-policy");
+    let rows = bounds_of(&frame, "approval-field-rows-affected");
     let transaction = bounds_of(&frame, "approval-field-transaction");
 
     assert_eq!(client.origin.y, classification.origin.y);
     assert!(classification.origin.x > client.origin.x);
-    assert!(policy.origin.y > client.origin.y);
-    assert_eq!(policy.origin.x, client.origin.x);
-    assert_eq!(policy.origin.y, transaction.origin.y);
-    assert!(transaction.origin.x > policy.origin.x);
+    assert_eq!(policy.origin.y, client.origin.y);
+    assert!(rows.origin.y > client.origin.y);
+    assert_eq!(rows.origin.x, client.origin.x);
+    assert_eq!(rows.origin.y, transaction.origin.y);
+    assert!(transaction.origin.x > rows.origin.x);
 }
 
 #[gpui::test]
@@ -1042,4 +1044,100 @@ fn nothing_is_counted_when_no_decision_was_sent(cx: &mut TestAppContext) {
             .get("machine_approval")
             .is_none()
     );
+}
+
+#[gpui::test]
+fn a_list_requested_before_a_push_does_not_undo_it(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    let list_reads = |opened: &Opened| {
+        requests(opened)
+            .iter()
+            .filter(|op| matches!(op, OperatorOp::ListPendingApprovals))
+            .count()
+    };
+    opened.host.disconnect(&opened.machine_id);
+    wait_for(window, &opened, |_| {
+        opened.host.link_state(&opened.machine_id) == Some(dbflux_machine_link::LinkState::Stopped)
+    });
+    opened
+        .machine
+        .hold(|op| matches!(op, OperatorOp::ListPendingApprovals));
+    let before = list_reads(&opened);
+    opened
+        .host
+        .reconnect(&opened.machine_id)
+        .expect("the link restarts");
+    wait_for(window, &opened, |_| list_reads(&opened) > before);
+
+    let arrived = summary("c", "create_index", 300);
+    opened.machine.push(OperatorEvent::ApprovalPending {
+        approval: arrived.clone(),
+    });
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| source.book.items().len() == 2)
+    });
+    opened.machine.release(OperatorReply::PendingApprovals {
+        pending: vec![summary("b", "delete_records", 200)],
+    });
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| {
+                source
+                    .book
+                    .items()
+                    .iter()
+                    .any(|item| item.pending_id == "b")
+            })
+    });
+
+    assert_eq!(row_ids(&opened, window), ["b", "c"]);
+}
+
+#[gpui::test]
+fn a_replaced_link_is_followed_again_and_decisions_come_back(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+    opened.host.disconnect(&opened.machine_id);
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| !source.reachable())
+    });
+
+    opened
+        .host
+        .reconnect(&opened.machine_id)
+        .expect("the link restarts");
+    let reachable = |view: &McpApprovalsView| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| source.reachable())
+    };
+    for _ in 0..300 {
+        // The view looks for the new link on a timer.
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        window.run_until_parked();
+        if window.update(|_, cx| reachable(opened.view.read(cx))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(window.update(|_, cx| reachable(opened.view.read(cx))));
+
+    select(&opened, window, "a");
+    window.update(|window, cx| {
+        opened
+            .view
+            .update(cx, |view, cx| view.approve_selected(window, cx));
+    });
+    wait_for(window, &opened, |_| {
+        requests(&opened)
+            .iter()
+            .any(|op| matches!(op, OperatorOp::ApproveExecution { .. }))
+    });
 }
