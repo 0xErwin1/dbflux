@@ -1810,7 +1810,9 @@ write cannot end after a newer change and undo it. The server matches on bucket 
 key alone, so it holds across sessions, profiles and credentials, and also refuses the
 same names on an unrelated endpoint while the write lasts. It does not cover writes
 made by anything other than this server, deleting the bucket, or a server restarted
-while the store is still receiving an upload.
+while the store is still receiving an upload. It also does not order a copy or a new
+folder against a save: a long `Copy` or `CreateEmpty` onto a key that began before the
+save can end after it and replace what was saved.
 
 ### Granular schema calls
 

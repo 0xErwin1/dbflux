@@ -1,7 +1,7 @@
 //! The temporary files of transfers: private to this user, named here and
 //! removed with the transfer that made them.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 
 use dbflux_core::DbError;
@@ -13,13 +13,22 @@ pub(super) struct SpoolFile {
     /// Held while the transfer lives, so another process that starts on this
     /// directory knows the file is not left over.
     #[cfg(unix)]
-    _held: File,
+    _held: Option<File>,
 }
 
 impl SpoolFile {
     /// A new empty file in `directory`, and its handle for writing.
     #[allow(clippy::result_large_err)]
     pub(super) fn create(directory: &Path) -> Result<(Self, File), DbError> {
+        Self::create_locked(directory, File::try_lock)
+    }
+
+    /// [`Self::create`] taking the file's lock through `lock`.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn create_locked(
+        directory: &Path,
+        lock: impl FnOnce(&File) -> Result<(), TryLockError>,
+    ) -> Result<(Self, File), DbError> {
         let path = directory.join(format!("{PREFIX}{}", uuid::Uuid::new_v4()));
         let created = make_private(directory).and_then(|()| {
             let mut options = OpenOptions::new();
@@ -29,15 +38,13 @@ impl SpoolFile {
             options.open(&path)
         });
 
+        #[cfg(not(unix))]
+        drop(lock);
         let opened = created.and_then(|file| {
             #[cfg(unix)]
-            let spool = {
-                let held = file.try_clone()?;
-                held.try_lock()?;
-                Self {
-                    path: path.clone(),
-                    _held: held,
-                }
+            let spool = Self {
+                _held: hold(&file, lock).inspect_err(|_| remove(&path))?,
+                path: path.clone(),
             };
             #[cfg(not(unix))]
             let spool = Self { path: path.clone() };
@@ -58,6 +65,24 @@ impl SpoolFile {
 
     pub(super) fn remove(&self) {
         remove(&self.path);
+    }
+}
+
+/// A handle that keeps `file` locked, or none on a file system that has no
+/// locks. Its files are then never taken for left over, since no process can
+/// lock them either.
+#[cfg(unix)]
+fn hold(
+    file: &File,
+    lock: impl FnOnce(&File) -> Result<(), TryLockError>,
+) -> std::io::Result<Option<File>> {
+    let held = file.try_clone()?;
+    match lock(&held) {
+        Ok(()) => Ok(Some(held)),
+        Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

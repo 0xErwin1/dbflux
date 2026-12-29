@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use dbflux_core::{Connection, DbError, ObjectStoreConnection};
 use uuid::Uuid;
 
+use self::spool::SpoolFile;
 use super::{CONTENT_CHUNK_BYTES, ObjectStoreRequest, ObjectStoreResponse};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -124,6 +125,9 @@ pub struct ObjectTransfers {
     directory: PathBuf,
     limits: TransferLimits,
     state: Mutex<State>,
+    /// Makes every thread start fail, as a system out of threads does.
+    #[cfg(test)]
+    refuse_threads: AtomicBool,
 }
 
 #[derive(Default)]
@@ -204,6 +208,11 @@ impl Transfer {
         matches!(&self.work, Work::Write(write) if write.committing())
     }
 
+    /// Whether the store was ever asked to write this transfer.
+    fn commit_started(&self) -> bool {
+        matches!(&self.work, Work::Write(write) if write.commit_started())
+    }
+
     /// Whether a thread of this transfer is in a store call.
     fn busy(&self) -> bool {
         self.committing() || matches!(&self.work, Work::Copy(copy) if copy.running())
@@ -274,9 +283,15 @@ struct Running {
     transfers: Arc<ObjectTransfers>,
     id: Uuid,
     job: Arc<Job>,
-    /// The subject of a write until its record is made.
-    unrecorded: Option<Arc<Subject>>,
+    /// A write until its thread has recorded it.
+    unrecorded: Option<Unrecorded>,
     lost: &'static str,
+}
+
+struct Unrecorded {
+    subject: Arc<Subject>,
+    file: Arc<SpoolFile>,
+    spooled: Arc<AtomicU64>,
 }
 
 impl Running {
@@ -290,8 +305,11 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         // Before the job ends, so whoever waits for it finds the row written.
-        if let Some(subject) = self.unrecorded.take() {
-            subject.record(Some(self.lost.to_string()));
+        // The file goes first: the audit database is on the disk it fills.
+        if let Some(write) = self.unrecorded.take() {
+            write.file.remove();
+            write.spooled.store(0, Ordering::SeqCst);
+            *lock(&self.job.notice) = write.subject.record(Some(self.lost.to_string()));
         }
         {
             let mut outcome = lock(&self.job.outcome);
@@ -363,6 +381,8 @@ impl ObjectTransfers {
             directory,
             limits,
             state: Mutex::default(),
+            #[cfg(test)]
+            refuse_threads: AtomicBool::new(false),
         })
     }
 
@@ -403,11 +423,11 @@ impl ObjectTransfers {
     }
 
     /// Ends a write whose profile no longer allows it, before it is committed.
-    /// `None` when there is no such write left to stop.
+    /// `None` when there is no such write, or its upload already started.
     pub fn refuse_commit(&self, owner: &str, id: Uuid, reason: &str) -> Option<TransferFailure> {
         let transfer = self
             .take(|held, transfer| {
-                held == id && transfer.subject.owner == owner && !transfer.committing()
+                held == id && transfer.subject.owner == owner && !transfer.commit_started()
             })
             .pop()?;
 
@@ -540,8 +560,7 @@ impl ObjectTransfers {
         let id = Uuid::new_v4();
         state.transfers.insert(id, transfer);
         if !state.sweeping {
-            state.sweeping = true;
-            self.sweep_while_busy();
+            state.sweeping = self.sweep_while_busy();
         }
         Ok(id)
     }
@@ -663,11 +682,49 @@ impl ObjectTransfers {
         }
     }
 
-    /// Ends idle transfers until none is left.
-    fn sweep_while_busy(self: &Arc<Self>) {
+    /// Starts `work` on a thread of its own. `work` is dropped here when the
+    /// system refuses the thread, so no lock may be held that its drop takes.
+    fn start_thread(&self, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.refuse_threads.load(Ordering::SeqCst) {
+            drop(work);
+            return Err(std::io::Error::other("no thread"));
+        }
+        std::thread::Builder::new().spawn(work).map(drop)
+    }
+
+    /// Runs the store call `running` waits for on a thread of its own. When
+    /// the thread cannot start, the call ends here with `unstarted`, on the
+    /// calling thread, which must not hold the state.
+    fn run_store_call(
+        &self,
+        running: Running,
+        unstarted: &'static str,
+        work: impl FnOnce(Running) + Send + 'static,
+    ) {
+        let slot = Arc::new(Mutex::new(Some(running)));
+        let taken = Arc::clone(&slot);
+        let started = self.start_thread(move || {
+            let running = lock(&taken).take();
+            if let Some(running) = running {
+                work(running);
+            }
+        });
+        if let Err(error) = started {
+            log::warn!("could not start an object transfer's thread: {error}");
+            let running = lock(&slot).take();
+            if let Some(mut running) = running {
+                running.lost = unstarted;
+            }
+        }
+    }
+
+    /// Ends idle transfers until none is left. False when the thread did not
+    /// start, so the next transfer tries again.
+    fn sweep_while_busy(self: &Arc<Self>) -> bool {
         let transfers = Arc::downgrade(self);
         let interval = (self.limits.idle_timeout / 2).min(SWEEP_INTERVAL);
-        std::thread::spawn(move || {
+        let started = self.start_thread(move || {
             loop {
                 std::thread::sleep(interval);
                 let Some(transfers) = transfers.upgrade() else {
@@ -681,6 +738,10 @@ impl ObjectTransfers {
                 }
             }
         });
+        if let Err(error) = &started {
+            log::warn!("could not start the sweep of idle object transfers: {error}");
+        }
+        started.is_ok()
     }
 }
 

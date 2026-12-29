@@ -713,7 +713,7 @@ async fn a_chunk_after_the_commit_does_not_end_the_write_under_way() {
 async fn a_long_commit_outlives_the_idle_time_and_is_done_only_once() {
     let mut machine = Machine::start_with(ProfileSetup {
         transfer_limits: Some(TransferLimits {
-            idle_timeout: Duration::from_millis(100),
+            idle_timeout: Duration::from_secs(2),
             ..limits()
         }),
         ..ProfileSetup::default()
@@ -727,7 +727,7 @@ async fn a_long_commit_outlives_the_idle_time_and_is_done_only_once() {
         .await
         .expect("answered");
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     release.send(()).expect("release the upload");
 
     assert_eq!(machine.commit(&id).await.expect("commit"), "Done");

@@ -2,6 +2,7 @@
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dbflux_core::{Connection, DbError, ObjectMetadata, object_changed_while_read};
 use uuid::Uuid;
@@ -70,7 +71,7 @@ impl ObjectTransfers {
         connection: &Arc<dyn Connection>,
         mut subject: Subject,
         range: Option<(u64, u64)>,
-    ) -> Result<Handled, DbError> {
+    ) -> Result<Handled, TransferFailure> {
         let store = store_of(connection.as_ref())?;
         let version = store.head_object(&subject.bucket, &subject.key)?;
         let (start, end) = range.unwrap_or((0, version.size_bytes));
@@ -153,14 +154,15 @@ impl ObjectTransfers {
         subject: Subject,
         version: &ObjectMetadata,
         start: u64,
-    ) -> Result<Handled, DbError> {
+    ) -> Result<Handled, TransferFailure> {
         let object_size = version.size_bytes;
         if object_size > self.limits.max_object_bytes {
             return Err(DbError::query_failed(format!(
                 "the object is larger than {}, the largest the server copies for a store that \
                  cannot read part of an object",
                 size_text(self.limits.max_object_bytes)
-            )));
+            ))
+            .into());
         }
 
         let size = subject.size;
@@ -179,11 +181,13 @@ impl ObjectTransfers {
         let running = Running {
             transfers: Arc::clone(self),
             id,
-            job,
+            job: Arc::clone(&job),
             unrecorded: None,
             lost: "the driver stopped while it was copying the object",
         };
-        std::thread::spawn(move || {
+        let unstarted = "the server could not start a thread to copy the object";
+
+        self.run_store_call(running, unstarted, move |running| {
             let outcome = store_of(connection.as_ref())
                 .and_then(|store| store.download_object(&bucket, &key, file.path()));
             drop(file);
@@ -198,6 +202,10 @@ impl ObjectTransfers {
                 None,
             );
         });
+        // A copy that could not start is known by now, and ends the read here.
+        if let Some(Err(error)) = job.wait(Duration::ZERO) {
+            return Err(self.fail(id, error));
+        }
 
         Ok(Handled::of(ObjectStoreResponse::Preparing {
             transfer_id: id,

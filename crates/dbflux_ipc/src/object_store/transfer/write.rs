@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use super::spool::SpoolFile;
 use super::{
-    Handled, Job, ObjectTransfers, Running, Subject, Transfer, TransferFailure, Work, lock,
-    not_running, size_text, still_finishing, store_of,
+    Handled, Job, ObjectTransfers, Running, Subject, Transfer, TransferFailure, Unrecorded, Work,
+    lock, not_running, size_text, still_finishing, store_of,
 };
 use crate::object_store::ObjectStoreResponse;
 
@@ -19,13 +19,17 @@ pub(super) struct Write {
     content_type: Option<String>,
     file: Arc<SpoolFile>,
     /// The open file and how much of the object it holds.
-    written: Mutex<(std::fs::File, u64)>,
+    pub(super) written: Mutex<(std::fs::File, u64)>,
     commit: Mutex<Option<Arc<Job>>>,
 }
 
 impl Write {
     pub(super) fn committing(&self) -> bool {
         lock(&self.commit).as_ref().is_some_and(|job| job.running())
+    }
+
+    pub(super) fn commit_started(&self) -> bool {
+        lock(&self.commit).is_some()
     }
 
     pub(super) fn remove_file(&self) {
@@ -146,8 +150,9 @@ impl ObjectTransfers {
     }
 
     /// The upload of `transfer`, started if it was not yet. The state stays
-    /// locked from the check that the transfer and its key are free to the
-    /// start, so nothing ends it or commits the same key in between.
+    /// locked from the check that the transfer and its key are free until the
+    /// commit is marked, so nothing ends it or commits the same key in
+    /// between. The thread starts after the lock is released.
     pub(super) fn start_commit(
         self: &Arc<Self>,
         id: Uuid,
@@ -156,7 +161,10 @@ impl ObjectTransfers {
         let Work::Write(write) = &transfer.work else {
             return Err(not_running().into());
         };
-        let refusal = {
+        // Read before the state is locked: a chunk holds this while it writes
+        // to disk.
+        let complete = lock(&write.written).1 == transfer.subject.size;
+        let prepared = {
             let state = lock(&self.state);
             if !state.transfers.contains_key(&id) || transfer.abandoned() {
                 return Err(not_running().into());
@@ -165,22 +173,29 @@ impl ObjectTransfers {
                 return Ok(Arc::clone(job));
             }
             let subject = &transfer.subject;
-            if lock(&write.written).1 != subject.size {
-                DbError::query_failed("not all of the content arrived, so nothing was written")
+            if !complete {
+                Err(DbError::query_failed(
+                    "not all of the content arrived, so nothing was written",
+                ))
             } else if state
                 .written_key(&subject.bucket, |key| key == subject.key)
                 .is_some()
             {
-                still_finishing(&subject.bucket, &subject.key)
+                Err(still_finishing(&subject.bucket, &subject.key))
             } else {
                 let job = Arc::new(Job::default());
                 *lock(&write.commit) = Some(Arc::clone(&job));
-                self.upload(id, transfer, write, Arc::clone(&job));
-                return Ok(job);
+                Ok(job)
             }
         };
 
-        Err(self.fail(id, refusal))
+        match prepared {
+            Ok(job) => {
+                self.upload(id, transfer, write, Arc::clone(&job));
+                Ok(job)
+            }
+            Err(refusal) => Err(self.fail(id, refusal)),
+        }
     }
 
     fn upload(self: &Arc<Self>, id: Uuid, transfer: &Transfer, write: &Write, job: Arc<Job>) {
@@ -189,16 +204,21 @@ impl ObjectTransfers {
         let connection = Arc::clone(&write.connection);
         let content_type = write.content_type.clone();
         let file = Arc::clone(&write.file);
-        let mut running = Running {
+        let running = Running {
             transfers: Arc::clone(self),
             id,
             job,
-            unrecorded: Some(Arc::clone(&subject)),
+            unrecorded: Some(Unrecorded {
+                subject: Arc::clone(&subject),
+                file: Arc::clone(&file),
+                spooled: Arc::clone(&spooled),
+            }),
             lost: "the driver stopped while it was writing the object: it may or may not have \
                    been stored",
         };
+        let unstarted = "the server could not start the upload, so nothing was written";
 
-        std::thread::spawn(move || {
+        self.run_store_call(running, unstarted, move |mut running| {
             let outcome = store_of(connection.as_ref()).and_then(|store| {
                 store.upload_object(
                     &subject.bucket,

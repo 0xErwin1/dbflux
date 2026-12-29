@@ -3,8 +3,10 @@
 
 #![allow(clippy::result_large_err)]
 
+use std::fs::TryLockError;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use dbflux_core::{
@@ -15,7 +17,8 @@ use dbflux_core::{
 };
 use uuid::Uuid;
 
-use super::{Handled, ObjectTransfers, TransferEnd, TransferLimits, TransferRecorder};
+use super::spool::SpoolFile;
+use super::{Handled, ObjectTransfers, TransferEnd, TransferLimits, TransferRecorder, Work};
 use crate::object_store::{Content, ObjectStoreRequest as Request, ObjectStoreResponse};
 
 const OBJECT: &[u8] = b"0123456789abcdef";
@@ -23,6 +26,8 @@ const OBJECT: &[u8] = b"0123456789abcdef";
 #[derive(Default)]
 struct Store {
     uploads: Mutex<usize>,
+    panics: AtomicBool,
+    no_ranges: AtomicBool,
 }
 
 fn not_here<T>() -> Result<T, DbError> {
@@ -90,7 +95,7 @@ impl ObjectStoreConnection for Store {
         Ok(OBJECT.to_vec())
     }
     fn supports_range_reads(&self) -> bool {
-        true
+        !self.no_ranges.load(Ordering::SeqCst)
     }
     fn get_object_range(
         &self,
@@ -119,6 +124,7 @@ impl ObjectStoreConnection for Store {
         _source_path: &Path,
         _content_type: Option<&str>,
     ) -> Result<(), DbError> {
+        assert!(!self.panics.load(Ordering::SeqCst), "the driver panics");
         *self.uploads.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         Ok(())
     }
@@ -195,13 +201,17 @@ fn files(directory: &Path) -> usize {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_limits(TransferLimits::default())
+    }
+
+    fn with_limits(limits: TransferLimits) -> Self {
         let store = Arc::new(Store::default());
         let directory =
             std::env::temp_dir().join(format!("dbflux-transfer-test-{}", Uuid::new_v4()));
         Self {
             connection: store.clone(),
             store,
-            transfers: ObjectTransfers::new(directory.clone(), TransferLimits::default()),
+            transfers: ObjectTransfers::new(directory.clone(), limits),
             directory,
             records: Arc::default(),
         }
@@ -248,6 +258,16 @@ impl Fixture {
             ObjectStoreResponse::WriteStarted { transfer_id } => transfer_id,
             other => panic!("{other:?}"),
         }
+    }
+
+    fn commit(&self, transfer_id: Uuid) -> Result<Handled, super::TransferFailure> {
+        self.ask(Request::WriteCommit { transfer_id }, None)
+    }
+
+    fn refuse_threads(&self, refuse: bool) {
+        self.transfers
+            .refuse_threads
+            .store(refuse, Ordering::SeqCst);
     }
 
     fn chunk(&self, transfer_id: Uuid, offset: u64) -> Result<Handled, super::TransferFailure> {
@@ -358,4 +378,187 @@ fn a_transfer_directory_open_to_others_is_closed_before_use() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+/// What `work` returns, or `None` when it hangs.
+fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || sender.send(work()));
+    receiver.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{what} did not happen");
+}
+
+#[test]
+fn an_upload_whose_thread_cannot_start_fails_and_leaves_nothing_taken() {
+    let fixture = Fixture::new();
+    let id = fixture.begin_write(None);
+    fixture.chunk(id, 0).expect("chunk");
+    fixture.refuse_threads(true);
+    let (transfers, connection) = (Arc::clone(&fixture.transfers), fixture.connection.clone());
+    let recorder = fixture.recorder(Some("not recorded"));
+
+    let committed = within(move || {
+        let request = Request::WriteCommit { transfer_id: id };
+        transfers
+            .handle("session", &connection, request, recorder)
+            .map(|handled| handled.response)
+    });
+    // A hung commit holds the state, which dropping the fixture would wait on.
+    let Some(committed) = committed else {
+        std::mem::forget(fixture);
+        panic!("the commit hung");
+    };
+
+    let failure = committed.expect_err("the upload did not start");
+    assert!(
+        failure.error.to_string().contains("nothing was written"),
+        "{}",
+        failure.error
+    );
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0]
+            .0
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("nothing was"))
+    );
+    assert_eq!(records[0].1, 0, "the file was still there");
+    assert_eq!(files(&fixture.directory), 0);
+    fixture.refuse_threads(false);
+    let again = fixture.begin_write(None);
+    fixture.chunk(again, 0).expect("chunk");
+    fixture.commit(again).expect("the key is free");
+}
+
+#[test]
+fn a_copy_whose_thread_cannot_start_fails_at_once_and_leaves_nothing() {
+    let fixture = Fixture::new();
+    fixture.store.no_ranges.store(true, Ordering::SeqCst);
+    fixture.refuse_threads(true);
+
+    let read = fixture.ask(
+        Request::ReadBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            range: None,
+        },
+        None,
+    );
+
+    assert!(read.is_err(), "the copy did not start");
+    assert_eq!(fixture.records().len(), 1);
+    assert_eq!(files(&fixture.directory), 0);
+}
+
+#[test]
+fn a_repeated_commit_of_a_stored_write_is_not_refused() {
+    let fixture = Fixture::new();
+    let id = fixture.begin_write(None);
+    fixture.chunk(id, 0).expect("chunk");
+    let held = fixture.transfers.transfer("session", id).expect("held");
+    fixture.transfers.start_commit(id, &held).expect("started");
+    wait_for("the upload", || !held.committing());
+
+    let refused = fixture
+        .transfers
+        .refuse_commit("session", id, "read-only now");
+
+    assert!(refused.is_none(), "a stored write was reported as refused");
+    let done = fixture.commit(id).expect("done").response;
+    assert!(matches!(done, ObjectStoreResponse::Done), "{done:?}");
+}
+
+#[test]
+fn a_panic_frees_the_file_before_the_record_and_keeps_its_notice() {
+    let fixture = Fixture::new();
+    fixture.store.panics.store(true, Ordering::SeqCst);
+    let request = Request::WriteBegin {
+        bucket: "b".to_string(),
+        key: "k".to_string(),
+        content_type: None,
+        size: 3,
+    };
+    let begun = fixture.ask(request, Some("not recorded")).expect("begin");
+    let ObjectStoreResponse::WriteStarted { transfer_id } = begun.response else {
+        panic!("a write");
+    };
+    fixture.chunk(transfer_id, 0).expect("chunk");
+
+    let failure = fixture
+        .commit(transfer_id)
+        .err()
+        .expect("the upload failed");
+
+    assert_eq!(fixture.records()[0].1, 0, "the file was still there");
+    assert_eq!(failure.notice.as_deref(), Some("not recorded"));
+}
+
+#[test]
+fn a_sweeper_that_cannot_start_is_started_by_a_later_transfer() {
+    let fixture = Fixture::with_limits(TransferLimits {
+        idle_timeout: Duration::from_millis(200),
+        ..TransferLimits::default()
+    });
+    fixture.refuse_threads(true);
+    fixture.begin_write(None);
+    fixture.refuse_threads(false);
+
+    fixture.begin_write(None);
+
+    wait_for("the idle transfers' end", || files(&fixture.directory) == 0);
+}
+
+/// The state is what every transfer, copy and deletion waits on.
+#[test]
+fn a_commit_waiting_for_a_chunk_on_disk_does_not_hold_the_state() {
+    let fixture = Fixture::new();
+    let id = fixture.begin_write(None);
+    fixture.chunk(id, 0).expect("chunk");
+    let held = fixture.transfers.transfer("session", id).expect("held");
+    let Work::Write(write) = &held.work else {
+        panic!("a write");
+    };
+    let writing = write.written.lock().expect("written");
+    let (transfers, committed) = (Arc::clone(&fixture.transfers), Arc::clone(&held));
+    let commit = std::thread::spawn(move || transfers.start_commit(id, &committed).map(drop));
+    std::thread::sleep(Duration::from_millis(100));
+
+    let transfers = Arc::clone(&fixture.transfers);
+    let delete = within(move || {
+        transfers.refuse_while_writing(&Request::Delete {
+            bucket: "b".to_string(),
+            key: "other".to_string(),
+        })
+    });
+    drop(writing);
+    commit.join().expect("joined").expect("committed");
+
+    assert!(delete.is_some(), "a deletion waited for the chunk");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_system_without_locks_still_holds_transfer_files() {
+    let fixture = Fixture::new();
+    let unsupported =
+        |_: &std::fs::File| Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into()));
+
+    let created = SpoolFile::create_locked(&fixture.directory, unsupported);
+
+    assert!(created.is_ok(), "{:?}", created.err());
+    drop(created);
+    let failing = |_: &std::fs::File| Err(TryLockError::WouldBlock);
+    assert!(SpoolFile::create_locked(&fixture.directory, failing).is_err());
+    assert_eq!(files(&fixture.directory), 0, "an empty file stayed");
 }
