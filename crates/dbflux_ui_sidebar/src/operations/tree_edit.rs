@@ -1,3 +1,4 @@
+use crate::machines::RemoteEditing;
 use crate::*;
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -228,19 +229,19 @@ impl Sidebar {
 
         // Handle profile rename
         if let Some(SchemaNodeId::Profile { profile_id }) = parse_node_id(item_id) {
-            // A machine's profile is named on the machine.
-            if self.app_state.read(cx).is_remote_profile(profile_id) {
-                return;
-            }
-
-            let current_name = self
-                .app_state
-                .read(cx)
-                .profiles()
-                .iter()
-                .find(|p| p.id == profile_id)
-                .map(|p| p.name.clone())
-                .unwrap_or_default();
+            let state = self.app_state.read(cx);
+            let current_name = match state.remote_profile(profile_id) {
+                Some(entry) if self.remote_editing(profile_id, cx) != RemoteEditing::None => {
+                    entry.summary.name.clone()
+                }
+                Some(_) => return,
+                None => state
+                    .profiles()
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default(),
+            };
 
             self.editing_id = Some(profile_id);
             self.editing_is_folder = false;
@@ -353,6 +354,12 @@ impl Sidebar {
         }
 
         let is_folder = self.editing_is_folder;
+
+        if !is_folder && self.app_state.read(cx).is_remote_profile(id) {
+            self.rename_remote_profile(id, new_name, cx);
+            cx.emit(SidebarEvent::RequestFocus);
+            return;
+        }
 
         self.app_state.update(cx, |state, cx| {
             if is_folder {

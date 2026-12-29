@@ -9,9 +9,10 @@ mod tests;
 
 use std::sync::{Arc, OnceLock};
 
-use dbflux_app::machine_links::{MachinesHost, SignInAudit, SignInFailure, SignInProgress};
+use dbflux_app::machine_links::{MachinesHost, SignInAudit, SignInProgress};
 use dbflux_core::PipelineState;
 use dbflux_driver_remote::AuditNoticeSink;
+use dbflux_ui_base::machine_text::{sign_in_failure_text, waiting_for_login};
 use dbflux_ui_base::user_error::ErrorKind;
 
 use crate::SidebarEvent;
@@ -24,10 +25,6 @@ use crate::operations::pipeline::{
 /// connect for want of a login.
 pub(super) type LoginRefused = Arc<OnceLock<String>>;
 
-/// The provider the dialog names. The machine's login is AWS SSO, and its
-/// reply names only the auth profile.
-const PROVIDER_NAME: &str = "AWS SSO";
-
 /// The stage a failed sign-in is reported under, as a local one is.
 const STAGE: &str = "authentication";
 
@@ -37,22 +34,6 @@ pub(super) struct SigningMachine {
     machine_id: String,
     machine_name: String,
     audit_notices: Arc<dyn AuditNoticeSink>,
-}
-
-fn failure_text(failure: SignInFailure, machine: &str) -> String {
-    match failure {
-        SignInFailure::AwsCliMissing => {
-            dbflux_i18n::t!("login.error.aws_cli_missing", machine = machine)
-        }
-        SignInFailure::Denied => dbflux_i18n::t!("login.error.denied"),
-        SignInFailure::Expired => dbflux_i18n::t!("login.error.expired"),
-        SignInFailure::Ended => dbflux_i18n::t!("login.error.ended", machine = machine),
-        SignInFailure::LinkLost => dbflux_i18n::t!("login.error.link_lost", machine = machine),
-        SignInFailure::UntrustedAddress => {
-            dbflux_i18n::t!("login.error.untrusted_url", machine = machine)
-        }
-        SignInFailure::Refused(reason) => reason,
-    }
 }
 
 impl ConnectRun {
@@ -120,7 +101,7 @@ impl ConnectRun {
                     return None;
                 }
                 SignInProgress::Failed(failure) => {
-                    self.fail_sign_in(failure_text(failure, &machine.machine_name), cx);
+                    self.fail_sign_in(sign_in_failure_text(failure, &machine.machine_name), cx);
                     return None;
                 }
             }
@@ -170,12 +151,5 @@ impl ConnectRun {
             ConnectFailure::new(ErrorKind::Auth, reason),
             cx,
         );
-    }
-}
-
-fn waiting_for_login(url: Option<&str>) -> PipelineState {
-    PipelineState::WaitingForLogin {
-        provider_name: PROVIDER_NAME.to_string(),
-        verification_url: url.map(str::to_string),
     }
 }

@@ -1,4 +1,5 @@
 mod copy_dialog;
+mod editing;
 pub(crate) mod egress_mode;
 mod failure;
 mod link_dialog;
@@ -14,6 +15,7 @@ mod unlink_dialog;
 mod unlock_dialog;
 
 pub use copy_dialog::{CopyConnectionDialog, CopyMachineEvent};
+pub(crate) use editing::RemoteEditing;
 pub use link_dialog::{LinkMachineClosed, LinkMachineDialog};
 pub use model::MachineAction;
 pub(crate) use model::MachineRow;

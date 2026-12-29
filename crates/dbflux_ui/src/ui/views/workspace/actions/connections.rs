@@ -62,6 +62,14 @@ impl Workspace {
     ) {
         let app_state = self.app_state.clone();
 
+        if let Some(remote) = app_state.read(cx).remote_profile(profile_id).cloned() {
+            // Diagnostics and host key review run on this computer.
+            if matches!(entry, ConnectionEditorEntry::Form) {
+                self.open_machine_connection_editor(remote, cx);
+            }
+            return;
+        }
+
         let profile = app_state
             .read(cx)
             .profiles()

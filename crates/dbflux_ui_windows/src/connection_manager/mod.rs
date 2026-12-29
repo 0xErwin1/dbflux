@@ -5,6 +5,7 @@ pub mod export_modal;
 mod form;
 mod hooks_tab;
 pub mod import_panel;
+mod machine;
 mod mcp_bindings;
 mod navigation;
 mod render;
@@ -14,6 +15,9 @@ mod ssh_test;
 mod tls_notice;
 
 pub use export_modal::{ExportBundleModal, ExportBundleModalEvent, ExportTarget};
+pub use machine::{
+    MachineConnection, MachineSettings, MachineTarget, machine_drivers, read_machine_connection,
+};
 
 /// Initial Connection Manager window size: the driver picker board is 1180 px
 /// wide and the connection form board 1000 px tall, so one size fits both
@@ -679,6 +683,8 @@ pub struct ConnectionManagerWindow {
     mcp_tab: McpTabState,
     diagnostics: diagnostics::DiagnosticsState,
     pending: PendingActions,
+    /// The linked machine whose connection this is; `None` for this computer.
+    machine: Option<Box<machine::Machine>>,
 }
 
 fn value_source_selector(
@@ -1317,6 +1323,7 @@ impl ConnectionManagerWindow {
             },
             diagnostics: diagnostics::DiagnosticsState::default(),
             pending: PendingActions::default(),
+            machine: None,
         }
     }
 
@@ -1333,6 +1340,9 @@ impl ConnectionManagerWindow {
 
     /// Switch to the in-window import panel, resetting it to its first step.
     pub(super) fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_machine() {
+            return;
+        }
         self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
@@ -1344,6 +1354,9 @@ impl ConnectionManagerWindow {
     /// Switch to the in-window import panel, pre-selecting an external-client
     /// source (DBeaver, Beekeeper Studio, ...) instead of the native bundle.
     pub(super) fn open_import_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_machine() {
+            return;
+        }
         self.saved_new_profile_id = None;
         self.import_panel.update(cx, |panel, cx| {
             panel.reset(window, cx);
@@ -1353,36 +1366,50 @@ impl ConnectionManagerWindow {
         cx.notify();
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     pub fn new_for_edit(
         app_state: Entity<AppStateEntity>,
         profile: &dbflux_core::ConnectionProfile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut instance = Self::new(app_state.clone(), window, cx);
+        let mut instance = Self::new(app_state, window, cx);
         instance.editing_profile_id = Some(profile.id);
+        let bound_tunnel = instance.show_profile(profile, window, cx);
+        instance.start_secrets_read(profile, bound_tunnel, false, window, cx);
+        instance
+    }
+
+    /// Fills the form with `profile`. Returns the saved SSH tunnel whose
+    /// secret the keyring holds.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "legacy; split into helpers before extending"
+    )]
+    fn show_profile(
+        &mut self,
+        profile: &dbflux_core::ConnectionProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SshTunnelProfile> {
+        let app_state = self.app_state.clone();
 
         let driver = app_state.read(cx).driver_for_profile(profile);
-        instance.form.selected_driver = driver.clone();
-        instance.form.selected_driver_id = Some(profile.driver_id());
-        instance.form.form_save_password = profile.save_password;
-        instance.form.environment = profile.environment();
-        instance.form.custom_environment_id = profile.custom_environment_id;
-        instance.form.environment_rule_override = profile.environment_rule_override;
-        instance.sync_safety_rule_dropdown(cx);
-        instance.form.navigator_view = profile.navigator_view;
-        instance.form.show_all_databases = profile.show_all_databases;
-        instance.form.read_only = profile.read_only_flag;
-        instance.view = View::EditForm;
+        self.form.selected_driver = driver.clone();
+        self.form.selected_driver_id = Some(profile.driver_id());
+        self.form.form_save_password = profile.save_password;
+        self.form.environment = profile.environment();
+        self.form.custom_environment_id = profile.custom_environment_id;
+        self.form.environment_rule_override = profile.environment_rule_override;
+        self.sync_safety_rule_dropdown(cx);
+        self.form.navigator_view = profile.navigator_view;
+        self.form.show_all_databases = profile.show_all_databases;
+        self.form.read_only = profile.read_only_flag;
+        self.view = View::EditForm;
 
         if let Some(driver) = &driver {
             // Restore the SSL mode from the saved config; fall back to the driver's first
             // declared mode if the config doesn't carry one (e.g. URI mode or non-SSL drivers).
-            instance.form.selected_ssl_mode =
+            self.form.selected_ssl_mode =
                 ssl_mode_from_config(&profile.config).unwrap_or_else(|| {
                     driver
                         .metadata()
@@ -1393,10 +1420,10 @@ impl ConnectionManagerWindow {
                 });
 
             let form = driver.form_definition();
-            instance.create_driver_inputs(form, window, cx);
+            self.create_driver_inputs(form, window, cx);
             let values = driver.extract_profile_values(profile);
-            instance.apply_form_values(&values, form, window, cx);
-            instance.remember_uri_flags(cx);
+            self.apply_form_values(&values, form, window, cx);
+            self.remember_uri_flags(cx);
 
             // Restore SSL cert paths from saved config.
             let (root_cert, client_cert, client_key) = match &profile.config {
@@ -1445,27 +1472,27 @@ impl ConnectionManagerWindow {
             };
 
             if !root_cert.is_empty() {
-                instance.form.ssl_ca_cert_input.update(cx, |state, cx| {
+                self.form.ssl_ca_cert_input.update(cx, |state, cx| {
                     state.set_value(&root_cert, window, cx);
                 });
             }
             if !client_cert.is_empty() {
-                instance.form.ssl_client_cert_input.update(cx, |state, cx| {
+                self.form.ssl_client_cert_input.update(cx, |state, cx| {
                     state.set_value(&client_cert, window, cx);
                 });
             }
             if !client_key.is_empty() {
-                instance.form.ssl_client_key_input.update(cx, |state, cx| {
+                self.form.ssl_client_key_input.update(cx, |state, cx| {
                     state.set_value(&client_key, window, cx);
                 });
             }
         }
 
-        instance.form.input_name.update(cx, |state, cx| {
+        self.form.input_name.update(cx, |state, cx| {
             state.set_value(&profile.name, window, cx);
         });
 
-        instance.load_settings_tab(
+        self.load_settings_tab(
             profile.settings_overrides.as_ref(),
             profile.connection_settings.as_ref(),
             profile.hook_bindings.as_ref(),
@@ -1473,14 +1500,13 @@ impl ConnectionManagerWindow {
             cx,
         );
 
-        instance.mcp_tab.conn_mcp_enabled =
-            profile.mcp_governance.as_ref().is_some_and(|g| g.enabled);
-        instance.mcp_tab.bindings = profile
+        self.mcp_tab.conn_mcp_enabled = profile.mcp_governance.as_ref().is_some_and(|g| g.enabled);
+        self.mcp_tab.bindings = profile
             .mcp_governance
             .as_ref()
             .map(|governance| governance.policy_bindings.clone())
             .unwrap_or_default();
-        instance.mcp_tab.selected_actor_id = instance
+        self.mcp_tab.selected_actor_id = self
             .mcp_tab
             .bindings
             .first()
@@ -1488,26 +1514,24 @@ impl ConnectionManagerWindow {
 
         #[cfg(feature = "mcp")]
         {
-            let selected_binding = instance.mcp_tab.selected_actor_id.clone().and_then(|id| {
-                instance
-                    .mcp_tab
+            let selected_binding = self.mcp_tab.selected_actor_id.clone().and_then(|id| {
+                self.mcp_tab
                     .bindings
                     .iter()
                     .find(|binding| binding.actor_id == id)
                     .cloned()
             });
 
-            instance.load_mcp_dropdowns(selected_binding.as_ref(), window, cx);
+            self.load_mcp_dropdowns(selected_binding.as_ref(), window, cx);
         }
 
-        instance.access.selected_proxy_id = profile.proxy_profile_id;
-        instance.auth_profile.selected_auth_profile_id = profile.auth_profile_id;
-        instance.access.selected_ssm_auth_profile_id = None;
-        instance.access.access_kind = profile.access_kind.clone();
+        self.access.selected_proxy_id = profile.proxy_profile_id;
+        self.auth_profile.selected_auth_profile_id = profile.auth_profile_id;
+        self.access.selected_ssm_auth_profile_id = None;
+        self.access.access_kind = profile.access_kind.clone();
 
         if let Some(AccessKind::Proxy { proxy_profile_id }) = &profile.access_kind {
-            instance
-                .access
+            self.access
                 .selected_proxy_id
                 .get_or_insert(*proxy_profile_id);
         }
@@ -1517,8 +1541,8 @@ impl ConnectionManagerWindow {
             ssh_tunnel_profile_id,
         }) = &profile.access_kind
         {
-            instance.access.selected_ssh_tunnel_id = Some(*ssh_tunnel_profile_id);
-            instance.access.ssh_enabled = true;
+            self.access.selected_ssh_tunnel_id = Some(*ssh_tunnel_profile_id);
+            self.access.ssh_enabled = true;
 
             let selected_tunnel = app_state
                 .read(cx)
@@ -1528,7 +1552,7 @@ impl ConnectionManagerWindow {
                 .cloned();
 
             if let Some(tunnel) = selected_tunnel {
-                instance.apply_ssh_tunnel(&tunnel, None, window, cx);
+                self.apply_ssh_tunnel(&tunnel, None, window, cx);
                 if tunnel.save_secret {
                     bound_tunnel = Some(tunnel);
                 }
@@ -1545,77 +1569,69 @@ impl ConnectionManagerWindow {
             let auth_profile_id: Option<uuid::Uuid> =
                 params.get("auth_profile_id").and_then(|s| s.parse().ok());
 
-            instance
-                .access
-                .input_ssm_instance_id
-                .update(cx, |state, cx| {
-                    state.set_value(instance_id, window, cx);
-                });
-            instance.access.input_ssm_region.update(cx, |state, cx| {
+            self.access.input_ssm_instance_id.update(cx, |state, cx| {
+                state.set_value(instance_id, window, cx);
+            });
+            self.access.input_ssm_region.update(cx, |state, cx| {
                 state.set_value(region, window, cx);
             });
-            instance
-                .access
-                .input_ssm_remote_port
-                .update(cx, |state, cx| {
-                    state.set_value(remote_port, window, cx);
-                });
-            instance.access.selected_ssm_auth_profile_id = auth_profile_id;
-            if instance.auth_profile.selected_auth_profile_id.is_none()
+            self.access.input_ssm_remote_port.update(cx, |state, cx| {
+                state.set_value(remote_port, window, cx);
+            });
+            self.access.selected_ssm_auth_profile_id = auth_profile_id;
+            if self.auth_profile.selected_auth_profile_id.is_none()
                 && driver
                     .as_ref()
                     .is_none_or(|d| d.generated_password(profile).is_none())
             {
-                instance.auth_profile.selected_auth_profile_id = auth_profile_id;
+                self.auth_profile.selected_auth_profile_id = auth_profile_id;
             }
         }
 
-        instance.populate_auth_profile_dropdown(cx);
-        instance.refresh_auth_profile_sessions(cx);
+        self.populate_auth_profile_dropdown(cx);
+        self.refresh_auth_profile_sessions(cx);
         if let Some(ssh) = profile.config.ssh_tunnel() {
-            instance.access.ssh_enabled = true;
-            instance.access.input_ssh_host.update(cx, |state, cx| {
+            self.access.ssh_enabled = true;
+            self.access.input_ssh_host.update(cx, |state, cx| {
                 state.set_value(&ssh.host, window, cx);
             });
-            instance.access.input_ssh_port.update(cx, |state, cx| {
+            self.access.input_ssh_port.update(cx, |state, cx| {
                 state.set_value(ssh.port.to_string(), window, cx);
             });
-            instance.access.input_ssh_user.update(cx, |state, cx| {
+            self.access.input_ssh_user.update(cx, |state, cx| {
                 state.set_value(&ssh.user, window, cx);
             });
 
             // The saved alias, not the cleared manual fields, is the source
             // of the target (A7): the picker shows it and the manual inputs
             // stay as the profile stores them — empty while aliased.
-            instance.access.ssh_manual_backup = None;
+            self.access.ssh_manual_backup = None;
             let saved_alias = ssh.ssh_config_host.clone();
-            instance.access.ssh_host_picker.update(cx, |picker, cx| {
+            self.access.ssh_host_picker.update(cx, |picker, cx| {
                 picker.set_selected_alias(saved_alias.as_deref(), cx);
             });
 
             match &ssh.auth_method {
                 dbflux_core::SshAuthMethod::PrivateKey { key_path } => {
-                    instance.access.ssh_auth_method = SshAuthSelection::PrivateKey;
+                    self.access.ssh_auth_method = SshAuthSelection::PrivateKey;
                     if let Some(path) = key_path {
                         let path_str: String = path.to_string_lossy().into_owned();
-                        instance.access.input_ssh_key_path.update(cx, |state, cx| {
+                        self.access.input_ssh_key_path.update(cx, |state, cx| {
                             state.set_value(path_str, window, cx);
                         });
                     }
                 }
                 dbflux_core::SshAuthMethod::Password => {
-                    instance.access.ssh_auth_method = SshAuthSelection::Password;
+                    self.access.ssh_auth_method = SshAuthSelection::Password;
                 }
             }
         }
 
-        instance.start_secrets_read(profile, bound_tunnel, false, window, cx);
+        self.load_value_source_selectors(profile, window, cx);
+        self.sync_access_tab_mode_from_state();
+        self.populate_access_method_dropdown(cx);
 
-        instance.load_value_source_selectors(profile, window, cx);
-        instance.sync_access_tab_mode_from_state();
-        instance.populate_access_method_dropdown(cx);
-
-        instance
+        bound_tunnel
     }
 
     fn select_driver(&mut self, driver_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1822,6 +1838,7 @@ impl ConnectionManagerWindow {
         for (field_id, value) in &self.form.select_values {
             values.insert(field_id.clone(), value.clone());
         }
+        self.fill_kept_settings(&mut values);
 
         values
     }
@@ -2091,6 +2108,9 @@ impl ConnectionManagerWindow {
     /// Placeholder for the password input. An unreadable keyring says so,
     /// because an empty field would otherwise read as "no password saved".
     fn password_placeholder(&self, password_source_is_literal: bool, cx: &Context<Self>) -> String {
+        if let Some(placeholder) = self.stored_placeholder("password") {
+            return placeholder;
+        }
         if password_source_is_literal && self.form.stored_password == StoredPassword::Unreadable {
             return dbflux_i18n::t!("connection_manager.placeholder.password_unreadable");
         }
@@ -3628,7 +3648,9 @@ impl ConnectionManagerWindow {
             .get("use_uri")
             .copied()
             .unwrap_or(false);
-        if use_uri {
+        // A stored URI left empty is kept: one built from the fields would
+        // replace it.
+        if use_uri || self.keeps_stored_uri(cx) {
             return;
         }
 
@@ -3831,15 +3853,15 @@ impl ConnectionManagerWindow {
                 Some(AuthSessionState::LoginRequired) => "login required",
                 None => "checking",
             };
-            let label = format!(
-                "{} — {} [{}]",
-                profile.provider_id, profile.name, session_status
+            let label = self.with_session_status(
+                format!("{} — {}", profile.provider_id, profile.name),
+                session_status,
             );
             auth_items.push(dbflux_components::controls::DropdownItem::with_value(
                 label,
                 profile.id.to_string(),
             ));
-            let ssm_label = format!("{} [{}]", profile.name, session_status);
+            let ssm_label = self.with_session_status(profile.name.clone(), session_status);
             ssm_items.push(dbflux_components::controls::DropdownItem::with_value(
                 ssm_label,
                 profile.id.to_string(),
@@ -3847,6 +3869,9 @@ impl ConnectionManagerWindow {
             self.auth_profile.auth_profile_uuids.push(profile.id);
             self.access.ssm_auth_profile_uuids.push(profile.id);
         }
+
+        // Before the creation row, so each row's index names its profile.
+        self.list_machine_auth_profile(&mut auth_items, &mut ssm_items);
 
         auth_items.push(dbflux_components::controls::DropdownItem::with_value(
             dbflux_i18n::t!("connection_manager.new_auth_profile"),
@@ -3872,7 +3897,7 @@ impl ConnectionManagerWindow {
                     .position(|uid| *uid == id);
                 pos.map(|p| p + 1).or_else(|| {
                     // Bound profile is not reflected — insert a dangling sentinel.
-                    let dangling_label = format!("(profile not found) [{}]", id);
+                    let dangling_label = self.dangling_auth_label(id);
                     auth_items.push(dbflux_components::controls::DropdownItem::with_value(
                         dangling_label,
                         id.to_string(),
@@ -3900,7 +3925,7 @@ impl ConnectionManagerWindow {
                     .iter()
                     .position(|uid| *uid == id);
                 pos.map(|p| p + 1).or_else(|| {
-                    let dangling_label = format!("(profile not found) [{}]", id);
+                    let dangling_label = self.dangling_auth_label(id);
                     ssm_items.push(dbflux_components::controls::DropdownItem::with_value(
                         dangling_label,
                         id.to_string(),
@@ -3919,6 +3944,11 @@ impl ConnectionManagerWindow {
             });
     }
 
+    fn dangling_auth_label(&self, id: Uuid) -> String {
+        self.machine_auth_profile_name(id)
+            .unwrap_or_else(|| format!("(profile not found) [{}]", id))
+    }
+
     fn selected_auth_profile(&self, cx: &App) -> Option<AuthProfile> {
         let selected_id = self.auth_profile.selected_auth_profile_id?;
 
@@ -3930,6 +3960,10 @@ impl ConnectionManagerWindow {
     }
 
     fn refresh_auth_profile_sessions(&mut self, cx: &mut Context<Self>) {
+        // The sessions are this computer's.
+        if self.on_machine() {
+            return;
+        }
         let profiles = self
             .app_state
             .read(cx)
@@ -4057,9 +4091,9 @@ impl ConnectionManagerWindow {
                 self.auth_profile.auth_profile_action_message = Some(dbflux_i18n::t!(
                     "connection_manager.auth.profile_created_sso"
                 ));
+                // Kept waiting until then: any other change may come first.
+                self.auth_profile.pending_wizard_auth_profile_selection = false;
             }
-
-            self.auth_profile.pending_wizard_auth_profile_selection = false;
         }
 
         self.auth_profile.known_auth_profile_ids = current_ids;
@@ -4069,6 +4103,10 @@ impl ConnectionManagerWindow {
     }
 
     fn handle_auth_profile_created(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        // Another window's profile is listed, and this form keeps its own.
+        if !self.auth_profile.pending_wizard_auth_profile_selection {
+            return;
+        }
         self.auth_profile.selected_auth_profile_id = Some(profile_id);
 
         if self.access.selected_ssm_auth_profile_id.is_none() {
@@ -4674,6 +4712,7 @@ impl ConnectionManagerWindow {
         input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
         });
+        self.forget_stored_file(slot.file_kind().secret_name());
         cx.notify();
     }
 

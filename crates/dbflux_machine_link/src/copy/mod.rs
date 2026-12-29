@@ -17,14 +17,17 @@ use dbflux_core::{
     SSM_PROVIDER, SshTunnelProfile, ValueRef, ssl_mode_id_verifies_server_identity,
 };
 use dbflux_ipc::daemon_socket::{
-    CarriedAuthProfile, OperatorCapability, OperatorOp, OperatorReply, OperatorSecret, SecretValue,
-    error_code,
+    CarriedAuthProfile, OperatorCapability, OperatorOp, OperatorReply, OperatorSecret,
+    ProfileUpdate, SecretValue, error_code,
 };
 
 use crate::client::ClientError;
 use crate::supervisor::LinkError;
 
 mod files;
+mod form;
+
+pub use form::{FormBuildError, KeptOnMachine, build_form_settings};
 
 pub use files::{
     CarriedFileRef, FileProblem, FileProblemEntry, read_carried_file, read_carried_files,
@@ -554,6 +557,25 @@ fn build_op(
         return Err(CopyBuildError::Blocked);
     }
 
+    let settings = compose(source, name, secrets, auth_profile)?;
+    Ok(OperatorOp::CopyProfile {
+        profile: settings.profile,
+        secrets: settings.secrets,
+        bastion_host_key: settings.bastion_host_key,
+        ssh_tunnel_profile: settings.ssh_tunnel_profile,
+        proxy_profile: settings.proxy_profile,
+        auth_profile: settings.auth_profile,
+    })
+}
+
+/// The settings as they travel, for a source whose refusals the caller has
+/// judged.
+fn compose(
+    source: &CopySource,
+    name: &str,
+    secrets: CopySecrets,
+    auth_profile: Option<CarriedAuthProfile>,
+) -> Result<ProfileUpdate, CopyBuildError> {
     let mut profile = source.profile.clone();
     profile.name = name.to_string();
     profile.hooks = None;
@@ -612,9 +634,10 @@ fn build_op(
     let entries = secret_entries(source, secrets);
 
     let has_tunnel = source.ssh_tunnel.is_some() || source.profile.config.ssh_tunnel().is_some();
-    Ok(OperatorOp::CopyProfile {
+    Ok(ProfileUpdate {
         profile,
         secrets: entries,
+        cleared: Vec::new(),
         bastion_host_key: has_tunnel
             .then(|| source.recorded_bastion_key.clone())
             .flatten(),

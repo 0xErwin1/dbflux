@@ -269,6 +269,49 @@ async fn a_tunnel_moved_to_a_key_file_of_the_server_drops_the_old_passphrase() {
     assert!(live(&harness, &id).await.is_some());
 }
 
+#[tokio::test]
+async fn a_replaced_key_keeps_the_stored_passphrase_unless_it_is_cleared() {
+    let key = |body: &str| {
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----")
+    };
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let mut source = postgres();
+    source.config.assign_ssh_tunnel(
+        Some(SshTunnelConfig {
+            host: "bastion.example.com".to_string(),
+            port: 22,
+            user: "ops".to_string(),
+            auth_method: SshAuthMethod::PrivateKey { key_path: None },
+            ssh_config_host: None,
+        }),
+        None,
+    );
+    let id = copy(
+        &mut peer,
+        &source,
+        vec![
+            entry("ssh_private_key", &key("old")),
+            entry("ssh_secret", OLD),
+        ],
+    )
+    .await;
+
+    let mut change = unchanged(&read(&mut peer, &id).await);
+    change["secrets"] = json!([entry("ssh_private_key", &key("new"))]);
+    updated(&mut peer, change).await;
+
+    assert_eq!(stored(&harness, &id, "ssh_private_key"), Some(key("new")));
+    assert_eq!(stored(&harness, &id, "ssh_secret").as_deref(), Some(OLD));
+
+    let mut change = unchanged(&read(&mut peer, &id).await);
+    change["secrets"] = json!([entry("ssh_private_key", &key("third"))]);
+    change["cleared"] = json!(["ssh_secret"]);
+    updated(&mut peer, change).await;
+
+    assert_eq!(stored(&harness, &id, "ssh_secret"), None);
+}
+
 /// Records `error` as the profile's load error, as the daemon's loader does.
 async fn fail_to_load(harness: &Harness, id: &str, error: &str) {
     let mut manager = harness.server.state.profile_manager.write().await;

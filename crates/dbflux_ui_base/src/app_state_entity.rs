@@ -295,6 +295,23 @@ pub struct AuthProfileCreated {
     pub profile_id: Uuid,
 }
 
+/// Emitted when the connections a linked machine keeps were changed from here,
+/// so its list is read again.
+#[derive(Clone)]
+pub struct MachineProfilesChanged {
+    pub machine_id: String,
+}
+
+/// Emitted when a machine asks for a login outside a connect: the workspace
+/// shows its sign-in dialog and follows `watcher`.
+#[derive(Clone)]
+pub struct MachineSignInRequested {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    pub machine_name: String,
+    pub watcher: dbflux_core::StateWatcher,
+}
+
 /// Emitted when an MCP runtime event occurs.
 #[cfg(feature = "mcp")]
 #[derive(Clone)]
@@ -401,6 +418,9 @@ pub struct AppStateEntity {
     /// persisted regardless of the user's choice.
     pub pending_edit_reconnect_prompt: Option<Uuid>,
 
+    /// The machine test waiting behind the sign-in dialog of each profile.
+    form_test_sign_ins: std::collections::HashMap<Uuid, dbflux_core::TaskId>,
+
     /// Set by the reconnect prompt action when the user chooses to reconnect.
     /// Picked up by the sidebar on `AppStateChanged` to drive
     /// disconnect + connect for that profile.
@@ -482,6 +502,7 @@ impl AppStateEntity {
             schema_snapshots,
             object_tree: ObjectTreeCoordinator::default(),
             pending_edit_reconnect_prompt: None,
+            form_test_sign_ins: Default::default(),
             pending_reconnect_request: None,
             unread_error_count: 0,
             hook_load_diagnostics,
@@ -533,6 +554,7 @@ impl AppStateEntity {
             schema_snapshots,
             object_tree: ObjectTreeCoordinator::default(),
             pending_edit_reconnect_prompt: None,
+            form_test_sign_ins: Default::default(),
             pending_reconnect_request: None,
             unread_error_count: 0,
             hook_load_diagnostics,
@@ -711,8 +733,27 @@ impl std::ops::DerefMut for AppStateEntity {
 // EventEmitter implementations — GPUI-coupled, must travel with the type
 // ============================================================================
 
+impl AppStateEntity {
+    /// The sign-in dialog of `profile_id` was dismissed: nothing that waits
+    /// behind it goes on.
+    pub fn dismiss_sign_in_dialog(&mut self, profile_id: Uuid) {
+        self.dismiss_machine_sign_in(profile_id);
+        self.cancel_running_connect_tasks_for_profile(profile_id);
+        if let Some(task_id) = self.form_test_sign_ins.remove(&profile_id) {
+            self.cancel_task(task_id);
+        }
+    }
+
+    /// Records the machine test behind the sign-in dialog of `profile_id`.
+    pub fn await_form_test_sign_in(&mut self, profile_id: Uuid, task_id: dbflux_core::TaskId) {
+        self.form_test_sign_ins.insert(profile_id, task_id);
+    }
+}
+
 impl EventEmitter<AppStateChanged> for AppStateEntity {}
 impl EventEmitter<AuthProfileCreated> for AppStateEntity {}
+impl EventEmitter<MachineProfilesChanged> for AppStateEntity {}
+impl EventEmitter<MachineSignInRequested> for AppStateEntity {}
 impl EventEmitter<ObjectTreeEvent> for AppStateEntity {}
 impl EventEmitter<UserErrorReported> for AppStateEntity {}
 impl EventEmitter<OpenAuditRequested> for AppStateEntity {}

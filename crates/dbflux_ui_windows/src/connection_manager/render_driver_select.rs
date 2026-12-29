@@ -197,9 +197,9 @@ impl ConnectionManagerWindow {
                     .flex()
                     .flex_col()
                     .gap(ConnectionFormMetrics::PICKER_TITLE_GAP)
-                    .child(Text::title(dbflux_i18n::t!(
+                    .child(Text::title(self.titled(dbflux_i18n::t!(
                         "connection_manager.driver_select.title"
-                    )))
+                    ))))
                     .child(
                         Text::body(dbflux_i18n::t!("connection_manager.driver_select.subtitle"))
                             .muted_foreground(),
@@ -388,30 +388,33 @@ impl ConnectionManagerWindow {
             .gap(Fields::GAP)
             .h(crate::tokens::SettingsMetrics::FOOTER_HEIGHT)
             .px(crate::tokens::SettingsMetrics::FOOTER_PADDING_X)
-            .child(
-                Button::new(
-                    "cm-driver-import",
-                    dbflux_i18n::t!("connection_manager.driver_select.import_from_file"),
-                )
-                .secondary()
-                .icon(AppIcon::Download)
-                .when_some(Self::shortcut(Command::ImportItems), Button::kbd)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_import(window, cx);
-                })),
-            )
-            .child(
-                Button::new(
-                    "cm-driver-import-external",
-                    dbflux_i18n::t!("connection_manager.driver_select.import_from_client"),
-                )
-                .secondary()
-                .icon(AppIcon::ArrowLeftRight)
-                .when_some(Self::shortcut(Command::ImportFromClient), Button::kbd)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_import_external(window, cx);
-                })),
-            )
+            .when(!self.on_machine(), |footer| {
+                footer
+                    .child(
+                        Button::new(
+                            "cm-driver-import",
+                            dbflux_i18n::t!("connection_manager.driver_select.import_from_file"),
+                        )
+                        .secondary()
+                        .icon(AppIcon::Download)
+                        .when_some(Self::shortcut(Command::ImportItems), Button::kbd)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_import(window, cx);
+                        })),
+                    )
+                    .child(
+                        Button::new(
+                            "cm-driver-import-external",
+                            dbflux_i18n::t!("connection_manager.driver_select.import_from_client"),
+                        )
+                        .secondary()
+                        .icon(AppIcon::ArrowLeftRight)
+                        .when_some(Self::shortcut(Command::ImportFromClient), Button::kbd)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_import_external(window, cx);
+                        })),
+                    )
+            })
             .child(div().flex_1())
             .child(
                 Button::new(

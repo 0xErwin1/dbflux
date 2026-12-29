@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dbflux_core::SecretStore;
-use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply};
+use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply};
 pub use dbflux_machine_link::LinkState;
 use dbflux_machine_link::{
     EnrollmentError, LinkError, LinksError, MachineLink, MachineLinks, MachineRecord, NewMachine,
@@ -408,6 +408,14 @@ impl MachinesHost {
     /// The state of a machine's link, `None` when it has never had one.
     pub fn link_state(&self, id: &str) -> Option<LinkState> {
         self.live().get(id).map(|live| live.state.borrow().clone())
+    }
+
+    /// Whether the machine's link is up and its server serves `capability`.
+    pub fn advertises(&self, id: &str, capability: OperatorCapability) -> bool {
+        matches!(
+            self.link_state(id),
+            Some(LinkState::Connected { capabilities, .. }) if capabilities.contains(&capability)
+        )
     }
 
     /// A receiver that wakes on every state change of a machine's link.

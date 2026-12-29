@@ -98,24 +98,26 @@ impl ConnectionManagerWindow {
                 None,
                 cx,
             ))
-            .child(self.render_tab_trigger(
-                "tab-mcp",
-                dbflux_i18n::t!("connection_manager.tab.mcp"),
-                AppIcon::Bot,
-                ActiveTab::Mcp,
-                active_tab == ActiveTab::Mcp,
-                mcp_badge,
-                cx,
-            ))
-            .child(self.render_tab_trigger(
-                "tab-diagnostics",
-                dbflux_i18n::t!("connection_diagnostics.tab"),
-                AppIcon::Activity,
-                ActiveTab::Diagnostics,
-                active_tab == ActiveTab::Diagnostics,
-                diagnostics_badge,
-                cx,
-            ))
+            .when(!self.on_machine(), |d| {
+                d.child(self.render_tab_trigger(
+                    "tab-mcp",
+                    dbflux_i18n::t!("connection_manager.tab.mcp"),
+                    AppIcon::Bot,
+                    ActiveTab::Mcp,
+                    active_tab == ActiveTab::Mcp,
+                    mcp_badge,
+                    cx,
+                ))
+                .child(self.render_tab_trigger(
+                    "tab-diagnostics",
+                    dbflux_i18n::t!("connection_diagnostics.tab"),
+                    AppIcon::Activity,
+                    ActiveTab::Diagnostics,
+                    active_tab == ActiveTab::Diagnostics,
+                    diagnostics_badge,
+                    cx,
+                ))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -182,7 +184,7 @@ impl ConnectionManagerWindow {
 
             self.render_password_field(
                 show_focus,
-                keyring_available,
+                keyring_available || self.on_machine(),
                 save_password,
                 ring_color,
                 password_help,
@@ -640,23 +642,25 @@ impl ConnectionManagerWindow {
         let browse_entity = entity.clone();
         let clear_entity = entity;
 
-        let picker = FilePicker::new(
-            button_id,
-            current_value.clone(),
-            AppIcon::Folder,
-            AppIcon::X,
-        )
-        .on_browse(move |_event, window, cx| {
-            let starting_value = current_value_for_browse.clone();
-            browse_entity.update(cx, |this, cx| {
-                this.browse_ssl_cert(slot, starting_value.clone(), window, cx);
+        // A file the machine keeps shows as a chosen one, so it can be
+        // cleared like one.
+        let shown = match self.stored_placeholder(slot.file_kind().secret_name()) {
+            Some(placeholder) if !has_value => placeholder,
+            _ => current_value.clone(),
+        };
+
+        let picker = FilePicker::new(button_id, shown, AppIcon::Folder, AppIcon::X)
+            .on_browse(move |_event, window, cx| {
+                let starting_value = current_value_for_browse.clone();
+                browse_entity.update(cx, |this, cx| {
+                    this.browse_ssl_cert(slot, starting_value.clone(), window, cx);
+                });
+            })
+            .on_clear(move |_event, window, cx| {
+                clear_entity.update(cx, |this, cx| {
+                    this.clear_ssl_cert(slot, window, cx);
+                });
             });
-        })
-        .on_clear(move |_event, window, cx| {
-            clear_entity.update(cx, |this, cx| {
-                this.clear_ssl_cert(slot, window, cx);
-            });
-        });
 
         let picker_focused = self.edit_state == EditState::Navigating
             && self.active_tab == ActiveTab::Main
@@ -912,17 +916,19 @@ impl ConnectionManagerWindow {
             .into_any_element(),
         );
 
-        let hooks_rows = self.render_hooks_rows(muted, cx);
+        if !self.on_machine() {
+            let hooks_rows = self.render_hooks_rows(muted, cx);
 
-        sections.push(
-            self.render_section(
-                dbflux_i18n::t!("connection_manager.connection_hooks_title").as_str(),
-                hooks_rows,
-                &theme,
-                cx,
-            )
-            .into_any_element(),
-        );
+            sections.push(
+                self.render_section(
+                    dbflux_i18n::t!("connection_manager.connection_hooks_title").as_str(),
+                    hooks_rows,
+                    &theme,
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
 
         // --- Driver Schema Section ---
         if let Some(driver) = &self.form.selected_driver
@@ -1104,7 +1110,9 @@ impl ConnectionManagerWindow {
             );
         }
 
-        if sections.len() == 1 {
+        // This window never showed the caption: the hooks section, left out on
+        // a machine, made the count two.
+        if sections.len() == 1 && !self.on_machine() {
             sections.push(
                 Text::caption(dbflux_i18n::t!(
                     "connection_manager.driver_no_custom_settings"

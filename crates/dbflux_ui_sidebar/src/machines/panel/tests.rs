@@ -402,7 +402,9 @@ mod sessions {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use dbflux_core::Connection;
-    use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary, error_code};
+    use dbflux_ipc::daemon_socket::{
+        OperatorEvent, OperatorOp, OperatorReply, ProfileSummary, error_code,
+    };
     use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
     use dbflux_machine_link::scripted::{ScriptedMachine, fleet, unscripted};
     use dbflux_storage::bootstrap::StorageRuntime;
@@ -623,6 +625,28 @@ mod sessions {
         wait_until(window, |_| pings(&linked) > before);
         window.run_until_parked();
         assert!(is_connected(&linked, window));
+    }
+
+    #[gpui::test]
+    fn an_edit_from_another_desktop_disconnects_the_closed_session(cx: &mut TestAppContext) {
+        let session_lost = Arc::new(AtomicBool::new(false));
+        let (linked, window) = open(cx, session_lost.clone());
+        connect(&linked, window);
+        let before = pings(&linked);
+
+        linked.machine.push(OperatorEvent::ProfileUpdated {
+            profile_id: "remote-2".to_string(),
+        });
+        window.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        window.run_until_parked();
+        assert_eq!(pings(&linked), before, "another connection's edit");
+
+        session_lost.store(true, Ordering::SeqCst);
+        linked.machine.push(OperatorEvent::ProfileUpdated {
+            profile_id: "remote-1".to_string(),
+        });
+        wait_until(window, |window| !is_connected(&linked, window));
     }
 
     #[gpui::test]

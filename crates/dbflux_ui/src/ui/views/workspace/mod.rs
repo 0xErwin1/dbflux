@@ -29,8 +29,8 @@ use dbflux_ui_base::modals::{
     RenameItemRequest, RenameTarget, RequestMetricsForNamespace,
 };
 use dbflux_ui_base::{
-    AppStateGlobal, OpenAuditRequested, UserErrorReported, drain_hook_load_diagnostics,
-    report_error,
+    AppStateGlobal, MachineSignInRequested, OpenAuditRequested, UserErrorReported,
+    drain_hook_load_diagnostics, report_error,
 };
 
 #[cfg(feature = "mcp")]
@@ -992,6 +992,15 @@ impl Workspace {
         cx.subscribe_in(
             &app_state,
             window,
+            |this, _, request: &MachineSignInRequested, window, cx| {
+                this.show_machine_sign_in(request, window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &app_state,
+            window,
             |this, _, event: &OpenAuditRequested, window, cx| {
                 this.open_audit_viewer_with_correlation(event.0, window, cx);
             },
@@ -1490,9 +1499,15 @@ impl Workspace {
                     profile_name,
                     watcher,
                 } => {
+                    let machine = this
+                        .app_state
+                        .read(cx)
+                        .remote_profile(*profile_id)
+                        .map(|entry| entry.machine_name.clone());
                     this.start_pipeline_progress(
                         *profile_id,
                         profile_name.clone(),
+                        machine,
                         watcher.clone(),
                         window,
                         cx,
@@ -1766,6 +1781,9 @@ impl Workspace {
                         ConnectionEditorEntry::HostKeyReview,
                         cx,
                     );
+                }
+                SidebarEvent::RequestNewConnectionOnMachine { machine_id } => {
+                    this.open_connection_manager_on_machine(machine_id.clone(), cx);
                 }
                 SidebarEvent::RequestOpenConnectionManagerInFolder { folder_id } => {
                     this.open_connection_manager_in_folder(*folder_id, cx);
@@ -3010,6 +3028,7 @@ impl Workspace {
         &mut self,
         profile_id: uuid::Uuid,
         profile_name: String,
+        machine: Option<String>,
         watcher: dbflux_core::StateWatcher,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3018,12 +3037,6 @@ impl Workspace {
             cx.new(|cx| pipeline::PipelineProgress::new(profile_id, profile_name, watcher, cx));
 
         let pipeline_profile_name = progress.read(cx).profile_name().to_string();
-        let machine = self
-            .app_state
-            .read(cx)
-            .remote_profile(profile_id)
-            .map(|entry| entry.machine_name.clone());
-
         let subscription = cx.subscribe_in(
             &progress,
             window,
@@ -3103,8 +3116,7 @@ impl Workspace {
 
         let profile_id = progress.read(cx).profile_id();
         self.app_state.update(cx, |state, cx| {
-            state.dismiss_machine_sign_in(profile_id);
-            state.cancel_running_connect_tasks_for_profile(profile_id);
+            state.dismiss_sign_in_dialog(profile_id);
             cx.emit(AppStateChanged);
         });
 

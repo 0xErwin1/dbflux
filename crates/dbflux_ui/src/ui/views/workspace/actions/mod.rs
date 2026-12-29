@@ -123,6 +123,7 @@ mod delimited;
 mod documents;
 mod dump_analysis;
 mod local_file;
+mod machine_connections;
 mod metrics;
 mod migrate;
 mod parquet;

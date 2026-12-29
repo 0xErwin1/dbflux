@@ -1,4 +1,5 @@
 use super::*;
+use crate::machines::RemoteEditing;
 use dbflux_components::composites::{
     BackAction, ChildAction, HOVER_OPEN_DELAY, HoverTick, MenuNav, MenuNode,
 };
@@ -750,7 +751,13 @@ impl Sidebar {
                             }),
                         _ => false,
                     };
-                    return Self::remote_profile_menu(is_connected, connect_failed, admin);
+                    let editing = match parse_node_id(item_id) {
+                        Some(SchemaNodeId::Profile { profile_id }) => {
+                            self.remote_editing(profile_id, cx)
+                        }
+                        _ => RemoteEditing::None,
+                    };
+                    return Self::remote_profile_menu(is_connected, connect_failed, admin, editing);
                 }
 
                 if is_connected {
@@ -2153,7 +2160,11 @@ impl Sidebar {
                 self.create_folder_from_context(&item_id, cx);
             }
             ContextMenuAction::NewConnection => {
-                self.create_connection_in_folder(&item_id, cx);
+                if let Some(SchemaNodeId::Machine { machine_id }) = parse_node_id(&item_id) {
+                    cx.emit(SidebarEvent::RequestNewConnectionOnMachine { machine_id });
+                } else {
+                    self.create_connection_in_folder(&item_id, cx);
+                }
             }
             ContextMenuAction::RenameFolder => {
                 self.pending_rename_item = Some(item_id.clone());

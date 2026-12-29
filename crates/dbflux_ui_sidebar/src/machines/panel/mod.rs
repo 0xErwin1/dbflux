@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dbflux_app::machine_links::{MachinesHost, RemoteProfileEntry, session_ended};
+use dbflux_core::ConnectionOrigin;
 use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_ipc::daemon_socket::OperatorEvent;
 use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorOp, OperatorReply, ProfileSummary};
 use dbflux_machine_link::{LinkEvent, LinkState, LinksError, MachineRecord};
-use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity};
+use dbflux_ui_base::app_state_entity::{AppStateChanged, AppStateEntity, MachineProfilesChanged};
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error_async};
 use gpui::{Context, Entity, EventEmitter, Task};
 
@@ -130,6 +131,12 @@ impl MachinesPanel {
             #[cfg(test)]
             test_rows: None,
         };
+        if let Some(app_state) = &panel.app_state {
+            cx.subscribe(app_state, |this, _, event: &MachineProfilesChanged, cx| {
+                this.reload_listing(&event.machine_id, cx);
+            })
+            .detach();
+        }
         panel.refresh(cx);
         panel
     }
@@ -178,15 +185,12 @@ impl MachinesPanel {
         if self.test_rows.is_some() {
             return true;
         }
+        self.advertises(machine_id, OperatorCapability::ProfileAdmin)
+    }
+
+    pub(crate) fn advertises(&self, machine_id: &str, capability: OperatorCapability) -> bool {
         self.host()
-            .and_then(|host| host.link_state(machine_id))
-            .is_some_and(|state| {
-                matches!(
-                    state,
-                    LinkState::Connected { capabilities, .. }
-                        if capabilities.contains(&OperatorCapability::ProfileAdmin)
-                )
-            })
+            .is_some_and(|host| host.advertises(machine_id, capability))
     }
 
     /// Whether any machine is linked, enrolled or not.
@@ -390,18 +394,27 @@ impl MachinesPanel {
             return;
         }
         self.listed_for_link.insert(machine_id.to_string());
-        self.drop_lost_sessions(machine_id, cx);
+        self.drop_lost_sessions(machine_id, None, cx);
         self.load_profiles(machine_id.to_string(), cx);
     }
 
-    /// A link that connected again may no longer hold the sessions of the
-    /// open connections: asks the machine about each, off the UI thread, and
+    /// A link that connected again, or a connection edited from another
+    /// desktop, may no longer hold the sessions of the open connections: asks
+    /// the machine about each, or about `only`, off the UI thread, and
     /// disconnects the ones it says are gone.
-    fn drop_lost_sessions(&mut self, machine_id: &str, cx: &mut Context<Self>) {
+    fn drop_lost_sessions(
+        &mut self,
+        machine_id: &str,
+        only: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(app_state) = self.app_state.clone() else {
             return;
         };
         for (profile_id, connection) in app_state.read(cx).machine_connections(machine_id) {
+            if only.is_some_and(|only| only != profile_id) {
+                continue;
+            }
             let app_state = app_state.clone();
             cx.spawn(async move |_, cx| {
                 let asked = connection.clone();
@@ -438,12 +451,15 @@ impl MachinesPanel {
             while let Some(event) = events.next().await {
                 let updated = match event {
                     LinkEvent::Resync => this.update(cx, |this, cx| this.link_connected(&id, cx)),
-                    LinkEvent::Frame(frame)
-                        if matches!(frame.event, OperatorEvent::ProfileRemoved { .. }) =>
-                    {
-                        this.update(cx, |this, cx| this.reload_listing(&id, cx))
-                    }
-                    LinkEvent::Frame(_) => continue,
+                    LinkEvent::Frame(frame) => match frame.event {
+                        OperatorEvent::ProfileRemoved { .. } => {
+                            this.update(cx, |this, cx| this.reload_listing(&id, cx))
+                        }
+                        OperatorEvent::ProfileUpdated { profile_id } => {
+                            this.update(cx, |this, cx| this.profile_updated(&id, profile_id, cx))
+                        }
+                        _ => continue,
+                    },
                 };
                 if updated.is_err() {
                     return;
@@ -452,6 +468,17 @@ impl MachinesPanel {
         });
         self.event_followers
             .insert(machine_id.to_string(), follower);
+    }
+
+    /// The machine closed the sessions of a connection whose settings changed.
+    fn profile_updated(&mut self, machine_id: &str, profile_id: String, cx: &mut Context<Self>) {
+        let edited = ConnectionOrigin {
+            machine_id: machine_id.to_string(),
+            machine_name: String::new(),
+            profile_id,
+        };
+        self.drop_lost_sessions(machine_id, Some(edited.local_profile_id()), cx);
+        self.reload_listing(machine_id, cx);
     }
 
     fn load_profiles(&mut self, machine_id: String, cx: &mut Context<Self>) {

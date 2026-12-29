@@ -106,7 +106,6 @@ struct Uses<'a> {
     new: &'a ConnectionProfile,
     proxy: Option<&'a ProxyProfile>,
     password_generated: bool,
-    sent: &'a HashSet<String>,
     swapped: &'a HashSet<&'static str>,
 }
 
@@ -121,7 +120,8 @@ impl Uses<'_> {
         let tunnel = self.new.config.ssh_tunnel();
         match name {
             DATABASE_PASSWORD_ENTRY => !self.password_generated,
-            // A key sent without a passphrase must not keep the old one.
+            // The passphrase of another key file is not this one's. A key sent
+            // without one keeps it, as the form says and as a local edit does.
             SSH_SECRET_ENTRY => {
                 let key_of = |tunnel: Option<&SshTunnelConfig>| {
                     tunnel
@@ -130,7 +130,6 @@ impl Uses<'_> {
                 };
                 same_method(self.old.config.ssh_tunnel(), tunnel)
                     && key_of(self.old.config.ssh_tunnel()) == key_of(tunnel)
-                    && !self.sent.contains(TUNNEL_PRIVATE_KEY_ENTRY)
             }
             PROXY_SECRET_ENTRY => self
                 .proxy
@@ -402,7 +401,6 @@ impl OperatorServer {
                 new: &copy.profile,
                 proxy,
                 password_generated,
-                sent: &sent,
                 swapped,
             };
             old.value_refs
@@ -423,7 +421,6 @@ impl OperatorServer {
             new: &copy.profile,
             proxy,
             password_generated,
-            sent: &sent,
             swapped,
         };
         Ok(held

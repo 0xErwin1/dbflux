@@ -1544,7 +1544,8 @@ under the id it already has; `secrets` carries only the values that were replace
 credentials and files, value references set on the machine, the pinned bastion key
 while the tunnel leads to the same host and port, hooks, and the connection's MCP
 governance. What the new settings no longer use leaves the store (the password of a
-tunnel that now signs in with a key, for example). Changing a host keeps the stored
+tunnel that now signs in with a key, for example). A replaced key keeps the stored
+passphrase unless the update sends another or clears it. Changing a host keeps the stored
 password, which is then sent to the new host, as on the desktop. Agent assignments
 and policies are not changed.
 
@@ -2728,6 +2729,32 @@ offers **Unlock**), `driver_unavailable` (the machine's own message says which d
 it serves), `audit_unavailable` (the machine undid the copy; nothing was copied) and a
 `warning` on a copy whose store directory could not be synced (shown as a warning
 toast). A copy that succeeds reloads the machine's profiles.
+
+### Creating and editing a connection on a machine
+
+A machine's menu has **New Connection** when the server advertises `connection_form`
+and `copy_profile`. Its connections have **Edit** and **Rename** when it advertises
+`profile_edit`; **Edit** also needs the connection's driver on this computer. All of
+them use the connection window of a local connection, whose title names the machine.
+Saving, renaming and **Test connection** happen on the machine, and nothing is written
+to this computer's profiles, keyring or MCP assignments.
+
+A stored password, key or file is never sent to the desktop. Its field is empty, says
+that leaving it blank keeps the current value, and a new value replaces it. To remove
+one, do what removes it from a local connection: clear **Save** beside the password or
+the SSH secret, or clear a TLS file with the button beside it. Turning the SSH tunnel
+off or changing how it signs in removes what it no longer uses, and switching from
+**Connection URI** to **Fields** drops a URI the machine kept. A stored SSH key and a
+withheld setting that has its own field cannot be removed on its own. Saved SSH
+tunnels, proxies and AWS SSO auth profiles of this computer are offered and travel with
+the connection, as in a copy; a proxy or auth profile the connection already has on the
+machine is kept.
+
+The window leaves out what a machine does not support: new value sources other than a
+literal, hooks, the MCP tab, diagnostics, importing, the SSH config host,
+**Test SSH**, **Save as tunnel**, the auth profile's **Login** and **Refresh**,
+external drivers and drivers that open a local file. A value source the connection
+already has on the machine stays visible and is kept.
 
 ### Unlocking a machine's store
 
