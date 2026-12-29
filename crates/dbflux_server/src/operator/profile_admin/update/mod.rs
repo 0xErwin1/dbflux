@@ -346,9 +346,13 @@ impl Writes {
         if let Some(orphan) = self.orphan_proxy
             && let Err(error) = dbflux_app::config_loader::delete_proxy_profile_at(database, orphan)
         {
-            warning = Some(format!(
+            let leftover = format!(
                 "the update was applied, but the proxy row {orphan} could not be removed: {error}"
-            ));
+            );
+            warning = Some(match warning {
+                Some(warning) => format!("{warning}; {leftover}"),
+                None => leftover,
+            });
         }
         Ok(warning)
     }

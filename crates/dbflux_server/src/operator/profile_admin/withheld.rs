@@ -107,22 +107,53 @@ enum Password {
 }
 
 /// Whether a parameter whose whole name is a password's has a value.
+///
+/// One pass over the text: only the first `=` after a word names a parameter,
+/// the rest belong to its value.
 fn assigns_password(text: &str) -> bool {
-    text.match_indices('=').any(|(at, _)| {
-        let (before, after) = text.split_at(at);
-        let name = before
-            .trim_end()
-            .rsplit(['?', '&', ';', ' ', '\t', '\n'])
-            .next()
-            .unwrap_or_default();
-        let name = normalized(name.trim_matches(['"', '\'']));
-        let value = after.trim_start_matches('=').trim_start();
-        !value.is_empty()
-            && !value.starts_with(['&', ';'])
-            && PASSWORD_PARAMETERS
-                .iter()
-                .any(|password| normalized(password) == name)
-    })
+    let mut name = None;
+    let mut in_word = false;
+    for (at, character) in text.char_indices() {
+        let next = at + character.len_utf8();
+        match character {
+            '?' | '&' | ';' => {
+                name = None;
+                in_word = false;
+            }
+            '=' => {
+                if let Some((start, end)) = name.take()
+                    && text.get(start..end).is_some_and(is_password_name)
+                    && text.get(next..).is_some_and(starts_with_a_value)
+                {
+                    return true;
+                }
+                in_word = true;
+            }
+            _ if character.is_whitespace() => in_word = false,
+            _ if in_word => {
+                if let Some((_, end)) = &mut name {
+                    *end = next;
+                }
+            }
+            _ => {
+                name = Some((at, next));
+                in_word = true;
+            }
+        }
+    }
+    false
+}
+
+fn is_password_name(name: &str) -> bool {
+    let name = normalized(name.trim_matches(['"', '\'']));
+    PASSWORD_PARAMETERS
+        .iter()
+        .any(|password| normalized(password) == name)
+}
+
+fn starts_with_a_value(text: &str) -> bool {
+    let value = text.trim_start_matches('=').trim_start();
+    !value.is_empty() && !value.starts_with(['&', ';'])
 }
 
 fn has_port_that_is_not_a_number(host: &str) -> bool {

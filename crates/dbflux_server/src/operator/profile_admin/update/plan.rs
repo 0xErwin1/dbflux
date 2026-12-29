@@ -5,8 +5,8 @@
 use std::collections::{BTreeSet, HashSet};
 
 use dbflux_core::{
-    CarriedFileKind, ConnectionProfile, ProfileManager, ProxyAuth, ProxyKind, ProxyProfile,
-    SshTunnelConfig, ValueRef,
+    CarriedFileKind, ConnectionProfile, DbConfig, ProfileManager, ProxyAuth, ProxyKind,
+    ProxyProfile, SshTunnelConfig, ValueRef,
 };
 use dbflux_ipc::daemon_socket::{OperatorSecret, ProfileUpdate, error_code};
 use serde_json::Value;
@@ -234,6 +234,12 @@ impl OperatorServer {
         let old_proxy = self.saved_proxy(old).await?;
         let cleared: HashSet<String> = update.cleared.into_iter().collect();
         let mut arrived = self.arrived(old, update.profile, update.secrets)?;
+        if matches!(arrived.profile.config, DbConfig::External { .. }) {
+            return Err(invalid(
+                "this server does not serve external drivers, so a connection cannot be changed \
+                 to one",
+            ));
+        }
 
         let inline = InlineFrames {
             ssh_tunnel_profile: update.ssh_tunnel_profile,

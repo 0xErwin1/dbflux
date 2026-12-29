@@ -419,3 +419,79 @@ async fn an_external_driver_connection_is_left_alone() {
     assert_eq!(answer["code"], "invalid_profile", "{answer}");
     assert_eq!(live(&harness, &id).await, before);
 }
+
+#[tokio::test]
+async fn a_connection_is_never_changed_to_one_of_an_external_driver() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let id = copy(&mut peer, &postgres(), Vec::new()).await;
+    let before = (live(&harness, &id).await, saved(&harness, &id));
+    let mut changed = before.0.clone().expect("the connection");
+    changed.config = dbflux_core::DbConfig::External {
+        kind: dbflux_core::DbKind::Postgres,
+        values: Default::default(),
+    };
+
+    let answer = update(
+        &mut peer,
+        json!({"profile": serde_json::to_value(&changed).expect("serialize")}),
+    )
+    .await;
+
+    assert_eq!(answer["code"], "invalid_profile", "{answer}");
+    assert_eq!((live(&harness, &id).await, saved(&harness, &id)), before);
+}
+
+#[tokio::test]
+async fn a_removal_goes_on_when_the_proxy_row_cannot_be_deleted() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let (id, row) = proxied(&harness, &mut peer).await;
+    block(
+        &harness,
+        "CREATE TRIGGER block_proxy_delete BEFORE DELETE ON cfg_proxy_profiles \
+         BEGIN SELECT RAISE(ABORT, 'the proxy table keeps this row'); END;",
+    );
+
+    let answer = peer
+        .call(json!({"op": "remove_profile", "profile_id": id}))
+        .await;
+
+    assert_eq!(answer["type"], "profile_removed", "{answer}");
+    let warning = answer["warning"].as_str().expect("a warning");
+    assert!(warning.contains(&row.to_string()), "{warning}");
+    assert_eq!(stored(&harness, &id, "proxy_secret"), None);
+    let gone = peer
+        .call(json!({"op": "read_profile", "profile_id": id}))
+        .await;
+    assert_eq!(gone["code"], "unknown_profile", "{gone}");
+}
+
+/// The registry's lock is held while a URI is read, so a long one must not
+/// take long.
+#[tokio::test]
+async fn a_very_long_uri_is_read_in_one_pass() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let id = copy(&mut peer, &postgres(), Vec::new()).await;
+    let mut changed = live(&harness, &id).await.expect("the connection");
+    let dbflux_core::DbConfig::Postgres { use_uri, uri, .. } = &mut changed.config else {
+        panic!("a PostgreSQL connection");
+    };
+    *use_uri = true;
+    *uri = Some(format!(
+        "postgres://app@db.example.com/shop?x{}",
+        "=".repeat(1_000_000)
+    ));
+
+    let answered = tokio::time::timeout(
+        Duration::from_secs(30),
+        update(
+            &mut peer,
+            json!({"profile": serde_json::to_value(&changed).expect("serialize")}),
+        ),
+    )
+    .await;
+
+    assert!(answered.is_ok(), "the update is still reading the URI");
+}
