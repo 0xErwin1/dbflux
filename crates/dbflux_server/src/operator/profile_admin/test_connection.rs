@@ -8,7 +8,7 @@
 //! path of a session reads them without a row or a store entry.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dbflux_core::{
     AccessKind, ConnectionProfile, ProxyAuth, ProxyProfile, SshAuthMethod, ValueRef,
@@ -33,7 +33,7 @@ use crate::operator::{
     ChannelError, ClientFeatures, OperatorServer, PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY,
     audit as operator_audit,
 };
-use crate::store::{STORE_PROVIDER_ID, StagedCredentials, StoreError, secrets_locked_message};
+use crate::store::{StagedCredentials, StoreError, secrets_locked_message};
 
 /// The settings after the server's rules, before anything is connected.
 struct Candidate {
@@ -150,11 +150,11 @@ impl OperatorServer {
         };
         let prepared = self.stage_candidate(candidate, &mut typed).await?;
         let shown = prepared.shown.clone();
-        let started = Instant::now();
-        self.open_and_close(uid, running, prepared)
+        let opened_in = self
+            .open_and_close(uid, running, prepared)
             .await
             .map_err(|failure| without_values(failure, &typed, &shown))?;
-        Ok(timed.then(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)))
+        Ok(timed.then(|| u64::try_from(opened_in.as_millis()).unwrap_or(u64::MAX)))
     }
 
     /// The settings of a connection the machine has, as an update would take
@@ -376,7 +376,7 @@ impl OperatorServer {
         uid: u32,
         running: &RunningTest,
         prepared: Prepared,
-    ) -> Result<(), ChannelError> {
+    ) -> Result<Duration, ChannelError> {
         let Prepared {
             mut profile,
             staged,
@@ -392,6 +392,7 @@ impl OperatorServer {
         refuse_hop_egress(&self.state, &profile, self.egress_mode)?;
 
         let staged = Arc::new(staged);
+        let started = Instant::now();
         let (mut connection, lease) = connect_profile(
             &self.state,
             &self.store,
@@ -402,6 +403,7 @@ impl OperatorServer {
             Some(Arc::clone(&staged)),
         )
         .await?;
+        let opened_in = started.elapsed();
         tokio::task::spawn_blocking(move || {
             if let Some(connection) = Arc::get_mut(&mut connection)
                 && let Err(error) = connection.close()
@@ -412,7 +414,8 @@ impl OperatorServer {
             drop(lease);
         })
         .await
-        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
+        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+        Ok(opened_in)
     }
 }
 
@@ -427,12 +430,9 @@ fn point_at_staged(profile: &mut ConnectionProfile, staged: Uuid) {
         .collect();
     profile.id = staged;
     for field in own {
-        let value_ref = ValueRef::Secret {
-            provider: STORE_PROVIDER_ID.to_string(),
-            locator: format!("{staged}/{field}"),
-            json_key: None,
-        };
-        profile.value_refs.insert(field, value_ref);
+        if let Some(ValueRef::Secret { locator, .. }) = profile.value_refs.get_mut(&field) {
+            *locator = format!("{staged}/{field}");
+        }
     }
 }
 

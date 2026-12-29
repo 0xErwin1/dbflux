@@ -248,13 +248,13 @@ async fn a_lost_link_ends_a_test_although_another_cancel_is_stuck() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_ended_test_does_not_unregister_the_next_one_with_its_id() {
+async fn a_running_test_is_no_session_a_client_can_use_or_close() {
     let (database, release) = gated();
     let harness = serving(database).await;
     let mut peer = harness.full_peer().await;
     let settings = new_settings(&postgres());
-    peer.send(test_op("t", false, settings.clone())).await;
-    until("the first test connects", || {
+    let waiting = peer.send(test_op("t", false, settings)).await;
+    until("the test connects", || {
         harness.database.own_connects.load(Ordering::SeqCst) == 1
     })
     .await;
@@ -263,18 +263,16 @@ async fn an_ended_test_does_not_unregister_the_next_one_with_its_id() {
         sessions.keys().next().cloned().expect("the running test")
     };
 
-    peer.send(json!({"op": "close_session", "session_id": key}))
-        .await;
-    peer.send(test_op("t", false, settings)).await;
-    until("the second test connects", || {
-        harness.database.own_connects.load(Ordering::SeqCst) == 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let registered = running_tests(&harness);
-    drop(release);
+    for op in ["close_session", "browse_schema", "cancel_statement"] {
+        let answer = peer.call(json!({"op": op, "session_id": key})).await;
+        assert_eq!(answer["code"], "session_not_found", "{op}: {answer}");
+    }
 
-    assert_eq!(registered, 1, "the second test runs unregistered");
+    assert_eq!(running_tests(&harness), 1, "the test keeps its place");
+    peer.call(json!({"op": "cancel_profile_test", "test_id": "t"}))
+        .await;
+    assert_eq!(peer.answer(waiting).await["code"], "connect_failed");
+    drop(release);
 }
 
 #[tokio::test(flavor = "multi_thread")]

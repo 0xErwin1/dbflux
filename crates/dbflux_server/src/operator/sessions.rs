@@ -94,8 +94,10 @@ impl Drop for RunningTest {
     }
 }
 
+const TEST_KEY_PREFIX: &str = "profile-test/";
+
 fn test_key(connection_id: u64, test_id: &str) -> String {
-    format!("profile-test/{connection_id}/{test_id}")
+    format!("{TEST_KEY_PREFIX}{connection_id}/{test_id}")
 }
 
 fn new_session(identity: ConnectionIdentity, profile_id: &str) -> Arc<OperatorSession> {
@@ -153,9 +155,16 @@ impl OperatorServer {
         connection_id: u64,
         test_id: &str,
     ) -> Result<(), ChannelError> {
-        let session = self.session_of(connection_id, &test_key(connection_id, test_id))?;
+        let key = test_key(connection_id, test_id);
+        let sessions = lock_or_recover(&self.sessions);
+        let running = sessions.get(&key).ok_or_else(|| {
+            ChannelError::new(
+                error_code::SESSION_NOT_FOUND,
+                format!("no test '{test_id}' is running on this connection"),
+            )
+        })?;
         // For good: a cancel may arrive before the test waits on anything.
-        session.auth_wait.close();
+        running.auth_wait.close();
         Ok(())
     }
 
@@ -290,9 +299,14 @@ impl OperatorServer {
     ) -> Result<Arc<OperatorSession>, ChannelError> {
         let session = lock_or_recover(&self.sessions).get(session_id).cloned();
         match session {
-            Some(session) if session.owner == connection_id => Ok(session),
-            // A session of another connection, or none: the same refusal, so
-            // a caller learns nothing about other connections' sessions.
+            Some(session)
+                if session.owner == connection_id && !session_id.starts_with(TEST_KEY_PREFIX) =>
+            {
+                Ok(session)
+            }
+            // A session of another connection, a running test, or none: the
+            // same refusal, so a caller learns nothing about other
+            // connections' sessions.
             _ => Err(ChannelError::new(
                 error_code::SESSION_NOT_FOUND,
                 format!("no session '{session_id}' on this connection"),
@@ -305,17 +319,9 @@ impl OperatorServer {
         connection_id: u64,
         session_id: &str,
     ) -> Result<Arc<OperatorSession>, ChannelError> {
-        let session = lock_or_recover(&self.sessions).get(session_id).cloned();
-        match session {
-            Some(session) if session.owner == connection_id => {
-                lock_or_recover(&self.sessions).remove(session_id);
-                Ok(session)
-            }
-            _ => Err(ChannelError::new(
-                error_code::SESSION_NOT_FOUND,
-                format!("no session '{session_id}' on this connection"),
-            )),
-        }
+        let session = self.session_of(connection_id, session_id)?;
+        lock_or_recover(&self.sessions).remove(session_id);
+        Ok(session)
     }
 
     /// Closes the sessions one protocol connection owned, when it ends.
