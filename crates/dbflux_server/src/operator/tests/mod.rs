@@ -39,6 +39,8 @@ mod events;
 mod harness;
 mod limits;
 #[cfg(feature = "postgres")]
+mod objects;
+#[cfg(feature = "postgres")]
 mod paging;
 mod policy;
 #[cfg(feature = "postgres")]

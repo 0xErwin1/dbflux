@@ -149,6 +149,17 @@ pub(crate) struct StatementOutcome<'a> {
     /// The kind of a request of the driver tunnel that is not a statement
     /// (`kv_set_key`, `update_row`, …); `None` for a statement.
     pub driver_request: Option<&'a str>,
+    /// What the request acts on, when the channel knows it.
+    pub target: Option<&'a AuditTarget>,
+}
+
+/// What a request acts on: names only, never content or a presigned URL.
+#[derive(Debug, Clone)]
+pub(crate) struct AuditTarget {
+    /// How the summary names it, such as `s3://bucket/key`.
+    pub resource: String,
+    /// The same as fields of the row's details; a JSON object.
+    pub details: serde_json::Value,
 }
 
 /// One statement an operator executed through the channel, succeeded or
@@ -185,9 +196,12 @@ pub(crate) fn statement_event(
     .with_summary(format!(
         "Operator uid {uid} ran {} on profile '{}' ({profile_id}) classified {} under \
          environment decision {} (confirmation: {})",
-        match facts.driver_request {
-            Some(kind) => format!("the driver request '{kind}'"),
-            None => "a statement".to_string(),
+        match (facts.driver_request, facts.target) {
+            (Some(kind), Some(target)) => {
+                format!("the driver request '{kind}' on {}", target.resource)
+            }
+            (Some(kind), None) => format!("the driver request '{kind}'"),
+            (None, _) => "a statement".to_string(),
         },
         profile.name,
         facts.classification,
@@ -203,6 +217,9 @@ pub(crate) fn statement_event(
         });
         if let (Some(kind), Some(object)) = (facts.driver_request, details.as_object_mut()) {
             object.insert("request_kind".to_string(), serde_json::json!(kind));
+        }
+        if let (Some(target), Some(object)) = (facts.target, details.as_object_mut()) {
+            object.insert("target".to_string(), target.details.clone());
         }
         details.to_string()
     });

@@ -449,3 +449,166 @@ fn an_aws_driver_with_an_sso_profile_and_no_session_answers_login_required() {
         assert!(message.contains("'team'"), "{driver}: {raw}");
     }
 }
+
+/// What the S3 fake answers to one request line, with its status.
+fn s3_answer(request: &str) -> (&'static str, &'static str) {
+    let line = request.lines().next().unwrap_or_default();
+    let (method, target) = line.split_once(' ').unwrap_or_default();
+    let target = target.split(' ').next().unwrap_or_default();
+    match method {
+        "GET" if target.contains("list-type=2") => (
+            "200 OK",
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>2026/q1.csv</Key><Size>7</Size></Contents></ListBucketResult>",
+        ),
+        "GET" if target.contains("versions") => (
+            "200 OK",
+            "<ListVersionsResult><IsTruncated>false</IsTruncated><Version>\
+             <Key>2026/q1.csv</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest>\
+             <Size>7</Size></Version></ListVersionsResult>",
+        ),
+        "GET" => (
+            "200 OK",
+            "<ListAllMyBucketsResult><Buckets><Bucket><Name>reports</Name></Bucket></Buckets>\
+             </ListAllMyBucketsResult>",
+        ),
+        "PUT" if request.to_ascii_lowercase().contains("x-amz-copy-source") => (
+            "200 OK",
+            "<CopyObjectResult><ETag>x</ETag></CopyObjectResult>",
+        ),
+        "POST" => (
+            "200 OK",
+            "<DeleteResult><Deleted><Key>2026/q1.csv</Key></Deleted></DeleteResult>",
+        ),
+        "DELETE" => ("204 No Content", ""),
+        _ => ("200 OK", ""),
+    }
+}
+
+/// An S3 endpoint on this machine that answers each request and records its
+/// headers.
+fn s3_endpoint() -> Endpoint {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake endpoint");
+    let port = listener.local_addr().expect("its address").port();
+    let (sender, requests) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _bounded = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head = loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|end| end == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+                if read == 0 {
+                    break None;
+                }
+            };
+            let Some(head) = head else { continue };
+            let text = String::from_utf8_lossy(&request[..head]).into_owned();
+            let length = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while request.len() < head + length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let (status, body) = s3_answer(&text);
+            let _answered = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if sender.send(text).is_err() {
+                return;
+            }
+        }
+    });
+    Endpoint { port, requests }
+}
+
+#[test]
+fn a_daemon_serves_the_objects_of_an_s3_connection() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (_daemon, mut client) = start("relaxed", scratch.path());
+    let endpoint = s3_endpoint();
+    let id = copy_profile(
+        &mut client,
+        "s3",
+        &profile("s3", "http", "127.0.0.1", endpoint.port),
+    );
+    let session = client.open_session(&id);
+    let mut ask = |request: Value| {
+        let (answer, raw) = client.request(json!({
+            "op": "driver_request",
+            "session_id": session,
+            "body": {"ObjectStore": request},
+        }));
+        assert_eq!(answer["type"], "driver_response", "{raw}");
+        answer["body"]["ObjectStore"].clone()
+    };
+    let object = json!({"bucket": "reports", "key": "2026/q1.csv"});
+
+    let buckets = ask(json!("ListBuckets"));
+    let page = ask(json!({"List": {
+        "bucket": "reports", "prefix": "2026/", "continuation_token": null,
+    }}));
+    let versions = ask(json!({"Versions": object}));
+    ask(json!({"Copy": {
+        "bucket": "reports", "source_key": "2026/q1.csv", "target_key": "2026/q2.csv",
+    }}));
+    ask(json!({"Delete": object}));
+    let deleted = ask(json!({"DeletePrefix": {"bucket": "reports", "prefix": "2026/"}}));
+    let signed = ask(json!({"Presign": {
+        "bucket": "reports", "key": "2026/q1.csv", "method": "Get", "expiry_secs": 60,
+    }}));
+
+    assert_eq!(
+        buckets["Buckets"]["buckets"][0]["name"], "reports",
+        "{buckets}"
+    );
+    assert_eq!(
+        page["Page"]["page"]["objects"][0]["key"], "2026/q1.csv",
+        "{page}"
+    );
+    assert_eq!(
+        versions["Versions"]["versions"][0]["version_id"], "v1",
+        "{versions}"
+    );
+    assert_eq!(
+        deleted["PrefixDeleted"]["outcome"]["deleted_count"], 1,
+        "{deleted}"
+    );
+    let url = signed["Presigned"]["url"].as_str().expect("the signed url");
+    assert!(
+        url.starts_with(&format!(
+            "http://127.0.0.1:{}/reports/2026/q1.csv?",
+            endpoint.port
+        )) && url.contains("X-Amz-Signature="),
+        "{url}"
+    );
+    let seen: Vec<String> = endpoint.requests.try_iter().collect();
+    for start in [
+        "PUT /reports/2026/q2.csv",
+        "DELETE /reports/2026/q1.csv",
+        "POST /reports/?delete",
+    ] {
+        assert!(
+            seen.iter().any(|request| request.starts_with(start)),
+            "{start}: {seen:?}"
+        );
+    }
+}

@@ -30,6 +30,7 @@
 
 mod call;
 mod classify;
+mod object_store;
 
 use std::sync::Arc;
 
@@ -44,6 +45,9 @@ use dbflux_ipc::daemon_socket::{
 use dbflux_ipc::driver_protocol::{
     DriverCapability, DriverHelloResponse, DriverRequestBody, DriverResponseBody,
     DriverRpcErrorCode, QueryRequestDto,
+};
+use dbflux_ipc::{
+    ProtocolVersion, RpcApiFamily, driver_rpc_supported_versions, negotiate_highest_mutual_version,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -84,6 +88,7 @@ fn request_digest(profile: &ConnectionProfile, body: &DriverRequestBody) -> [u8;
 enum Ready {
     Hello {
         driver: Arc<dyn DbDriver>,
+        version: ProtocolVersion,
     },
     Open {
         connection: Arc<dyn Connection>,
@@ -114,6 +119,7 @@ struct AuditPlan {
     statement: bool,
     classification: String,
     environment: &'static str,
+    target: Option<audit::AuditTarget>,
 }
 
 impl AuditPlan {
@@ -124,6 +130,7 @@ impl AuditPlan {
             statement: false,
             classification: "unclassified".to_string(),
             environment: "n/a",
+            target: None,
         }
     }
 
@@ -134,6 +141,7 @@ impl AuditPlan {
             statement: false,
             classification: format!("{:?}", ExecutionClassification::Metadata),
             environment: "allow",
+            target: None,
         }
     }
 }
@@ -247,13 +255,8 @@ impl OperatorServer {
                 kind,
                 audited,
             }) => Planned::refused(error, AuditPlan::unrated(kind, audited)),
-            Verdict::Hello => {
-                let ready = match self.state.driver_registry.get(&profile.driver_id()) {
-                    Some(driver) => Ok(Ready::Hello {
-                        driver: Arc::clone(driver),
-                    }),
-                    None => Err(self.driver_missing(profile)),
-                };
+            Verdict::Hello(client_versions) => {
+                let ready = self.hello_of(profile, &client_versions);
                 Planned {
                     ready,
                     audit: AuditPlan::metadata("hello"),
@@ -275,6 +278,7 @@ impl OperatorServer {
             Verdict::Run(rated) => self.plan_run(session, profile, gate, body, rated).await,
             Verdict::RootSectionAction {
                 section_id,
+                item_id,
                 action_id,
             } => {
                 let kind = "execute_root_section_action";
@@ -285,12 +289,51 @@ impl OperatorServer {
                     Ok(class) => {
                         let mut rated = Rated::for_root_action(class, kind);
                         rated.audited = true;
+                        rated.target = Some(audit::AuditTarget {
+                            resource: format!("{section_id}/{item_id}"),
+                            details: serde_json::json!({
+                                "section_id": section_id,
+                                "item_id": item_id,
+                                "action_id": action_id,
+                            }),
+                        });
                         self.plan_run(session, profile, gate, body, rated).await
                     }
                     Err(error) => Planned::refused(error, AuditPlan::unrated(kind, true)),
                 }
             }
         }
+    }
+
+    /// The driver that answers a tunnelled hello, and the protocol version to
+    /// answer with: the highest both sides know, so a desktop older than this
+    /// machine keeps connecting.
+    fn hello_of(
+        &self,
+        profile: &ConnectionProfile,
+        client_versions: &[ProtocolVersion],
+    ) -> Result<Ready, ChannelError> {
+        let driver = self
+            .state
+            .driver_registry
+            .get(&profile.driver_id())
+            .ok_or_else(|| self.driver_missing(profile))?;
+        let version = negotiate_highest_mutual_version(
+            RpcApiFamily::DriverRpc,
+            driver_rpc_supported_versions(),
+            client_versions,
+        )
+        .ok_or_else(|| {
+            ChannelError::new(
+                error_code::INVALID_REQUEST,
+                "this machine and the client speak no driver protocol version in common",
+            )
+        })?;
+
+        Ok(Ready::Hello {
+            driver: Arc::clone(driver),
+            version,
+        })
     }
 
     fn driver_missing(&self, profile: &ConnectionProfile) -> ChannelError {
@@ -371,7 +414,9 @@ impl OperatorServer {
             classification: rated.class,
             environment,
         };
+        let target = rated.target.clone();
         let audit_for = |rating: &Rating| AuditPlan {
+            target: target.clone(),
             kind: rated.kind,
             audited: rated.audited,
             statement: matches!(rated.shape, ResultShape::Statement { .. }),
@@ -492,6 +537,7 @@ impl OperatorServer {
                     error_code: failure_code,
                     error_message: failure_message.as_deref(),
                     driver_request: (!audit.statement).then_some(audit.kind),
+                    target: audit.target.as_ref(),
                 },
             )
             .await
@@ -528,11 +574,11 @@ impl OperatorServer {
         ready: Ready,
     ) -> Result<Answer, ChannelError> {
         match ready {
-            Ready::Hello { driver } => Ok(Answer {
+            Ready::Hello { driver, version } => Ok(Answer {
                 body: DriverResponseBody::Hello(DriverHelloResponse {
                     server_name: "dbflux-server".to_string(),
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
-                    selected_version: dbflux_ipc::DRIVER_RPC_VERSION,
+                    selected_version: version,
                     capabilities: vec![
                         DriverCapability::Cancellation,
                         DriverCapability::SchemaIntrospection,

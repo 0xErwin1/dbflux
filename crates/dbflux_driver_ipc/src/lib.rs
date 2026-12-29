@@ -1,5 +1,6 @@
 pub mod connection;
 pub mod driver;
+mod object_store;
 pub mod transport;
 
 pub use connection::IpcConnection;

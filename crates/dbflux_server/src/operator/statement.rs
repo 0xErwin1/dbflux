@@ -180,6 +180,7 @@ impl OperatorServer {
                             error_code: None,
                             error_message: None,
                             driver_request: None,
+                            target: None,
                         },
                     )
                     .await;
@@ -211,6 +212,7 @@ impl OperatorServer {
                             error_code: Some(failure.code),
                             error_message: Some(&failure.message),
                             driver_request: None,
+                            target: None,
                         },
                     )
                     .await;
