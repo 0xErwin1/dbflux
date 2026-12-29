@@ -5,6 +5,11 @@ use crate::QueryLanguage;
 use super::language_service::{LanguageService, classify_query_for_language_with_service};
 
 pub(super) mod dangerous;
+mod influx;
+mod log_pipeline;
+
+pub use influx::{classify_influx_query, is_flux_query, may_be_influxql};
+pub use log_pipeline::classify_log_pipeline;
 
 /// Lexical rules of one SQL dialect. Classification lexes the query once per
 /// dialect and keeps the most restrictive result, so a keyword counts as code

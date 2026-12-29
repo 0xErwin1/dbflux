@@ -1,4 +1,4 @@
-use dbflux_core::ExecutionClassification;
+use dbflux_policy::ExecutionClassification;
 
 use super::{FLUX_RULES, Token, rate_both_readings};
 

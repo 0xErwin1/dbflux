@@ -77,7 +77,7 @@ fn is_refused_by_read_only_profile(connected: &dbflux_core::ConnectedProfile, qu
         return false;
     }
 
-    let classification = dbflux_core::classify_query_for_language_with_service(
+    let classification = dbflux_core::classify_user_query(
         &connected.connection.metadata().query_language,
         query,
         Some(connected.connection.language_service()),
@@ -752,7 +752,7 @@ impl CodeDocument {
             .connections()
             .get(&conn_id)
             .map(|connected| {
-                dbflux_core::classify_query_for_language_with_service(
+                dbflux_core::classify_user_query(
                     &connected.connection.metadata().query_language,
                     query,
                     Some(connected.connection.language_service()),
@@ -1775,7 +1775,7 @@ impl CodeDocument {
             .get(&connection_id)
             .is_some_and(|connected| {
                 matches!(
-                    dbflux_core::classify_query_for_language_with_service(
+                    dbflux_core::classify_user_query(
                         &connected.connection.metadata().query_language,
                         query,
                         Some(connected.connection.language_service()),
@@ -2503,7 +2503,7 @@ impl CodeDocument {
             return LimitedRowActions::default();
         }
 
-        let classification = dbflux_core::classify_query_for_language_with_service(
+        let classification = dbflux_core::classify_user_query(
             language,
             query,
             Some(connected.connection.language_service()),

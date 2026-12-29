@@ -148,6 +148,10 @@ impl Default for CloudWatchDriver {
 }
 
 impl DbDriver for CloudWatchDriver {
+    fn offline_language_service(&self) -> Option<&dyn dbflux_core::LanguageService> {
+        Some(&CLOUDWATCH_LANGUAGE_SERVICE)
+    }
+
     fn daemon_egress_refusal(
         &self,
         profile: &ConnectionProfile,

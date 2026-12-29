@@ -3,13 +3,55 @@
 
 use dbflux_core::{
     ConnectionProfile, DangerousQueryKind, EnvironmentDecision, EnvironmentRefusal,
-    ExecutionClassification,
+    ExecutionClassification, ReadOnlyEnforcement,
 };
 use dbflux_ipc::daemon_socket::error_code;
 
 use super::{ChannelError, OperatorServer};
 
 impl OperatorServer {
+    /// What a read of this channel asks of the database while it runs.
+    ///
+    /// The desktop runs the user's reads without enforcement, so a function
+    /// that writes works there; only a read-only connection is asked to refuse
+    /// writes, and only where its driver can. On the others the rating of the
+    /// text decides, as on the desktop.
+    pub(super) async fn read_enforcement(
+        &self,
+        profile: &ConnectionProfile,
+        classification: ExecutionClassification,
+    ) -> ReadOnlyEnforcement {
+        let reads = classification_rank(classification)
+            <= classification_rank(ExecutionClassification::Read);
+        let enforceable = self
+            .state
+            .driver_registry
+            .get(&profile.driver_id())
+            .is_some_and(|driver| driver.metadata().enforces_read_only());
+
+        if reads && enforceable && self.is_read_only(profile).await {
+            ReadOnlyEnforcement::Required
+        } else {
+            ReadOnlyEnforcement::None
+        }
+    }
+
+    /// Whether the profile refuses every change: its read-only flag, or a
+    /// read-only environment.
+    async fn is_read_only(&self, profile: &ConnectionProfile) -> bool {
+        let profile_id = profile.id.to_string();
+        if self.state.is_read_only_connection(&profile_id).await {
+            return true;
+        }
+
+        matches!(
+            self.state
+                .environment_decision(&profile_id, ExecutionClassification::Write)
+                .await,
+            EnvironmentDecision::Refuse(EnvironmentRefusal::ReadOnly)
+        )
+    }
+
     /// What the profile's rules ask of one statement before it may run, in the
     /// order the headless gate applies them: read-only, then the environment's
     /// decision, then the dangerous-query dispatcher.
@@ -115,31 +157,6 @@ pub(super) fn statement_requirement(
     reasons.sort();
     reasons.dedup();
     Ok(reasons)
-}
-
-/// A read runs under `ReadOnlyEnforcement::Required`: the database itself
-/// refuses writes while it runs, because the text classifier cannot see a
-/// write hidden in a function call. A driver that cannot enforce that is
-/// refused for reads on this channel, naming the driver, instead of running
-/// the read unguarded — the safe reading of the headless gate, which also
-/// declines to pretend a restriction it cannot enforce.
-pub(super) fn refuse_unenforceable_read(
-    driver_id: &str,
-    classification: ExecutionClassification,
-    driver_enforces_read_only: bool,
-) -> Result<(), ChannelError> {
-    let is_read =
-        classification_rank(classification) <= classification_rank(ExecutionClassification::Read);
-    if is_read && !driver_enforces_read_only {
-        return Err(ChannelError::new(
-            error_code::READ_ONLY_UNENFORCEABLE,
-            format!(
-                "the driver '{driver_id}' cannot enforce read-only execution, so the operator \
-                 channel does not run reads on it"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 pub(super) fn environment_decision_text(decision: &EnvironmentDecision) -> &'static str {

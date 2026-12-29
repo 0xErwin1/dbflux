@@ -20,11 +20,11 @@
 //! - the driver protocol's handshake and session lifecycle open nothing: the
 //!   operator session is the only session, so a tunnelled `Hello` or
 //!   `OpenSession` only describes it and a tunnelled `CloseSession` is refused;
-//! - a read that carries raw SQL (a browse or count filter, an explained query)
-//!   runs where the database itself refuses writes, as a statement the rules
-//!   let run as a read does, because the text classifier cannot see a write
-//!   hidden in a function call; the enforcement is the daemon's to set and is
-//!   not on the wire;
+//! - a read runs as the desktop runs it: a statement, and a read that carries
+//!   raw SQL (a browse or count filter, an explained query), is asked to run
+//!   where the database refuses writes only on a read-only connection whose
+//!   driver can; the enforcement is the daemon's to set and is not on the
+//!   wire;
 //! - results that are rows are paged like a statement's, never chunked: the
 //!   driver protocol's `QueryChunk` has no place on this channel.
 
@@ -35,8 +35,8 @@ use std::sync::Arc;
 
 use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
-    Connection, ConnectionProfile, DbDriver, EnvironmentDecision, ExecutionClassification,
-    QueryHandle, ReadOnlyEnforcement,
+    Connection, ConnectionProfile, DbDriver, ExecutionClassification, QueryHandle,
+    ReadOnlyEnforcement,
 };
 use dbflux_ipc::daemon_socket::{
     MAX_PAGE_ROWS, OperatorReply, OperatorResponse, PageInfo, StatementConfirmation, error_code,
@@ -52,7 +52,6 @@ pub(super) use classify::is_control;
 use classify::{Rated, Refusal, ResultShape, Verdict, classify};
 
 use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
-use super::policy::classification_rank;
 use super::sessions::{OperatorSession, SessionInFlight, end_failed_hop};
 use super::statement::{GateSubject, Rating, page_size_of, run_query_with_handle};
 use super::tasks::run_after_cancellable_stage;
@@ -60,15 +59,6 @@ use super::{
     Answered, ChannelError, ClientFeatures, ConnectionIdentity, OperatorServer, audit,
     lock_or_recover,
 };
-
-/// The classes of change an environment can gate.
-const CHANGE_CLASSES: [ExecutionClassification; 5] = [
-    ExecutionClassification::Write,
-    ExecutionClassification::Destructive,
-    ExecutionClassification::AdminSafe,
-    ExecutionClassification::Admin,
-    ExecutionClassification::AdminDestructive,
-];
 
 /// The identity of one request: the profile and every field of the request,
 /// so any change to what would run is another request. A tunnelled statement
@@ -104,6 +94,7 @@ enum Ready {
         request: QueryRequestDto,
         classification: ExecutionClassification,
         with_handle: bool,
+        read_only: ReadOnlyEnforcement,
     },
     Call {
         connection: Arc<dyn Connection>,
@@ -199,7 +190,7 @@ impl OperatorServer {
             let session = self.session_of(identity.connection_id, session_id)?;
             let profile = self.profile_of_session(&session).await?;
             let language = self.query_language_of(&profile);
-            let verdict = classify(&body, &language);
+            let verdict = classify(&body, &language, self.offline_language_service(&profile));
             let starts_a_result = matches!(
                 &verdict,
                 Verdict::Run(rated) if rated.shape != ResultShape::None
@@ -388,17 +379,10 @@ impl OperatorServer {
             environment: rating.environment_text(),
         };
 
-        // A request whose raw text reads like a change meets the rules of a
-        // change below; one that reads like a read runs where the database
-        // refuses writes, because the text classifier cannot see a write
-        // hidden in a function call.
-        let reads_like_a_read =
-            classification_rank(rated.class) <= classification_rank(ExecutionClassification::Read);
-        let read_only = if rated.raw_text && reads_like_a_read {
-            match self.raw_read_enforcement(profile).await {
-                Ok(read_only) => read_only,
-                Err(error) => return Planned::refused(error, audit_for(&rating)),
-            }
+        // Raw text that reads like a change meets the rules of a change
+        // below; text that reads like a read runs as the operator's own read.
+        let read_only = if rated.raw_text {
+            self.read_enforcement(profile, rated.class).await
         } else {
             ReadOnlyEnforcement::None
         };
@@ -406,12 +390,15 @@ impl OperatorServer {
         let subject = GateSubject {
             text: rated.text.as_deref(),
             structural_danger: rated.structural_danger,
-            enforce_read_only: matches!(rated.shape, ResultShape::Statement { .. }),
+            rated_once_connected: rated.text.is_some()
+                && !rated.raw_text
+                && self.rated_once_connected(profile),
         };
         let gated = self
             .gate_request(session, profile, &mut rating, gate, &subject)
             .await;
         let audit = audit_for(&rating);
+        let statement_read_only = self.read_enforcement(profile, rating.classification).await;
         let ready = gated.and_then(|connection| match (rated.shape, body) {
             (
                 ResultShape::Statement { with_handle },
@@ -422,6 +409,7 @@ impl OperatorServer {
                 request,
                 classification: rating.classification,
                 with_handle,
+                read_only: statement_read_only,
             }),
             (ResultShape::Statement { .. }, _) => Err(ChannelError::new(
                 error_code::INTERNAL,
@@ -435,63 +423,6 @@ impl OperatorServer {
             }),
         });
         Planned { ready, audit }
-    }
-
-    /// What the raw SQL a read carries (a filter, an explained query) runs
-    /// under.
-    ///
-    /// The text reaches the database as text, so it runs where the database
-    /// refuses writes, as a statement the rules let run as a read does: a
-    /// driver that enforces read-only execution is asked to. A driver that
-    /// cannot is refused for it where the profile's rules gate writes — the
-    /// text could write without the confirmation, approval or block the rules
-    /// ask for — and runs it where they do not, because a write is allowed
-    /// there anyway. The structured form of the same request, which carries no
-    /// raw SQL, is not subject to either.
-    async fn raw_read_enforcement(
-        &self,
-        profile: &ConnectionProfile,
-    ) -> Result<ReadOnlyEnforcement, ChannelError> {
-        let Some(driver) = self.state.driver_registry.get(&profile.driver_id()) else {
-            // The connection cannot open without its driver, so nothing runs.
-            return Ok(ReadOnlyEnforcement::None);
-        };
-        if driver.metadata().enforces_read_only() {
-            return Ok(ReadOnlyEnforcement::Required);
-        }
-        if !self.writes_are_gated(profile).await {
-            return Ok(ReadOnlyEnforcement::None);
-        }
-        Err(ChannelError::new(
-            error_code::READ_ONLY_UNENFORCEABLE,
-            format!(
-                "profile '{}' gates writes, and this request carries raw SQL (a filter or an \
-                 explained query) that the driver '{}' cannot run where the database refuses \
-                 them; use a structured filter or a statement",
-                profile.name,
-                profile.driver_id()
-            ),
-        ))
-    }
-
-    /// Whether the profile's rules ask anything of a write: its read-only
-    /// flag, or an environment decision for a class of change that is more
-    /// than allowing it, with or without a warning.
-    async fn writes_are_gated(&self, profile: &ConnectionProfile) -> bool {
-        let profile_id = profile.id.to_string();
-        if self.state.is_read_only_connection(&profile_id).await {
-            return true;
-        }
-        for class in CHANGE_CLASSES {
-            let decision = self.state.environment_decision(&profile_id, class).await;
-            if !matches!(
-                decision,
-                EnvironmentDecision::Allow | EnvironmentDecision::Warn
-            ) {
-                return true;
-            }
-        }
-        false
     }
 
     /// The uninterruptible stage: the connection call and the audit row.
@@ -634,12 +565,14 @@ impl OperatorServer {
                 request,
                 classification,
                 with_handle,
+                read_only,
             } => {
                 let page_size = page_size_of(&request);
                 let outcome = run_query_with_handle(
                     connection,
                     request,
                     classification,
+                    read_only,
                     features.result_paging,
                     with_handle,
                 )

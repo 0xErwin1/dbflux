@@ -1,4 +1,4 @@
-use dbflux_core::ExecutionClassification;
+use dbflux_policy::ExecutionClassification;
 
 use super::{classify_flux, classify_influxql};
 

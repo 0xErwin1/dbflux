@@ -8,7 +8,7 @@
 //!
 //! This is a lexer, not a parser, and the database role remains the boundary.
 
-use dbflux_core::ExecutionClassification;
+use dbflux_policy::ExecutionClassification;
 
 mod flux;
 mod influxql;
@@ -16,8 +16,48 @@ mod influxql;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use flux::classify_flux;
-pub(crate) use influxql::classify_influxql;
+use flux::classify_flux;
+use influxql::classify_influxql;
+
+/// The words an InfluxQL statement can start with.
+const INFLUXQL_STATEMENTS: &[&str] = &[
+    "alter", "create", "delete", "drop", "explain", "grant", "insert", "kill", "revoke", "select",
+    "set", "show",
+];
+
+/// Whether `query` is shaped like Flux: a pipeline, or a script that opens with
+/// its source or an import.
+pub fn is_flux_query(query: &str) -> bool {
+    let trimmed = query.trim_start();
+    trimmed.starts_with("import ") || trimmed.starts_with("from(") || trimmed.contains("|>")
+}
+
+/// Whether `query` could be run as InfluxQL even though it is shaped like Flux:
+/// its first word starts an InfluxQL statement, or it cannot be read at all.
+pub fn may_be_influxql(query: &str) -> bool {
+    tokenize(query, INFLUXQL_RULES).is_none_or(|tokens| {
+        tokens
+            .iter()
+            .find_map(Token::word)
+            .is_some_and(|word| INFLUXQL_STATEMENTS.contains(&word))
+    })
+}
+
+/// Rates a query of either InfluxDB dialect from its text alone. Text that
+/// could be either is rated by the stricter reading, so a `|>` inside an
+/// InfluxQL string cannot turn a write into a read.
+pub fn classify_influx_query(query: &str) -> ExecutionClassification {
+    if !is_flux_query(query) {
+        return classify_influxql(query);
+    }
+
+    let flux = classify_flux(query);
+    if may_be_influxql(query) {
+        flux.max(classify_influxql(query))
+    } else {
+        flux
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Token {

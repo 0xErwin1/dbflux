@@ -554,20 +554,24 @@ impl Connection for InfluxConnection {
         // Enumerate all accessible buckets/databases so the UI can populate
         // the "Bucket"/"Database" source-context dropdown with every reachable
         // target, not just the profile default.
-        let databases = self.list_databases().unwrap_or_else(|e| {
-            // Permission to list all buckets/databases is not always granted.
-            // Log the failure at warn level so operators can diagnose it, then
-            // fall back to showing only the profile default so the UI is not empty.
-            log::warn!("list_databases failed (falling back to profile default bucket): {e}");
+        let databases = match self.list_databases() {
+            Ok(databases) => databases,
+            // Permission to list all buckets/databases is not always granted:
+            // show the profile default so the UI is not empty. Any other
+            // failure is reported, so it does not look like an empty server.
+            Err(e @ (DbError::AuthFailed(_) | DbError::PermissionDenied(_))) => {
+                log::warn!("list_databases denied (falling back to profile default bucket): {e}");
 
-            match &self.default_bucket {
-                Some(bucket) => vec![DatabaseInfo {
-                    name: bucket.clone(),
-                    is_current: true,
-                }],
-                None => vec![],
+                self.default_bucket
+                    .iter()
+                    .map(|bucket| DatabaseInfo {
+                        name: bucket.clone(),
+                        is_current: true,
+                    })
+                    .collect()
             }
-        });
+            Err(error) => return Err(error),
+        };
 
         // Mark the profile default as current so the UI can pre-select it.
         // When no default is set, no bucket is pre-selected.
@@ -1408,6 +1412,65 @@ mod tests {
             Some("org".into()),
         );
         (conn, server)
+    }
+
+    fn connection_to(endpoint: String) -> InfluxConnection {
+        let http = HttpClient::new(endpoint, crate::http::AuthCreds::None, InfluxVersion::V2)
+            .expect("client");
+        InfluxConnection::new(
+            http,
+            InfluxVersion::V2,
+            QueryLanguage::InfluxQuery,
+            None,
+            Some("org".into()),
+        )
+    }
+
+    #[test]
+    fn schema_reports_a_server_that_cannot_be_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local listener");
+        let address = listener.local_addr().expect("listener address");
+        drop(listener);
+
+        let error = connection_to(format!("http://{address}"))
+            .schema()
+            .expect_err("an unreachable server is not an empty schema");
+
+        assert!(matches!(error, DbError::ConnectionFailed(_)), "{error}");
+    }
+
+    #[test]
+    fn schema_reports_a_failed_bucket_listing() {
+        let (endpoint, server) = serve_once_with_status(
+            "500 Internal Server Error",
+            "application/json",
+            r#"{"code":"internal error","message":"boom"}"#,
+        );
+
+        let error = connection_to(endpoint)
+            .schema()
+            .expect_err("a failed listing is not an empty schema");
+        server.join().expect("server thread");
+
+        assert!(matches!(error, DbError::QueryFailed(_)), "{error}");
+    }
+
+    #[test]
+    fn schema_is_empty_when_the_bucket_listing_is_denied() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let (endpoint, server) = serve_once_with_status(
+                status,
+                "application/json",
+                r#"{"code":"forbidden","message":"denied"}"#,
+            );
+
+            let schema = connection_to(endpoint)
+                .schema()
+                .expect("a denied listing still opens the connection");
+            server.join().expect("server thread");
+
+            assert!(schema.databases().is_empty(), "{status}");
+        }
     }
 
     #[test]

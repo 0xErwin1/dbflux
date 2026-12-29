@@ -64,6 +64,8 @@ mod profile_edit_strict;
 #[cfg(feature = "postgres")]
 mod proxy;
 #[cfg(feature = "postgres")]
+mod reads;
+#[cfg(feature = "postgres")]
 mod relaxed;
 #[cfg(feature = "postgres")]
 mod schema;

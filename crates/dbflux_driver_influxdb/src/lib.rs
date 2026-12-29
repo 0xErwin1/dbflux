@@ -11,7 +11,6 @@
     )
 )]
 
-mod classify;
 pub mod connection;
 pub mod driver;
 pub mod error_formatter;
