@@ -629,11 +629,7 @@ impl McpApprovalsView {
                 cx,
             ))
             .child(document_subtitle(
-                if self.machines.linked() > 0 {
-                    dbflux_i18n::t!("document.governance.machine.subtitle")
-                } else {
-                    dbflux_i18n::t!("document.governance.subtitle")
-                },
+                dbflux_i18n::t!("document.governance.subtitle"),
                 cx,
             ))
             .child(div().flex_1())

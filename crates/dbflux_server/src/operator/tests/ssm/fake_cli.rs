@@ -1,7 +1,8 @@
 //! The fake `aws`, the fake plugin and the isolated child process every test
 //! of this module runs in.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -111,6 +112,38 @@ fn close_on_interrupt(state: PathBuf, stubborn: bool) {
     });
 }
 
+/// A loopback port held without listening on it. The fake plugin holds its
+/// port the same way, so a test can hold it too while the plugin still runs,
+/// and no other process gets it when the plugin dies.
+pub(super) struct HeldPort(OwnedFd);
+
+impl HeldPort {
+    #[expect(
+        unsafe_code,
+        reason = "a tokio socket only gives its descriptor away raw"
+    )]
+    pub(super) fn hold(port: u16) -> Self {
+        use std::os::fd::IntoRawFd;
+
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.set_reuseaddr(true).expect("reuse the address");
+        socket.set_reuseport(true).expect("share the port");
+        socket
+            .bind((Ipv4Addr::LOCALHOST, port).into())
+            .expect("hold the tunnel's port");
+        // SAFETY: `into_raw_fd` gives up the ownership this takes.
+        Self(unsafe { OwnedFd::from_raw_fd(socket.into_raw_fd()) })
+    }
+
+    #[expect(unsafe_code, reason = "libc FFI: `listen` on a socket that is bound")]
+    pub(super) fn listen(self) -> TcpListener {
+        // SAFETY: `listen` takes the descriptor this value owns and no memory.
+        let listening = unsafe { libc::listen(self.0.as_raw_fd(), 128) };
+        assert_eq!(listening, 0, "{}", std::io::Error::last_os_error());
+        TcpListener::from(self.0)
+    }
+}
+
 /// The plugin, when this process was started as one by the fake CLI.
 #[test]
 fn fake_plugin() {
@@ -125,7 +158,8 @@ fn fake_plugin() {
     let stubborn = std::env::var(PLUGIN_STUBBORN).is_ok_and(|value| value == "1");
     close_on_interrupt(state, stubborn);
     let port: u16 = port.parse().expect("a port");
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind the tunnel's port");
+    let listener = HeldPort::hold(port).listen();
+    listener.set_nonblocking(false).expect("blocking");
     for client in listener.incoming().flatten() {
         let Ok(server) = TcpStream::connect(&target) else {
             continue;

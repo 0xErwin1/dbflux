@@ -138,7 +138,6 @@ fn every_text_the_panel_draws_exists_in_every_shipped_locale() {
         "machines.menu.unlink",
         "machines.profiles.listing_failed",
         "machines.profiles.unexpected_reply",
-        "machines.confirm.confirmed_on",
         "machines.editor.runs_on",
         "machines.result.footer.stopped_at_rows",
         "machines.result.footer.stopped_at_bytes",

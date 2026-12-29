@@ -170,13 +170,14 @@ fn a_statement_a_machine_could_not_audit_says_so_in_the_body(cx: &mut TestAppCon
 
     window.update(|_, cx| {
         let panel = panel.read(cx);
-        let expected = vec![
-            "WARNING: vps-agents ran this, but its audit row could not be written, so it is not in the machine's audit log."
-                .to_string(),
-        ];
+        let expected =
+            vec!["WARNING: vps-agents ran this, but it is not in its audit log.".to_string()];
         assert_eq!(panel.server_notice_lines(), expected);
         assert_eq!(panel.body_notice_lines(), expected);
-        assert_eq!(panel.statement_outcome().as_deref(), Some("Statement executed · 2 rows affected"));
+        assert_eq!(
+            panel.statement_outcome().as_deref(),
+            Some("Statement executed · 2 rows affected")
+        );
     });
 }
 

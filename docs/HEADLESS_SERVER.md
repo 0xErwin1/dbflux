@@ -2493,8 +2493,8 @@ included, and the desktop does not apply its own environment rules a second time
 is answered with a challenge: a dangerous statement, an environment that asks for a
 typed confirmation, and every write that can change data (a row or document edit, a
 key write, a bucket action). The desktop shows one dialog for all of them, the
-dangerous-statement dialog with the machine's reasons and a line saying where the
-phrase is checked ("Confirmed on <machine>…"); typing the profile's name sends the
+dangerous-statement dialog with the machine's reasons and a line naming the machine
+("Runs on <machine>."); typing the profile's name sends the
 same request again with the machine's token, and declining sends nothing. The machine
 checks everything again; a wrong or expired confirmation runs nothing and a refused
 one asks again. A request the machine refuses outright, such as one on a read-only
@@ -2611,7 +2611,7 @@ its list when its link connects and pushes each approval and each decision after
 Chips under the count narrow it to one source (also in the pane actions menu); a
 machine out of reach says so on its chip and keeps its last known rows, with
 **Approve** and **Reject** off until the link is back. Selecting a machine's call
-reads `get_pending_approval`: the client, the machine and its link, the connection
+reads `get_pending_approval`, under a line that names the machine: the client, the connection
 and environment, the rule that queued the call, the rows it would touch as the machine
 estimated them read-only, the database user it runs as, the transaction, the plan with
 secrets redacted by the machine, and a sample of the affected rows. **Approve** sends

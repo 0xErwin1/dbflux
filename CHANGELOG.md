@@ -21,12 +21,15 @@ All notable changes to DBFlux will be documented in this file.
 * **Shorter remove and unlink dialogs for linked machines** — **Remove from machine…** and **Unlink machine…** now use the delete-connection dialog, adding only what the server makes necessary
 * **Less text for linked machines** — The block under a machine in the sidebar keeps the actions, the reason of a failure, the retry countdown and what a locked store holds up, without repeating the state. Only a relaxed machine carries an egress mark, and the connection chip tooltip is one line naming the machine
 * **Shorter unlock dialog for linked machines** — Unlocking a machine now uses the password prompt of SSH tunnels, with the machine's name, the attempts left and the retry wait
+* **Less text for approvals on linked machines** — A call held by a machine, the confirmation of a statement that runs there and the warning for a missing audit row now name the machine in one line, without the explanations around it
 * **Shorter link and changed-key dialogs for linked machines** — Linking a machine keeps the fingerprint command, the fingerprint DBFlux saw, the field for the server's own and one warning. A changed host key or an altered pin still stops the link and warns about a compromise, with less text
 * **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
 
 ### Fixed
 
 - A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen
+- The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
+- A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection
