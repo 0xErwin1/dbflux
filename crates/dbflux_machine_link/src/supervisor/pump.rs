@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use dbflux_ipc::daemon_socket::{OperatorCapability, OperatorEvent, OperatorOp};
+use dbflux_ipc::daemon_socket::{
+    OperatorCapability, OperatorEvent, OperatorEventFrame, OperatorOp,
+};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -14,13 +16,11 @@ use crate::unlock::StoreView;
 
 pub(super) fn spawn(
     client: Arc<OperatorClient>,
+    mut frames: broadcast::Receiver<OperatorEventFrame>,
     events: broadcast::Sender<LinkEvent>,
     store: Arc<watch::Sender<Option<StoreView>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Subscribed before anything is asked, so no event falls between the
-        // status read and the first frame.
-        let mut frames = client.events();
         events.send(LinkEvent::Resync).ok();
         read_store(&client, &store).await;
 

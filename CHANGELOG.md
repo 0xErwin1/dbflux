@@ -27,6 +27,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect
 - The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
 - A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar

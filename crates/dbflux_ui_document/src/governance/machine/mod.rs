@@ -414,16 +414,29 @@ impl McpApprovalsView {
         });
 
         let id = machine_id.to_string();
-        let watcher = host.subscribe(machine_id);
+        let watched = host.clone();
         let link_task = cx.spawn(async move |this, cx| {
-            let Some(mut receiver) = watcher else {
-                return;
-            };
-            while receiver.changed().await.is_ok() {
-                let alive = this.update(cx, |view, cx| view.machine_link_changed(&id, cx));
-                if alive.is_err() {
+            // A reconnect replaces the link and with it the channel that
+            // reports its state, so a closed channel is followed by looking
+            // for the new one.
+            loop {
+                if let Some(mut receiver) = watched.subscribe(&id) {
+                    while receiver.changed().await.is_ok() {
+                        let alive = this.update(cx, |view, cx| view.machine_link_changed(&id, cx));
+                        if alive.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if this
+                    .update(cx, |view, cx| view.machine_link_changed(&id, cx))
+                    .is_err()
+                {
                     return;
                 }
+                cx.background_executor()
+                    .timer(follower::LINK_RESUBSCRIBE)
+                    .await;
             }
         });
         vec![event_task, link_task]
@@ -445,6 +458,10 @@ impl McpApprovalsView {
         let Some(host) = self.machines.host.clone() else {
             return;
         };
+        let Some(source) = self.machines.source_mut(machine_id) else {
+            return;
+        };
+        let read = source.book.begin_read();
         let pending = host.request(machine_id, OperatorOp::ListPendingApprovals);
         let profiles = host.request(machine_id, OperatorOp::ListProfiles);
         let id = machine_id.to_string();
@@ -452,21 +469,36 @@ impl McpApprovalsView {
             let pending = cx.background_executor().spawn(pending).await;
             let profiles = cx.background_executor().spawn(profiles).await;
             this.update(cx, |view, cx| {
-                if let Ok(Ok(OperatorReply::Profiles { profiles })) = profiles
-                    && let Some(source) = view.machines.source_mut(&id)
-                {
+                let listed = match pending {
+                    Ok(Ok(OperatorReply::PendingApprovals { pending })) => Some(pending),
+                    Ok(Ok(other)) => {
+                        log::warn!("{id} answered a list of approvals with {other:?}");
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("{id}'s approvals could not be read: {error}");
+                        None
+                    }
+                    Err(error) => {
+                        log::debug!("{id}'s approvals could not be read: {error}");
+                        None
+                    }
+                };
+                let Some(source) = view.machines.source_mut(&id) else {
+                    return;
+                };
+                let arrived = listed.is_some();
+                if !source.book.finish_read(read, listed) {
+                    return;
+                }
+                if let Ok(Ok(OperatorReply::Profiles { profiles })) = profiles {
                     source.profiles = profiles
                         .into_iter()
                         .map(|summary| (summary.id.clone(), summary))
                         .collect();
                 }
-                match pending {
-                    Ok(Ok(OperatorReply::PendingApprovals { pending })) => {
-                        view.apply_machine_list(&id, pending, cx);
-                    }
-                    Ok(Ok(other)) => log::warn!("{id} answered a list of approvals with {other:?}"),
-                    Ok(Err(error)) => log::debug!("{id}'s approvals could not be read: {error}"),
-                    Err(error) => log::debug!("{id}'s approvals could not be read: {error}"),
+                if arrived {
+                    view.machine_list_applied(&id, cx);
                 }
             })
             .ok();
@@ -474,16 +506,11 @@ impl McpApprovalsView {
         .detach();
     }
 
-    fn apply_machine_list(
-        &mut self,
-        machine_id: &str,
-        pending: Vec<dbflux_ipc::daemon_socket::PendingApprovalSummary>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Drops what the view holds about calls the new list no longer has.
+    fn machine_list_applied(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         let Some(source) = self.machines.source_mut(machine_id) else {
             return;
         };
-        source.book.replace(pending);
         let still_there: Vec<String> = source
             .book
             .items()

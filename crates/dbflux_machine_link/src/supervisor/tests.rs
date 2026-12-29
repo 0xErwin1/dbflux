@@ -954,3 +954,45 @@ async fn the_store_view_is_cleared_when_the_connection_ends() {
     assert!(fixture.link.store().borrow().is_none());
     fixture.link.shutdown().await;
 }
+
+/// On one thread the pushed event is read before the event pump first runs.
+#[tokio::test]
+async fn an_event_pushed_as_the_link_connects_is_not_dropped() {
+    let fixture = start(vec![Step::Serve(Script::EventAfterHello)]);
+    let mut events = fixture.link.events();
+
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("the resync and the pushed event both arrive")
+            .expect("the stream lives");
+        seen.push(event);
+    }
+
+    assert_eq!(seen[0], crate::events::LinkEvent::Resync);
+    assert!(
+        matches!(&seen[1], crate::events::LinkEvent::Frame(frame) if frame.sequence == 1),
+        "{seen:?}"
+    );
+    fixture.link.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_first_follower_misses_nothing_sent_before_it_subscribed() {
+    let fixture = start(vec![Step::Serve(Script::Normal)]);
+    reaches(&fixture.link, LinkState::is_connected).await;
+    let mut store = fixture.link.store();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.wait_for(|view| view.is_some()),
+    )
+    .await
+    .expect("the status arrives")
+    .expect("the link lives");
+
+    let mut events = fixture.link.events();
+
+    assert_eq!(events.try_recv(), Ok(crate::events::LinkEvent::Resync));
+    fixture.link.shutdown().await;
+}

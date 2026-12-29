@@ -30,7 +30,16 @@ pub struct ApprovalBook {
     items: Vec<PendingApprovalSummary>,
     /// The approvals that arrived by push and have not been looked at.
     fresh: HashSet<String>,
+    /// How many list reads were started; only the latest one is applied.
+    reads: u64,
+    /// The events applied since the latest read started, while it is in
+    /// flight: its list may be older than them.
+    since_read: Option<Vec<OperatorEvent>>,
 }
+
+/// One read of a machine's list, from its request to its reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListRead(u64);
 
 impl ApprovalBook {
     pub fn new() -> Self {
@@ -50,9 +59,39 @@ impl ApprovalBook {
         self.fresh.remove(pending_id);
     }
 
-    /// Takes the list the machine reported as it stands. An approval that was
-    /// new stays new while it is still pending.
-    pub fn replace(&mut self, mut items: Vec<PendingApprovalSummary>) {
+    /// Call before asking the machine for its list.
+    pub fn begin_read(&mut self) -> ListRead {
+        self.reads += 1;
+        self.since_read = Some(Vec::new());
+        ListRead(self.reads)
+    }
+
+    /// Takes the list `read` came back with, `None` when it failed, and
+    /// applies the events that arrived meanwhile on top of it. Returns false,
+    /// changing nothing, when a newer read superseded this one.
+    pub fn finish_read(
+        &mut self,
+        read: ListRead,
+        items: Option<Vec<PendingApprovalSummary>>,
+    ) -> bool {
+        if read.0 != self.reads {
+            return false;
+        }
+        let since = self.since_read.take().unwrap_or_default();
+        if let Some(items) = items {
+            // Replaying a call the user has opened must not mark it new again.
+            let fresh = self.fresh.clone();
+            self.replace(items);
+            for event in &since {
+                self.apply(event);
+            }
+            self.fresh.retain(|id| fresh.contains(id));
+        }
+        true
+    }
+
+    /// An approval that was new stays new while it is still pending.
+    fn replace(&mut self, mut items: Vec<PendingApprovalSummary>) {
         items.sort_by(|left, right| {
             left.created_at_epoch_ms
                 .cmp(&right.created_at_epoch_ms)
@@ -64,6 +103,9 @@ impl ApprovalBook {
     }
 
     pub fn apply(&mut self, event: &OperatorEvent) -> BookChange {
+        if let Some(since) = &mut self.since_read {
+            since.push(event.clone());
+        }
         match event {
             OperatorEvent::ApprovalPending { approval } => {
                 if self

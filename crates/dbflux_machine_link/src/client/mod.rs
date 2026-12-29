@@ -302,6 +302,21 @@ impl OperatorClient {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
+        let (client, hello, _) = Self::connect_subscribed(reader, writer, config).await?;
+        Ok((client, hello))
+    }
+
+    /// Like [`Self::connect`], with a subscription to the pushed events that
+    /// is older than the reader, so it misses none.
+    pub(crate) async fn connect_subscribed<R, W>(
+        reader: R,
+        writer: W,
+        config: &ClientConfig,
+    ) -> Result<(Self, ServerHello, broadcast::Receiver<OperatorEventFrame>), ClientError>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         let mut sink: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer);
         let mut frames = FrameReader::new(reader, MAX_FRAME_BYTES);
 
@@ -321,6 +336,7 @@ impl OperatorClient {
         let (nonce, hello) = parse_hello_reply(&hello_frame)?;
 
         let (closed, _) = watch::channel(None);
+        let (events, subscription) = broadcast::channel(EVENT_BUFFER);
         let shared = Arc::new(Shared {
             writer: tokio::sync::Mutex::new(Writer {
                 sink,
@@ -332,7 +348,7 @@ impl OperatorClient {
             nonce,
             request_timeout: config.request_timeout,
             capabilities: hello.capabilities.clone(),
-            events: broadcast::channel(EVENT_BUFFER).0,
+            events,
         });
         let reader_task = tokio::spawn(read_replies(frames, shared.clone()));
         Ok((
@@ -341,6 +357,7 @@ impl OperatorClient {
                 reader_task,
             },
             hello,
+            subscription,
         ))
     }
 

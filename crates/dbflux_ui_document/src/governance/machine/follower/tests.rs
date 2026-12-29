@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use dbflux_app::machine_links::MachinesHost;
+use dbflux_app::machine_links::{LinkState, MachinesHost};
 use dbflux_ipc::daemon_socket::{OperatorEvent, OperatorOp, OperatorReply, PendingApprovalSummary};
 use dbflux_machine_link::scripted::{ScriptedMachine, fleet, unscripted};
 use dbflux_ui_base::AppStateEntity;
@@ -132,16 +132,25 @@ fn a_pushed_call_adds_one_and_a_decision_or_expiry_removes_one(cx: &mut TestAppC
     let followed = follow(cx, vec![vec![summary("a", 100)]]);
     wait_until(cx, &followed, |approvals| approvals.count() == 1);
 
+    followed.held[0]
+        .lock()
+        .expect("held")
+        .push(summary("b", 200));
     followed.machines[0].push(OperatorEvent::ApprovalPending {
         approval: summary("b", 200),
     });
     wait_until(cx, &followed, |approvals| approvals.count() == 2);
 
+    followed.held[0]
+        .lock()
+        .expect("held")
+        .retain(|item| item.pending_id != "a");
     followed.machines[0].push(OperatorEvent::ApprovalDecided {
         approval: summary("a", 100),
     });
     wait_until(cx, &followed, |approvals| approvals.count() == 1);
 
+    followed.held[0].lock().expect("held").clear();
     followed.machines[0].push(OperatorEvent::ApprovalExpired {
         approval: summary("b", 200),
     });
@@ -160,6 +169,10 @@ fn the_machines_count_together(cx: &mut TestAppContext) {
 
     wait_until(cx, &followed, |approvals| approvals.count() == 3);
 
+    followed.held[1]
+        .lock()
+        .expect("held")
+        .retain(|item| item.pending_id != "x");
     followed.machines[1].push(OperatorEvent::ApprovalDecided {
         approval: summary("x", 150),
     });
@@ -211,4 +224,47 @@ fn an_unlinked_machine_stops_counting(cx: &mut TestAppContext) {
     followed.host.unlink(&followed.ids[0]).expect("unlinks");
     followed.app_state.update(cx, |_, cx| cx.notify());
     wait_until(cx, &followed, |approvals| approvals.count() == 0);
+}
+
+fn list_reads(machine: &ScriptedMachine) -> usize {
+    machine
+        .requests()
+        .iter()
+        .filter(|op| matches!(op, OperatorOp::ListPendingApprovals))
+        .count()
+}
+
+#[gpui::test]
+fn a_list_requested_before_a_push_does_not_undo_it(cx: &mut TestAppContext) {
+    let followed = follow(cx, vec![Vec::new()]);
+    wait_until(cx, &followed, |approvals| approvals.count() == 0);
+    followed.host.disconnect(&followed.ids[0]);
+    wait_until(cx, &followed, |_| {
+        followed.host.link_state(&followed.ids[0]) == Some(LinkState::Stopped)
+    });
+    followed.machines[0].hold(|op| matches!(op, OperatorOp::ListPendingApprovals));
+    let before = list_reads(&followed.machines[0]);
+    followed
+        .host
+        .reconnect(&followed.ids[0])
+        .expect("the link restarts");
+    wait_until(cx, &followed, |_| {
+        list_reads(&followed.machines[0]) > before
+    });
+
+    followed.machines[0].push(OperatorEvent::ApprovalPending {
+        approval: summary("b", 200),
+    });
+    wait_until(cx, &followed, |approvals| approvals.count() == 1);
+    followed.machines[0].release(OperatorReply::PendingApprovals {
+        pending: vec![summary("a", 100)],
+    });
+    wait_until(cx, &followed, |approvals| {
+        approvals
+            .approvals()
+            .iter()
+            .any(|approval| approval.pending_id == "a")
+    });
+
+    assert_eq!(count(cx, &followed), 2, "the pushed call is still there");
 }
