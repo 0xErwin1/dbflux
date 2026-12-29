@@ -53,6 +53,11 @@ fn tracker() -> ApprovalTracker {
     tracker
 }
 
+fn apply_list(tracker: &mut ApprovalTracker, pending: Vec<PendingApprovalSummary>) {
+    let read = tracker.begin_read("m1").expect("followed");
+    assert!(tracker.finish_read("m1", read, Some(pending)));
+}
+
 fn ids(tracker: &ApprovalTracker) -> Vec<String> {
     tracker
         .snapshot("m1")
@@ -66,7 +71,7 @@ fn ids(tracker: &ApprovalTracker) -> Vec<String> {
 #[test]
 fn a_pushed_approval_adds_one_and_a_decision_or_expiry_removes_one() {
     let mut tracker = tracker();
-    tracker.apply_list("m1", vec![summary("a", 100)]);
+    apply_list(&mut tracker, vec![summary("a", 100)]);
 
     assert!(!tracker.link_event("m1", pending(1, 0, "b", 200)));
     assert_eq!(ids(&tracker), ["a", "b"]);
@@ -92,7 +97,7 @@ fn an_event_seen_twice_counts_once() {
 #[test]
 fn a_decision_for_a_call_not_listed_changes_nothing() {
     let mut tracker = tracker();
-    tracker.apply_list("m1", vec![summary("a", 100)]);
+    apply_list(&mut tracker, vec![summary("a", 100)]);
 
     tracker.link_event("m1", decided(1, "ghost"));
 
@@ -122,7 +127,7 @@ fn the_list_read_after_a_resync_replaces_what_the_events_built() {
     tracker.link_event("m1", pending(1, 0, "a", 100));
     tracker.link_event("m1", pending(4, 0, "d", 400));
 
-    tracker.apply_list("m1", vec![summary("d", 400), summary("e", 500)]);
+    apply_list(&mut tracker, vec![summary("d", 400), summary("e", 500)]);
 
     assert_eq!(ids(&tracker), ["d", "e"]);
 }
@@ -134,7 +139,7 @@ fn a_reconnect_restarts_the_numbering_and_asks_for_the_lists() {
     tracker.link_event("m1", pending(2, 0, "b", 200));
 
     assert!(tracker.link_event("m1", LinkEvent::Resync));
-    tracker.apply_list("m1", vec![summary("b", 200)]);
+    apply_list(&mut tracker, vec![summary("b", 200)]);
     assert!(!tracker.link_event("m1", pending(1, 0, "c", 300)));
 
     assert_eq!(ids(&tracker), ["b", "c"]);
@@ -143,7 +148,7 @@ fn a_reconnect_restarts_the_numbering_and_asks_for_the_lists() {
 #[test]
 fn losing_the_link_keeps_the_last_known_calls_and_marks_them_stale() {
     let mut tracker = tracker();
-    tracker.apply_list("m1", vec![summary("a", 100), summary("b", 200)]);
+    apply_list(&mut tracker, vec![summary("a", 100), summary("b", 200)]);
 
     tracker.set_reachable("m1", false);
 
@@ -161,7 +166,7 @@ fn losing_the_link_keeps_the_last_known_calls_and_marks_them_stale() {
 #[test]
 fn a_call_names_its_connection_when_the_machine_reported_it() {
     let mut tracker = tracker();
-    tracker.apply_list("m1", vec![summary("a", 100)]);
+    apply_list(&mut tracker, vec![summary("a", 100)]);
     assert_eq!(
         tracker.snapshot("m1").expect("followed").approvals[0].connection,
         "profile-1",

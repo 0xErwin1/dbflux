@@ -26,6 +26,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection

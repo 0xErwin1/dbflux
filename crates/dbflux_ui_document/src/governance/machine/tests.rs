@@ -1043,3 +1043,53 @@ fn nothing_is_counted_when_no_decision_was_sent(cx: &mut TestAppContext) {
             .is_none()
     );
 }
+
+#[gpui::test]
+fn a_list_requested_before_a_push_does_not_undo_it(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    let list_reads = |opened: &Opened| {
+        requests(opened)
+            .iter()
+            .filter(|op| matches!(op, OperatorOp::ListPendingApprovals))
+            .count()
+    };
+    opened.host.disconnect(&opened.machine_id);
+    wait_for(window, &opened, |_| {
+        opened.host.link_state(&opened.machine_id) == Some(dbflux_machine_link::LinkState::Stopped)
+    });
+    opened
+        .machine
+        .hold(|op| matches!(op, OperatorOp::ListPendingApprovals));
+    let before = list_reads(&opened);
+    opened
+        .host
+        .reconnect(&opened.machine_id)
+        .expect("the link restarts");
+    wait_for(window, &opened, |_| list_reads(&opened) > before);
+
+    let arrived = summary("c", "create_index", 300);
+    opened.machine.push(OperatorEvent::ApprovalPending {
+        approval: arrived.clone(),
+    });
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| source.book.items().len() == 2)
+    });
+    opened.machine.release(OperatorReply::PendingApprovals {
+        pending: vec![summary("b", "delete_records", 200)],
+    });
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| {
+                source
+                    .book
+                    .items()
+                    .iter()
+                    .any(|item| item.pending_id == "b")
+            })
+    });
+
+    assert_eq!(row_ids(&opened, window), ["b", "c"]);
+}

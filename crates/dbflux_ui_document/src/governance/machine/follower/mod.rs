@@ -202,6 +202,9 @@ impl MachineApprovalFollower {
         let Some(host) = self.host.clone() else {
             return;
         };
+        let Some(read) = self.tracker.begin_read(machine_id) else {
+            return;
+        };
         let pending = host.request(machine_id, OperatorOp::ListPendingApprovals);
         let profiles = host.request(machine_id, OperatorOp::ListProfiles);
         let id = machine_id.to_string();
@@ -209,16 +212,26 @@ impl MachineApprovalFollower {
             let pending = cx.background_executor().spawn(pending).await;
             let profiles = cx.background_executor().spawn(profiles).await;
             this.update(cx, |follower, cx| {
+                let listed = match pending {
+                    Ok(Ok(OperatorReply::PendingApprovals { pending })) => Some(pending),
+                    Ok(Ok(other)) => {
+                        log::warn!("{id} answered a list of approvals with {other:?}");
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("{id}'s approvals could not be read: {error}");
+                        None
+                    }
+                    Err(error) => {
+                        log::debug!("{id}'s approvals could not be read: {error}");
+                        None
+                    }
+                };
+                if !follower.tracker.finish_read(&id, read, listed) {
+                    return;
+                }
                 if let Ok(Ok(OperatorReply::Profiles { profiles })) = profiles {
                     follower.tracker.apply_profiles(&id, profiles);
-                }
-                match pending {
-                    Ok(Ok(OperatorReply::PendingApprovals { pending })) => {
-                        follower.tracker.apply_list(&id, pending);
-                    }
-                    Ok(Ok(other)) => log::warn!("{id} answered a list of approvals with {other:?}"),
-                    Ok(Err(error)) => log::debug!("{id}'s approvals could not be read: {error}"),
-                    Err(error) => log::debug!("{id}'s approvals could not be read: {error}"),
                 }
                 follower.publish(&id, cx);
             })

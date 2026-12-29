@@ -19,6 +19,8 @@ pub(crate) const FAKE_SERVER_ID: &str = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
 pub(crate) enum Script {
     /// Answers every request.
     Normal,
+    /// Pushes an event with the hello reply.
+    EventAfterHello,
     /// Answers the hello with another protocol version.
     WrongVersion(u32),
     /// Answers the hello with an error reply.
@@ -210,6 +212,10 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
                     reply: OperatorReply::StoreUnlocked,
                 };
                 write_response(&mut writer, &stray).await;
+            }
+            // No await yields here: the event is there when the reply is read.
+            (Script::EventAfterHello, OperatorOp::Hello { .. }) => {
+                write_raw(&mut writer, &event_line(1, "approval_pending")).await;
             }
             (Script::DropAfterHello, OperatorOp::Hello { .. }) => break,
             _ => {}
