@@ -87,25 +87,12 @@ impl OperatorServer {
     /// that cannot be read says no: the kind is then not offered, and a
     /// replacement of it is refused as not carried.
     pub(super) async fn proxy_authenticates(&self, profile: &ConnectionProfile) -> bool {
-        let (Some(proxy_id), Some(path)) = (
-            profile.proxy_profile_id,
-            self.state.profile_store_path.clone(),
-        ) else {
-            return false;
-        };
-        let read = tokio::task::spawn_blocking(move || {
-            dbflux_app::config_loader::load_proxy_profile_at(&path, proxy_id)
-        })
-        .await;
-        match read {
-            Ok(Ok(Some(proxy))) => !matches!(proxy.auth, dbflux_core::ProxyAuth::None),
-            Ok(Ok(None)) => false,
-            Ok(Err(error)) => {
-                log::warn!("a proxy row could not be read for the profile admin: {error}");
-                false
+        match self.saved_proxy(profile).await {
+            Ok(proxy) => {
+                proxy.is_some_and(|proxy| !matches!(proxy.auth, dbflux_core::ProxyAuth::None))
             }
-            Err(error) => {
-                log::warn!("reading a proxy row did not finish: {error}");
+            Err(refusal) => {
+                log::warn!("{}", refusal.message);
                 false
             }
         }

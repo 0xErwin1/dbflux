@@ -49,9 +49,10 @@ mod test_support;
 mod unlock;
 
 pub use admin::{
-    AdminRefusal, RemovalResult, ReplacementResult, ShapeProblem, check_replacement_shape,
-    impact_op, read_impact, read_removal, read_replacement, remove_op, replace_op,
-    typed_name_matches,
+    AdminRefusal, RemovalResult, ReplacementResult, ShapeProblem, UpdateResult,
+    check_replacement_shape, impact_op, read_impact, read_profile_op, read_profile_settings,
+    read_removal, read_replacement, read_update, remove_op, replace_op, typed_name_matches,
+    update_op,
 };
 pub use approvals::{
     ApprovalBook, BookChange, Decision, DecisionOutcome, EstimateLine, ListRead, estimate_line,

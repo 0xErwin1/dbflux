@@ -26,7 +26,7 @@ use dbflux_core::{
 use dbflux_ipc::daemon_socket::error_code;
 use uuid::Uuid;
 
-use super::copy::{SSH_SECRET_ENTRY, StoreEntry};
+use super::copy::{Kept, SSH_SECRET_ENTRY, StoreEntry};
 
 /// The store entry name carrying a saved proxy's password. Like the SSH secret
 /// it is not a driver config field, so it never becomes a value ref.
@@ -334,6 +334,7 @@ pub(crate) fn inline_carried_tunnel(
 pub(crate) fn take_carried_proxy(
     carried: &CarriedAccess,
     store_entries: &[StoreEntry],
+    kept: &Kept,
     declared: bool,
 ) -> Result<Option<ProxyProfile>, CopyRefusal> {
     let has_password = store_entries
@@ -348,7 +349,9 @@ pub(crate) fn take_carried_proxy(
         }
         return Ok(None);
     };
-    validate_proxy(saved, has_password)?;
+    let kept_password =
+        matches!(saved.auth, ProxyAuth::Basic { .. }) && kept.holds(PROXY_SECRET_ENTRY);
+    validate_proxy(saved, has_password || kept_password)?;
 
     let mut proxy = saved.clone();
     proxy.id = Uuid::new_v4();

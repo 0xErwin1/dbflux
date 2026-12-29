@@ -6,8 +6,8 @@ use dbflux_ipc::daemon_socket::OperatorSecret;
 use dbflux_ipc::daemon_socket::error_code;
 use secrecy::SecretString;
 
-use super::copy::{NormalizedCopy, normalize_copy_in};
-use super::copy_auth::{AuthFrame, AuthPlacement, PlacedAuth};
+use super::copy::{Kept, NormalizedCopy, normalize_copy_in};
+use super::copy_auth::{AuthFrame, AuthPlacement, PlacedAuth, config_gate};
 use super::inline_access::InlineAccess;
 use super::tasks::run_to_completion;
 use super::{ChannelError, OperatorServer, audit};
@@ -114,6 +114,7 @@ impl OperatorServer {
             bastion_host_key.as_deref(),
             access,
             &self.directories,
+            &Kept::default(),
         ) {
             Ok(normalized) => normalized,
             Err(refusal) => {
@@ -205,7 +206,10 @@ impl OperatorServer {
         // names what ended up there; every failure after it takes it back.
         let placed = match auth {
             None => None,
-            Some(auth) => match auth.place(&self.state, &mut normalized).await {
+            Some(auth) => match auth
+                .place(config_gate().await, &self.state, &mut normalized)
+                .await
+            {
                 Ok(placed) => Some(placed),
                 Err(reason) => {
                     let failure = ChannelError::new(error_code::INTERNAL, reason);
@@ -281,6 +285,16 @@ impl OperatorServer {
     /// Puts the copied profile in the live registry.
     async fn register_copy(&self, profile: dbflux_core::ConnectionProfile) {
         let mut manager = self.state.profile_manager.write().await;
+        self.register_in(&mut manager, profile);
+    }
+
+    /// Adds `profile` to a registry the caller holds, with its load error when
+    /// its hop cannot be served.
+    pub(super) fn register_in(
+        &self,
+        manager: &mut dbflux_core::ProfileManager,
+        profile: dbflux_core::ConnectionProfile,
+    ) {
         match crate::daemon::egress::check_hop_egress_in(
             &self.state.driver_registry,
             &profile,
@@ -636,7 +650,7 @@ impl Drop for PublishedBatch<'_> {
 }
 
 /// Reads the carried saved profiles out of their frame fields.
-fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
+pub(super) fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
     Ok(InlineAccess {
         ssh_tunnel: parse_carried(inline.ssh_tunnel_profile, "ssh_tunnel_profile")?,
         proxy: parse_carried(inline.proxy_profile, "proxy_profile")?,
@@ -648,7 +662,7 @@ fn parse_access(inline: InlineFrames) -> Result<InlineAccess, String> {
 
 /// The reason a copy's batch cannot be published, when one entry is larger
 /// than the store accepts.
-fn oversized_entry_reason(normalized: &NormalizedCopy) -> Option<String> {
+pub(super) fn oversized_entry_reason(normalized: &NormalizedCopy) -> Option<String> {
     normalized.store_entries.iter().find_map(|entry| {
         let length = entry.value.expose().len();
         (length > crate::store::MAX_SECRET_BYTES).then(|| {

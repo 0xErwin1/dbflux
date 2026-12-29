@@ -1430,6 +1430,7 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `push_events` | Unsolicited `event` frames: approvals added, decided or expired, and the store's status. |
 | `copy_inline_access` | `copy_profile` takes `ssh_tunnel_profile` and `proxy_profile`: the saved profiles the copy references travel with it. |
 | `profile_admin` | `profile_impact`, `remove_profile` and `replace_secret`, and the `profile_removed` and `secret_replaced` events. |
+| `profile_edit` | `read_profile` and `update_profile`: [editing a connection](#editing-a-connection), and the `profile_updated` event. |
 | `copy_auth_profile` | `copy_profile` takes `auth_profile`, an AWS SSO profile without credentials, and answers `profile_copied_with_auth`. |
 | `copy_managed_access` | `copy_profile` takes a connection with [SSM managed access](#ssm-connections), with its auth profile. |
 | `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
@@ -1505,6 +1506,82 @@ run. `secret_replaced` is pushed with the kind only.
 
 `profile_removed {profile_id}` and `secret_replaced {profile_id, kind}` are push
 events for the other desktops linked to the machine; they carry no name and no value.
+
+### Editing a connection
+
+A client that declares `profile_edit` can read the settings of a connection of the
+machine and change them. Renaming is such a change. The result is what editing a local
+connection gives, with the rules a copy already meets on the machine.
+
+`read_profile {profile_id}` answers `profile_settings`: the connection (`profile`, a
+`ConnectionProfile`), the saved proxy it goes through (`proxy_profile`), `stored`, one
+`{name, stored}` for each credential or file (`stored` is `null` while the store is
+locked), and `auth_profile_name` when it uses one. No value and no file content is
+sent. Hooks are not sent. References into the machine's store are left out of
+`profile`; `stored` names them. A literal secret in the settings is not sent either:
+
+- A connection URI whose only credential is the password before the host is sent
+  without it, as the desktop does when it edits a local connection, and `password` is
+  listed as stored.
+- Any other text that may hold a credential (a password or token parameter, another
+  form of password before the host, a connection string with a password) is sent empty,
+  whole, and its setting (`uri`, `url`, `endpoint`) is listed as stored.
+- A literal value or a secret field of a driver is left out, and listed as stored.
+
+The settings are read from the daemon's database, so they include what the running
+daemon does not keep in memory.
+
+`update_profile {update}` replaces the settings. `update.profile` is the connection
+under the id it already has; `secrets` carries only the values that were replaced,
+`cleared` the names of the stored ones the operator removed, and `ssh_tunnel_profile`,
+`proxy_profile`, `auth_profile` and `bastion_host_key` mean what they mean in
+`copy_profile`. Everything else is kept while the new settings still use it: stored
+credentials and files, value references set on the machine, the pinned bastion key
+while the tunnel leads to the same host and port, hooks, and the connection's MCP
+governance. What the new settings no longer use leaves the store (the password of a
+tunnel that now signs in with a key, for example). Changing a host keeps the stored
+password, which is then sent to the new host, as on the desktop. Agent assignments
+and policies are not changed.
+
+A setting handed back as it was sent (empty, or the URI without its password) keeps
+the stored text. A new text replaces the stored one: nothing of the old text is put into
+it. A URI edited without a password keeps the stored password, even when the host
+changes, as the connection's stored password, unless the update sends another or clears
+it. A new URI that carries its own password drops the old one from the store too.
+Listing a setting in `cleared` empties it.
+
+A connection URI that holds its own password and was sent empty cannot take a new
+`password` beside it, because the driver would go on using the one in the URI: the
+update answers `invalid_profile`. Type the URI again without the password, or clear it.
+Only a password parameter by its whole name, or a password between `://` and the first
+`/`, `?` or `#`, counts here: an `@` or a longer name such as `sslpassword` does not.
+When it cannot be told (an unencoded `/`, as in `app:pa/ss@host`), the new password is
+refused too and the stored one is never dropped.
+
+The server does not serve external (RPC) drivers, so a connection of one is neither
+read nor updated (`invalid_profile`).
+
+A connection whose stored hooks this server cannot read is not updated, and a load
+error that the update does not resolve stays.
+
+The daemon holds the profile registry's write lock for the whole update. In this order:
+
+1. The checks. A connection that does not exist answers `unknown_profile`, an empty
+   name `invalid_profile`, and the refusals of a copy keep their codes. An update of a
+   connection that holds stored credentials, or that sends one, needs the store
+   unlocked (`secrets_locked`, `store_not_initialized`). A refusal changes nothing and
+   is audited.
+2. The audit row (`operator_update_profile`, with the uid, the connection, and the
+   names of the fields and credentials that change, never a value) is written **before
+   anything changes**; a row that cannot be written answers `audit_unavailable`.
+3. A new AWS SSO auth profile is added to the AWS config, the store entries change in
+   one publication, then the proxy row and the profile row are saved. When a row
+   cannot be saved, the previous store entries, proxy row and AWS config are put back.
+   What cannot be put back is named in the reply and in a second audit row
+   (`update_incomplete`); check that connection and save it again.
+4. The connection's operator sessions and every agent's sessions on it are closed,
+   and `profile_updated {profile_id}` is pushed to the connections that declared
+   `profile_edit`. The reply, `profile_updated`, says how many sessions were closed.
 
 ### The driver tunnel
 

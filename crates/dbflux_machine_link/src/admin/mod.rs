@@ -1,16 +1,19 @@
 //! Administering a connection that lives on a machine (11, 12): the requests
-//! that remove it or replace one of its stored credentials, the reading of the
-//! machine's answer into the states the dialogs show, and the checks that
+//! that remove it, replace one of its stored credentials, read its settings or
+//! update them, the reading of the machine's answer into the states the dialogs show, and the checks that
 //! keep a value of the wrong shape from ever leaving this computer.
 //!
 //! The machine decides. Nothing here reads a rule about the connection from
 //! anywhere but the machine's own `profile_impact` answer, and a refusal is
 //! shown as the machine gave it.
 
+use dbflux_core::CarriedFileKind;
 use dbflux_ipc::daemon_socket::{
     ConfirmationChallenge, OperatorOp, OperatorReply, PendingApprovalSummary, ProfileImpact,
-    SecretKind, SecretValue, StatementConfirmation, error_code,
+    ProfileSettings, ProfileUpdate, SecretKind, SecretValue, StatementConfirmation, error_code,
 };
+
+use crate::copy::CopiedAuthProfile;
 
 /// The request that asks what removing or replacing would touch.
 pub fn impact_op(profile_id: &str) -> OperatorOp {
@@ -41,6 +44,22 @@ pub fn replace_op(
         kind,
         value: SecretValue::new(value),
         second_value: second_value.map(SecretValue::new),
+    }
+}
+
+/// The request that reads the settings of the connection, without any value
+/// of its credentials.
+pub fn read_profile_op(profile_id: &str) -> OperatorOp {
+    OperatorOp::ReadProfile {
+        profile_id: profile_id.to_string(),
+    }
+}
+
+/// The request that replaces the settings of the connection `update.profile`
+/// names.
+pub fn update_op(update: ProfileUpdate) -> OperatorOp {
+    OperatorOp::UpdateProfile {
+        update: Box::new(update),
     }
 }
 
@@ -205,6 +224,57 @@ pub fn read_replacement(reply: &OperatorReply) -> ReplacementResult {
             warning: warning.clone(),
         },
         other => ReplacementResult::Refused(AdminRefusal::from_reply(other)),
+    }
+}
+
+/// What the machine said to `read_profile`.
+pub fn read_profile_settings(reply: &OperatorReply) -> Result<ProfileSettings, AdminRefusal> {
+    match reply {
+        OperatorReply::ProfileSettings { settings } => Ok((**settings).clone()),
+        other => Err(AdminRefusal::from_reply(other)),
+    }
+}
+
+/// How an update ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateResult {
+    Updated {
+        /// How many open sessions of the connection the machine closed.
+        sessions_closed: u32,
+        warning: Option<String>,
+        /// What happened to the auth profile, when one was sent.
+        auth_profile: Option<CopiedAuthProfile>,
+    },
+    Refused {
+        refusal: AdminRefusal,
+        /// The server file the refusal is about, when it is about one.
+        file_kind: Option<CarriedFileKind>,
+    },
+}
+
+pub fn read_update(reply: &OperatorReply) -> UpdateResult {
+    match reply {
+        OperatorReply::ProfileUpdated {
+            sessions_closed,
+            warning,
+            auth_profile_name,
+            auth_profile_added,
+            ..
+        } => UpdateResult::Updated {
+            sessions_closed: *sessions_closed,
+            warning: warning.clone(),
+            auth_profile: auth_profile_name.as_ref().map(|name| CopiedAuthProfile {
+                name: name.clone(),
+                added: auth_profile_added.unwrap_or(false),
+            }),
+        },
+        other => UpdateResult::Refused {
+            refusal: AdminRefusal::from_reply(other),
+            file_kind: match other {
+                OperatorReply::Error { file_kind, .. } => *file_kind,
+                _ => None,
+            },
+        },
     }
 }
 
