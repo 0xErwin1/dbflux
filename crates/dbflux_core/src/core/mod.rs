@@ -14,7 +14,7 @@ pub(crate) mod value;
 pub use error::{DbError, TransactionStateNote};
 pub use error_formatter::{
     ConnectionErrorFormatter, DefaultErrorFormatter, ErrorLocation, FormattedError,
-    QueryErrorFormatter, redact_uri_credentials, sanitize_uri,
+    QueryErrorFormatter, SENSITIVE_URI_PARAMETERS, redact_uri_credentials, sanitize_uri,
 };
 pub use error_position::{
     StatementLocator, byte_offset_to_line_column, char_position_to_byte_offset,

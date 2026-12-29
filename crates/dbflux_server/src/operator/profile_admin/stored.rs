@@ -15,6 +15,9 @@ pub(super) struct StoredProfile {
     /// False when a hook row could not be read into `profile`, so saving it
     /// would drop that hook.
     pub hooks_complete: bool,
+    /// False for a row the storage cannot turn back into its settings, which
+    /// `profile` then holds defaults for.
+    settings_loadable: bool,
 }
 
 impl OperatorServer {
@@ -30,10 +33,18 @@ impl OperatorServer {
                 "no profile store path on this daemon state".to_string(),
             ));
         };
-        tokio::task::spawn_blocking(move || load(path, id))
+        let stored = tokio::task::spawn_blocking(move || load(path, id))
             .await
             .map_err(|error| unreadable(error.to_string()))?
-            .map_err(unreadable)
+            .map_err(unreadable)?;
+        if !stored.settings_loadable {
+            return Err(ChannelError::new(
+                error_code::INVALID_PROFILE,
+                "this server cannot load the settings of an external driver's connection back \
+                 from its database, so it neither reads nor changes them",
+            ));
+        }
+        Ok(stored)
     }
 }
 
@@ -77,7 +88,13 @@ fn load(path: std::path::PathBuf, id: Uuid) -> Result<StoredProfile, String> {
             .map(|phase| bindings.phase_bindings(*phase).len())
             .sum()
     });
+    let external = repository
+        .driver_configs()
+        .get_for_profile(&id)
+        .map_err(|error| error.to_string())?
+        .is_some_and(|config| config.external_kind.is_some());
     Ok(StoredProfile {
+        settings_loadable: !external,
         hooks_complete: hooks == hook_rows && bindings == binding_rows,
         profile,
     })

@@ -3176,8 +3176,110 @@ fn saved_profile(daemon: &DaemonProcess, id: uuid::Uuid) -> dbflux_core::Connect
         .expect("the profile row")
 }
 
+/// Every column of every row the database keeps for the connection, except
+/// the row ids and timestamps a rewrite renews.
+fn every_column(daemon: &DaemonProcess, id: uuid::Uuid) -> Vec<String> {
+    use dbflux_storage::test_support::{SqlValue, query_column_at};
+
+    let path = daemon.database_path();
+    let text = |sql: &str, values: &[SqlValue]| -> Vec<String> {
+        query_column_at(&path, sql, values)
+            .expect("query")
+            .into_iter()
+            .map(|value| format!("{value:?}"))
+            .collect()
+    };
+    let named = |sql: &str, values: &[SqlValue]| -> Vec<String> {
+        query_column_at(&path, sql, values)
+            .expect("query")
+            .into_iter()
+            .map(|value| match value {
+                SqlValue::Text(name) => name,
+                other => panic!("a name: {other:?}"),
+            })
+            .collect()
+    };
+
+    let mut rows = Vec::new();
+    for table in named(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'cfg_connection%'",
+        &[],
+    ) {
+        let columns = named(
+            "SELECT name FROM pragma_table_info(?1)",
+            &[SqlValue::Text(table.clone())],
+        );
+        let key = if table == "cfg_connection_profiles" {
+            "id"
+        } else if columns.iter().any(|column| column == "profile_id") {
+            "profile_id"
+        } else {
+            continue;
+        };
+        let quoted: Vec<String> = columns
+            .iter()
+            .filter(|column| {
+                !matches!(column.as_str(), "created_at" | "updated_at")
+                    && (column.as_str() != "id" || table == "cfg_connection_profiles")
+            })
+            .map(|column| format!("'{column}=' || quote(\"{column}\")"))
+            .collect();
+        let sql = format!(
+            "SELECT '{table}: ' || {} FROM {table} WHERE {key} = ?1",
+            quoted.join(" || ', ' || ")
+        );
+        rows.extend(text(&sql, &[SqlValue::Text(id.to_string())]));
+    }
+    rows.sort();
+    rows
+}
+
+/// Every entry of the store, with its value.
+fn every_entry(store: &Path) -> Vec<(String, String, String)> {
+    let unlocked = dbflux_server::store::Store::unlock(
+        store,
+        &dbflux_server::store::Passphrase::new(PASSPHRASE.to_vec()),
+    )
+    .expect("unlock the store");
+    let mut entries: Vec<(String, String, String)> = unlocked
+        .entry_names()
+        .expect("the names")
+        .into_iter()
+        .map(|(profile, name)| {
+            let value = unlocked.get(&profile, &name).expect("the value");
+            (profile, name, value.expose_secret().to_string())
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Reads the connection and sends it back as it was: every column of its rows
+/// and every store entry must stay.
+fn assert_a_read_and_update_change_nothing(
+    client: &mut OperatorClient,
+    daemon: &DaemonProcess,
+    store: &Path,
+    id: uuid::Uuid,
+) {
+    let before = (every_column(daemon, id), every_entry(store));
+    assert!(!before.0.is_empty());
+    let (read, _) = client.request(json!({
+        "op": "read_profile",
+        "profile_id": id.to_string(),
+    }));
+    let (answer, raw) = client.request(json!({
+        "op": "update_profile",
+        "update": {"profile": read["settings"]["profile"]},
+    }));
+    assert_eq!(answer["type"], "profile_updated", "{raw}");
+    assert_eq!((every_column(daemon, id), every_entry(store)), before);
+}
+
 #[test]
 fn a_rename_keeps_what_a_restarted_daemon_does_not_hold_in_memory() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let store_path = empty_store_file(scratch.path());
     let mut seeded = Vec::new();
     let mut daemon = start_operator(
         |runtime| {
@@ -3186,10 +3288,32 @@ fn a_rename_keeps_what_a_restarted_daemon_does_not_hold_in_memory() {
             let broken = seed_hook(runtime, Some("not a hook"));
             seeded.push(seed_bound_profile(runtime, "broken", broken));
         },
-        "",
+        &format!("store_path = \"{}\"\n", store_path.display()),
     );
     let (mut client, _) =
         OperatorClient::connect_declaring(&daemon.operator_socket_path(), &["profile_edit"]);
+
+    let (unlocked, raw) = client.request(json!({
+        "op": "unlock_store",
+        "passphrase": String::from_utf8_lossy(PASSPHRASE),
+    }));
+    assert_eq!(unlocked["type"], "store_unlocked", "{raw}");
+    let (copied, raw) = client.request(json!({
+        "op": "copy_profile",
+        "profile": serde_json::to_value(desktop_postgres(Some("verify-full"))).expect("serialize"),
+        "secrets": [{"field": "password", "value": PLANTED_SECRET}],
+        "bastion_host_key": null,
+    }));
+    let id = copied["profile_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a copy: {raw}"))
+        .to_string();
+    let id: uuid::Uuid = id.parse().expect("a uuid");
+
+    let unchanged = [seeded[0].id, seeded[1].id, id];
+    for id in unchanged {
+        assert_a_read_and_update_change_nothing(&mut client, &daemon, &store_path, id);
+    }
 
     for profile in &seeded {
         let (read, raw) = client.request(json!({

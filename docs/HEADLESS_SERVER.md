@@ -1518,12 +1518,18 @@ connection gives, with the rules a copy already meets on the machine.
 `{name, stored}` for each credential or file (`stored` is `null` while the store is
 locked), and `auth_profile_name` when it uses one. No value and no file content is
 sent. Hooks are not sent. References into the machine's store are left out of
-`profile`; `stored` names them. A literal secret in the settings is left out too and
-listed as stored: a literal value or a secret field of a driver is left out whole, and
-a credential written inside a URI, URL or connection string (a password before the
-host, a password or token parameter) is cut out of the text. Nothing is put in its
-place. The settings are read from the daemon's database, so they include what the
-running daemon does not keep in memory.
+`profile`; `stored` names them. A literal secret in the settings is not sent either:
+
+- A connection URI whose only credential is the password before the host is sent
+  without it, as the desktop does when it edits a local connection, and `password` is
+  listed as stored.
+- Any other text that may hold a credential (a password or token parameter, another
+  form of password before the host, a connection string with a password) is sent empty,
+  whole, and its setting (`uri`, `url`, `endpoint`) is listed as stored.
+- A literal value or a secret field of a driver is left out, and listed as stored.
+
+The settings are read from the daemon's database, so they include what the running
+daemon does not keep in memory.
 
 `update_profile {update}` replaces the settings. `update.profile` is the connection
 under the id it already has; `secrets` carries only the values that were replaced,
@@ -1537,13 +1543,22 @@ tunnel that now signs in with a key, for example). Changing a host keeps the sto
 password, which is then sent to the new host, as on the desktop. Agent assignments
 and policies are not changed.
 
-A setting handed back as it was sent keeps its stored credential. When it changes, the
-credential is put into the new text; the password of a connection URI the desktop would
-keep in its keyring moves into the store instead. When a credential cannot be put into
-the new text (the new URL names no user, or another one), the update answers
-`invalid_profile` naming the field: type the credential again, or list the field in
-`cleared`. A connection whose stored hooks this server cannot read is not updated, and
-a load error that the update does not resolve stays.
+A setting handed back as it was sent (empty, or the URI without its password) keeps
+the stored text. A new text replaces the stored one: nothing of the old text is put into
+it. A URI edited without a password keeps the stored password, even when the host
+changes, as the connection's stored password, unless the update sends another or clears
+it. A new URI that carries its own password drops the old one from the store too.
+Listing a setting in `cleared` empties it.
+
+A connection URI that holds its own password and was sent empty cannot take a new
+`password` beside it, because the driver would go on using the one in the URI: the
+update answers `invalid_profile`. Type the URI again without the password, or clear it.
+
+The settings of an external (RPC) driver's connection cannot be loaded back from the
+daemon's database, so it is neither read nor updated (`invalid_profile`).
+
+A connection whose stored hooks this server cannot read is not updated, and a load
+error that the update does not resolve stays.
 
 The daemon holds the profile registry's write lock for the whole update. In this order:
 

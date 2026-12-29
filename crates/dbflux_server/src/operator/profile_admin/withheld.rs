@@ -1,139 +1,141 @@
-//! The literal secrets a stored connection can hold in its own settings: a
-//! literal reference or a secret field of a driver, left out whole, and a
-//! credential written inside a URI, URL or connection string, which is cut out
-//! of the text. None of them is sent to the desktop.
+//! The literal secrets a stored connection can hold in its own settings. None
+//! of them is sent to the desktop, and no setting is ever cut apart or put
+//! together from two texts. Two rules:
 //!
-//! What is sent carries no placeholder, so nothing sent can be stored in the
-//! place of a credential. An update that hands a setting back as it was sent
-//! keeps the stored text; one that changes it gets the credential put into the
-//! new text, or is refused.
+//! 1. A connection URI whose only credential is a user info password that
+//!    `strip_uri_password` removes exactly is sent without it, as the desktop
+//!    does when it edits a local connection.
+//! 2. Any other text that may hold a credential, a literal secret value and a
+//!    secret field of a driver are sent empty or not at all.
+//!
+//! A setting that comes back as it was sent keeps the stored text. A new text
+//! replaces the stored one.
 
 use std::collections::{BTreeSet, HashSet};
 
-use dbflux_core::{ConnectionProfile, DbConfig, FormFieldKind, ValueRef, sanitize_uri};
+use dbflux_core::{
+    ConnectionProfile, DbConfig, FormFieldKind, SENSITIVE_URI_PARAMETERS, ValueRef, sanitize_uri,
+};
 use serde_json::Value;
 
 use super::slots::DATABASE_PASSWORD_ENTRY;
 use crate::operator::{ChannelError, OperatorServer};
 use dbflux_ipc::daemon_socket::error_code;
 
-/// What `sanitize_uri` writes where a credential was.
-const MARKER: &str = "***";
+/// Parameter names that carry a password of the database.
+const PASSWORD_PARAMETERS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "token",
+    "authtoken",
+    "auth_token",
+    "access_token",
+];
 
-/// One place where two connections differ.
-pub(super) struct Difference {
-    pub path: Vec<String>,
+/// Whether `text` assigns a value to one of `names`, wherever it does.
+fn assigns(text: &str, names: &[&str]) -> bool {
+    let text = text.to_ascii_lowercase();
+    names.iter().any(|name| {
+        text.match_indices(name).any(|(at, found)| {
+            text.get(at + found.len()..)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        })
+    })
 }
 
-/// The user and password written before the host of a URI.
-struct Login {
-    user: String,
-    password: String,
+/// Whether `text` has user info with a password before a host.
+fn has_login_password(text: &str) -> bool {
+    let rest = text.split_once("://").map_or(text, |(_, rest)| rest);
+    rest.rsplit_once('@').is_some_and(|(login, _)| {
+        login
+            .split_once(':')
+            .is_some_and(|(_, password)| !password.is_empty())
+    })
 }
 
-/// A `key=value` credential of a URI or connection string.
-struct Parameter {
-    separator: char,
-    text: String,
+/// InfluxDB 1.x also takes a password in the `p` query parameter.
+fn has_influx_password(text: &str) -> bool {
+    text.contains("?p=") || text.contains("&p=")
 }
 
-/// A text without its credentials, and those.
-#[derive(Default)]
-struct Split {
-    shown: String,
-    login: Option<Login>,
-    parameters: Vec<Parameter>,
+/// Whether `text` carries a password a driver would sign in with.
+fn holds_password(text: &str) -> bool {
+    has_login_password(text) || has_influx_password(text) || assigns(text, PASSWORD_PARAMETERS)
 }
 
-/// A setting sent without the credentials written inside it.
-struct Trimmed {
-    path: Vec<String>,
-    original: String,
-    split: Split,
-    /// Whether the login's password is the one the desktop would keep in its
-    /// keyring, which an edit of the URI moves into the store.
-    holds_password: bool,
+/// Errs on the side of withholding.
+fn may_hold_credential(text: &str) -> bool {
+    holds_password(text)
+        || assigns(text, SENSITIVE_URI_PARAMETERS)
+        || sanitize_uri(text).trim_start() != text.trim_start()
 }
 
-impl Trimmed {
-    /// The setting's name: the field of a value reference, else the key.
-    fn field(&self) -> &str {
-        match self.path.as_slice() {
-            [section, field, ..] if section == "value_refs" => field,
-            path => path.last().map_or("", String::as_str),
-        }
+/// The keys of a serialized `DbConfig` leading to the connection URI in use.
+fn uri_path(config: &Value) -> Option<Vec<String>> {
+    let (variant, body) = config.as_object()?.iter().next()?;
+    if body.get("use_uri").and_then(Value::as_bool) == Some(false) {
+        return None;
     }
-
-    /// What the operator knows the withheld value by.
-    fn name(&self) -> &str {
-        if self.holds_password {
-            DATABASE_PASSWORD_ENTRY
-        } else {
-            self.field()
-        }
-    }
-
-    /// The setting after an update that changed it, or that replaces or
-    /// clears part of what it held. `Err` names the field whose credential has
-    /// no place in the new text.
-    fn carried_into(&self, current: &str, superseded: &HashSet<String>) -> Result<String, String> {
-        let mut text = current.to_string();
-        if let Some(login) = &self.split.login
-            && !self.holds_password
-            && !superseded.contains(self.name())
-        {
-            text = with_login(&text, login).ok_or_else(|| self.field().to_string())?;
-        }
-        if !superseded.contains(self.field()) {
-            text = self.split.parameters.iter().fold(text, with_parameter);
-            // Nothing of the old text could be shown, so nothing was typed
-            // over it.
-            if text.is_empty() && self.split.shown.is_empty() {
-                text.clone_from(&self.original);
-            }
-        }
-        Ok(text)
-    }
+    let key = ["uri", "url"]
+        .into_iter()
+        .find(|key| body.get(key).is_some_and(Value::is_string))?;
+    Some(
+        ["config", variant, key]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
-/// A connection as it may be sent, and what was left out of it.
-pub(super) struct Withholding {
-    pub profile: ConnectionProfile,
-    /// The names of the values that are stored but not sent.
-    pub names: BTreeSet<String>,
-    /// The password the stored URI carries.
-    uri_password: Option<String>,
-    /// Values left out whole, by where they are.
-    removed: Vec<(Vec<String>, Value)>,
-    trimmed: Vec<Trimmed>,
+/// The URI a serialized profile connects with, when it connects with one.
+pub(super) fn connection_uri(profile: &Value) -> Option<&str> {
+    let path = uri_path(profile.get("config")?)?;
+    value_at(profile, &path)?.as_str()
 }
 
-/// The places where `before` and `after` differ, objects walked key by key.
-pub(super) fn differences(before: &Value, after: &Value) -> Vec<Difference> {
-    fn walk(
-        path: &mut Vec<String>,
-        before: Option<&Value>,
-        after: Option<&Value>,
-        found: &mut Vec<Difference>,
-    ) {
-        if before == after {
-            return;
-        }
-        if let (Some(Value::Object(left)), Some(Value::Object(right))) = (before, after) {
-            let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
-            for key in keys {
-                path.push(key.clone());
-                walk(path, left.get(key), right.get(key), found);
-                path.pop();
-            }
-            return;
-        }
-        found.push(Difference { path: path.clone() });
-    }
+/// Whether `updated` connects with a URI that is not `stored`'s and carries its
+/// own password.
+pub(super) fn brings_its_own_password(stored: &Value, updated: &Value) -> bool {
+    connection_uri(updated)
+        .is_some_and(|uri| Some(uri) != connection_uri(stored) && holds_password(uri))
+}
 
-    let mut found = Vec::new();
-    walk(&mut Vec::new(), Some(before), Some(after), &mut found);
-    found
+fn without_login(uri: &str) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri.to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{tail}")
+}
+
+/// `config` without the password of its URI, and that password, when rule 1
+/// applies to it.
+pub(super) fn stripped_login(config: &DbConfig) -> Option<(DbConfig, String)> {
+    let mut stripped = config.clone();
+    let password = stripped.strip_uri_password()?;
+    let text = |config: &DbConfig| {
+        let value = serde_json::to_value(config).ok()?;
+        let (_, body) = value.as_object()?.iter().next()?;
+        let uri = body.get("uri").or_else(|| body.get("url"))?.as_str()?;
+        Some(uri.trim_start().to_string())
+    };
+    let (before, after) = (text(config)?, text(&stripped)?);
+    // What `sanitize_uri` marks, taken out. A cut that differs would leave part
+    // of the password behind or change the rest.
+    let marked = sanitize_uri(&before);
+    let cut = if marked.contains("://:***@") {
+        marked.replacen(":***@", "", 1)
+    } else {
+        marked.replacen(":***@", "@", 1)
+    };
+    let exact = after == cut || after == without_login(&cut);
+    (exact && !may_hold_credential(&after)).then_some((stripped, password))
 }
 
 fn value_at<'a>(root: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -160,234 +162,120 @@ fn set_at(root: &mut Value, path: &[String], value: Value) {
     }
 }
 
-/// `sanitize_uri`, plus the `p` query parameter InfluxDB 1.x takes a password
-/// in.
-fn redact(text: &str, influx: bool) -> String {
-    let redacted = sanitize_uri(text);
-    match redacted.split_once('?') {
-        Some((base, query)) if influx => {
-            let query: Vec<String> = query
-                .split('&')
-                .map(|parameter| match parameter.split_once('=') {
-                    Some(("p", value)) if !value.is_empty() => format!("p={MARKER}"),
-                    _ => parameter.to_string(),
-                })
-                .collect();
-            format!("{base}?{}", query.join("&"))
-        }
-        _ => redacted,
-    }
+fn is_blank(value: Option<&Value>) -> bool {
+    value.is_none_or(|value| value.is_null() || value == "")
 }
 
-/// The text each marker of `redacted` stands for in `text`.
-fn values_behind_markers<'a>(text: &'a str, redacted: &str) -> Option<Vec<&'a str>> {
-    let mut chunks = redacted.split(MARKER);
-    let mut rest = text.strip_prefix(chunks.next()?)?;
-    let chunks: Vec<&str> = chunks.collect();
-    let (last, between) = chunks.split_last()?;
-
-    let mut values = Vec::with_capacity(chunks.len());
-    for chunk in between {
-        if chunk.is_empty() {
-            return None;
-        }
-        let (value, after) = rest.split_once(chunk)?;
-        values.push(value);
-        rest = after;
-    }
-    values.push(rest.strip_suffix(last)?);
-    Some(values)
+/// A setting that was sent empty or not at all.
+struct Hidden {
+    path: Vec<String>,
+    name: String,
+    original: Value,
 }
 
-/// The separators of the parameters of `text`: an ADO.NET or JDBC string has
-/// spaces inside its keys, a libpq keyword string between them.
-fn separators(text: &str) -> &'static [char] {
-    if text.contains(';') {
-        &['?', '&', ';']
-    } else {
-        &['?', '&', ' ']
-    }
+/// The URI rule 1 applies to, and the user field a driver's strip fills from
+/// it.
+struct Login {
+    path: Vec<String>,
+    original: Value,
+    shown: Value,
+    user: Option<(Vec<String>, Value, Value)>,
+    password: String,
 }
 
-/// Cuts the credentials `redacted` marks out of `text`. `None` when they
-/// cannot be told apart from the rest. The shown text is built from `redacted`
-/// alone, so it never holds any part of a credential.
-fn split(text: &str, redacted: &str) -> Option<Split> {
-    let values = values_behind_markers(text, redacted)?;
-    let separators = separators(redacted);
-    let mut split = Split::default();
-    let mut cursor = 0;
-
-    for ((at, _), value) in redacted.match_indices(MARKER).zip(values) {
-        let before = redacted.get(..at)?;
-        let after_marker = at + MARKER.len();
-        let after = redacted.get(after_marker..)?;
-
-        if before.ends_with(':') && after.starts_with('@') {
-            let colon = at - 1;
-            let user_start = redacted.get(..colon)?.rfind("://")? + 3;
-            let user = redacted.get(user_start..colon)?;
-            split.login = Some(Login {
-                user: user.to_string(),
-                password: value.to_string(),
-            });
-            split.shown.push_str(redacted.get(cursor..colon)?);
-            cursor = after_marker + usize::from(user.is_empty());
-            continue;
-        }
-
-        let equals = before.rfind('=')?;
-        if !before.get(equals + 1..)?.trim().is_empty() {
-            return None;
-        }
-        let key_end = before.get(..equals)?.trim_end().len();
-        let start = before
-            .get(..key_end)?
-            .rfind(separators)
-            .map_or(0, |index| index + 1);
-        let separator = redacted
-            .get(..start)?
-            .chars()
-            .next_back()
-            .unwrap_or(if redacted.contains(';') { ';' } else { ' ' });
-        split.parameters.push(Parameter {
-            separator,
-            text: format!("{}{value}", redacted.get(start..at)?),
-        });
-
-        // The parameter goes with one of the separators around it.
-        let (from, to) = if start == 0 {
-            (0, after_marker + usize::from(after.starts_with(separators)))
-        } else if separator == '?' && after.starts_with('&') {
-            (start, after_marker + 1)
-        } else {
-            (start - 1, after_marker)
-        };
-        split
-            .shown
-            .push_str(redacted.get(cursor..from.max(cursor))?);
-        cursor = to;
-    }
-
-    split.shown.push_str(redacted.get(cursor..)?);
-    if !split.parameters.is_empty() {
-        let length = split.shown.trim_end_matches(['?', '&']).len();
-        split.shown.truncate(length);
-    }
-    (sanitize_uri(&split.shown) == split.shown).then_some(split)
-}
-
-/// Puts `login`'s password into `text`. `None` when `text` does not sign in as
-/// that user; a password typed into it stays.
-fn with_login(text: &str, login: &Login) -> Option<String> {
-    let start = text.find("://")? + 3;
-    let rest = text.get(start..)?;
-    let authority = rest.get(..rest.find(['/', '?', '#', ';']).unwrap_or(rest.len()))?;
-    let (at, inserted) = match authority.rsplit_once('@') {
-        Some((user, _)) if user.contains(':') => return Some(text.to_string()),
-        Some((user, _)) if user == login.user => {
-            (start + user.len(), format!(":{}", login.password))
-        }
-        None if login.user.is_empty() => (start, format!(":{}@", login.password)),
-        _ => return None,
-    };
-    let mut restored = text.to_string();
-    restored.insert_str(at, &inserted);
-    Some(restored)
-}
-
-/// Adds `parameter` to `text`, unless `text` already gives its key or is empty.
-fn with_parameter(text: String, parameter: &Parameter) -> String {
-    let key_of = |segment: &str| {
-        segment
-            .split_once('=')
-            .map(|(key, _)| key.trim().to_ascii_lowercase())
-    };
-    let key = key_of(&parameter.text);
-    if text.is_empty()
-        || text
-            .split(separators(&text))
-            .any(|segment| key_of(segment) == key)
-    {
-        return text;
-    }
-    match parameter.separator {
-        separator @ (';' | ' ') => format!(
-            "{}{separator}{}",
-            text.trim_end_matches(separator),
-            parameter.text
-        ),
-        _ => {
-            let (base, fragment) = text.split_at(text.find('#').unwrap_or(text.len()));
-            let separator = if base.contains('?') { '&' } else { '?' };
-            format!("{base}{separator}{}{fragment}", parameter.text)
-        }
-    }
+/// A connection as it may be sent, and what was left out of it.
+pub(super) struct Withholding {
+    pub profile: ConnectionProfile,
+    /// The names of the values that are stored but not sent.
+    pub names: BTreeSet<String>,
+    login: Option<Login>,
+    hidden: Vec<Hidden>,
 }
 
 impl Withholding {
-    /// Puts back into `updated` what was withheld. Returns the URI's password
-    /// when `updated` no longer carries it and the store has to; `Err` names a
-    /// field whose credential cannot be put back.
+    /// Puts back into `updated` what it hands back as it was sent. Returns the
+    /// URI's password when the row no longer carries it and the store has to.
     ///
-    /// A value the update replaces or clears (`superseded`) stays out.
+    /// `Err` names a connection URI that holds its own password while the
+    /// update sends or clears the password: the URI's would still be used.
     pub(super) fn restore(
         &self,
         updated: &mut Value,
-        superseded: &HashSet<String>,
+        sent: &HashSet<String>,
+        cleared: &HashSet<String>,
     ) -> Result<Option<&str>, String> {
-        for (path, value) in &self.removed {
-            let blank =
-                value_at(updated, path).is_none_or(|current| current.is_null() || current == "");
-            if blank && path.last().is_some_and(|name| !superseded.contains(name)) {
-                set_at(updated, path, value.clone());
+        let password_decided =
+            sent.contains(DATABASE_PASSWORD_ENTRY) || cleared.contains(DATABASE_PASSWORD_ENTRY);
+        let used_uri = updated.get("config").and_then(uri_path);
+
+        for hidden in &self.hidden {
+            if !is_blank(value_at(updated, &hidden.path))
+                || sent.contains(&hidden.name)
+                || cleared.contains(&hidden.name)
+            {
+                continue;
             }
+            let is_used_uri = used_uri.as_ref() == Some(&hidden.path);
+            if is_used_uri
+                && password_decided
+                && hidden.original.as_str().is_some_and(holds_password)
+            {
+                return Err(hidden.name.clone());
+            }
+            set_at(updated, &hidden.path, hidden.original.clone());
         }
 
-        let mut moved = None;
-        for trimmed in &self.trimmed {
-            let current = value_at(updated, &trimmed.path).and_then(Value::as_str);
-            let replaced =
-                superseded.contains(trimmed.name()) || superseded.contains(trimmed.field());
-            let restored = current == Some(trimmed.split.shown.as_str()) && !replaced;
-            if !restored && trimmed.holds_password && !superseded.contains(DATABASE_PASSWORD_ENTRY)
-            {
-                moved = self.uri_password.as_deref();
-            }
-            let text = match current {
-                Some(_) if restored => trimmed.original.clone(),
-                Some(current) => trimmed.carried_into(current, superseded)?,
-                None => continue,
-            };
-            set_at(updated, &trimmed.path, Value::String(text));
+        let Some(login) = &self.login else {
+            return Ok(None);
+        };
+        let field = login.path.last().map_or("", String::as_str);
+        let current = value_at(updated, &login.path);
+        let as_sent = current == Some(&login.shown)
+            && login
+                .user
+                .as_ref()
+                .is_none_or(|(path, _, shown)| value_at(updated, path) == Some(shown));
+
+        if cleared.contains(field) && (as_sent || is_blank(current)) {
+            set_at(updated, &login.path, Value::String(String::new()));
+            return Ok(None);
         }
-        Ok(moved)
+        let in_use = used_uri.as_ref() == Some(&login.path);
+        if password_decided {
+            return Ok(None);
+        }
+        if as_sent && in_use {
+            set_at(updated, &login.path, login.original.clone());
+            if let Some((path, original, _)) = &login.user {
+                set_at(updated, path, original.clone());
+            }
+            return Ok(None);
+        }
+        let brings_one = current.and_then(Value::as_str).is_some_and(holds_password);
+        Ok((!brings_one).then_some(login.password.as_str()))
     }
 }
 
-/// Cuts the credentials out of every string below `value`.
-fn trim_strings(value: &mut Value, path: &mut Vec<String>, influx: bool, found: &mut Vec<Trimmed>) {
+/// Empties every text below `value` that may hold a credential.
+fn hide_texts(value: &mut Value, path: &mut Vec<String>, found: &mut Vec<Hidden>) {
     match value {
         Value::Object(map) => {
             for (key, value) in map {
                 path.push(key.clone());
-                trim_strings(value, path, influx, found);
+                hide_texts(value, path, found);
                 path.pop();
             }
         }
-        Value::String(text) => {
-            let original = text.trim_start();
-            let redacted = redact(original, influx);
-            if redacted == original {
-                return;
-            }
-            let split = split(original, &redacted).unwrap_or_default();
-            let shown = split.shown.clone();
-            found.push(Trimmed {
+        Value::String(text) if may_hold_credential(text) => {
+            // A literal value reference is known by its field.
+            let name = match path.as_slice() {
+                [section, field, ..] if section == "value_refs" => field.clone(),
+                keys => keys.last().cloned().unwrap_or_default(),
+            };
+            found.push(Hidden {
                 path: path.clone(),
-                original: std::mem::replace(text, shown),
-                split,
-                holds_password: false,
+                name,
+                original: Value::String(std::mem::take(text)),
             });
         }
         _ => {}
@@ -400,6 +288,90 @@ fn to_json(profile: &ConnectionProfile) -> Result<Value, ChannelError> {
             error_code::INTERNAL,
             format!("the connection could not be written as JSON: {error}"),
         )
+    })
+}
+
+/// Takes the secret fields of `shown` out whole.
+fn remove_secret_fields(
+    shown: &mut ConnectionProfile,
+    secrets: &HashSet<String>,
+    original: &Value,
+) -> Vec<Hidden> {
+    let mut removed = Vec::new();
+    let mut keep = |parents: &[&str], field: &String, value: &str| {
+        if !secrets.contains(field) || value.is_empty() {
+            return true;
+        }
+        let path: Vec<String> = parents
+            .iter()
+            .map(|key| (*key).to_string())
+            .chain([field.clone()])
+            .collect();
+        if let Some(value) = value_at(original, &path) {
+            removed.push(Hidden {
+                name: field.clone(),
+                original: value.clone(),
+                path,
+            });
+        }
+        false
+    };
+    shown.value_refs.retain(|field, value_ref| match value_ref {
+        ValueRef::Literal { value } => keep(&["value_refs"], field, value),
+        _ => true,
+    });
+    if let Some(settings) = &mut shown.connection_settings {
+        settings.retain(|field, value| keep(&["connection_settings"], field, value));
+    }
+    removed
+}
+
+/// Rule 1: takes the URI password out of `shown`.
+fn take_login(
+    shown: &mut ConnectionProfile,
+    original: &Value,
+) -> Result<Option<Login>, ChannelError> {
+    let Some((stripped, password)) = stripped_login(&shown.config) else {
+        return Ok(None);
+    };
+    shown.config = stripped;
+    let after = to_json(shown)?;
+    // The URI may be stored without being the one in use.
+    let Some(mut path) = original
+        .get("config")
+        .and_then(Value::as_object)
+        .and_then(|config| config.keys().next())
+        .map(|variant| vec!["config".to_string(), variant.clone()])
+    else {
+        return Ok(None);
+    };
+    let at = |key: &str, parents: &[String]| {
+        let mut path = parents.to_vec();
+        path.push(key.to_string());
+        path
+    };
+    let user_path = at("user", &path);
+    let user = match (value_at(original, &user_path), value_at(&after, &user_path)) {
+        (Some(before), Some(now)) if before != now => {
+            Some((user_path, before.clone(), now.clone()))
+        }
+        _ => None,
+    };
+    let key = if value_at(original, &at("uri", &path)).is_some_and(Value::is_string) {
+        "uri"
+    } else {
+        "url"
+    };
+    path = at(key, &path);
+    Ok(match (value_at(original, &path), value_at(&after, &path)) {
+        (Some(before), Some(now)) => Some(Login {
+            original: before.clone(),
+            shown: now.clone(),
+            path,
+            user,
+            password,
+        }),
+        _ => None,
     })
 }
 
@@ -432,64 +404,33 @@ impl OperatorServer {
         &self,
         profile: &ConnectionProfile,
     ) -> Result<Withholding, ChannelError> {
-        let hidden = self.secret_fields(profile);
+        let secrets = self.secret_fields(profile);
         let original = to_json(profile)?;
         let mut shown = profile.clone();
-        let mut removed = Vec::new();
+        let mut hidden = remove_secret_fields(&mut shown, &secrets, &original);
+        let login = take_login(&mut shown, &original)?;
 
-        let mut keep = |path: &[&str], field: &String, value: &str| {
-            if !hidden.contains(field) || value.is_empty() {
-                return true;
-            }
-            let path: Vec<String> = path
-                .iter()
-                .map(|key| (*key).to_string())
-                .chain([field.clone()])
-                .collect();
-            if let Some(value) = value_at(&original, &path) {
-                removed.push((path, value.clone()));
-            }
-            false
-        };
-        shown.value_refs.retain(|field, value_ref| match value_ref {
-            ValueRef::Literal { value } => keep(&["value_refs"], field, value),
-            _ => true,
-        });
-        if let DbConfig::External { values, .. } = &mut shown.config {
-            values.retain(|field, value| keep(&["config", "External", "values"], field, value));
-        }
-        if let Some(settings) = &mut shown.connection_settings {
-            settings.retain(|field, value| keep(&["connection_settings"], field, value));
-        }
-
-        let influx = matches!(profile.config, DbConfig::InfluxDB { .. });
         let mut json = to_json(&shown)?;
-        let mut trimmed = Vec::new();
-        for section in ["config", "connection_settings", "value_refs"] {
+        for section in ["config", "connection_settings"] {
             if let Some(value) = json.get_mut(section) {
-                trim_strings(value, &mut vec![section.to_string()], influx, &mut trimmed);
+                hide_texts(value, &mut vec![section.to_string()], &mut hidden);
+            }
+        }
+        for (field, value_ref) in &shown.value_refs {
+            if matches!(value_ref, ValueRef::Literal { .. })
+                && let Some(value) = json
+                    .get_mut("value_refs")
+                    .and_then(|refs| refs.get_mut(field))
+            {
+                let mut path = vec!["value_refs".to_string(), field.clone()];
+                hide_texts(value, &mut path, &mut hidden);
             }
         }
 
-        // The password the desktop's save moves to its keyring, unless the
-        // cut it makes would not be the whole password.
-        let uri_password = profile.config.clone().strip_uri_password();
-        for item in &mut trimmed {
-            item.holds_password = uri_password.is_some()
-                && item.path.first().is_some_and(|section| section == "config")
-                && matches!(item.field(), "uri" | "url")
-                && item
-                    .split
-                    .login
-                    .as_ref()
-                    .is_some_and(|login| !login.password.contains(['/', '?', '#']));
+        let mut names: BTreeSet<String> = hidden.iter().map(|item| item.name.clone()).collect();
+        if login.is_some() {
+            names.insert(DATABASE_PASSWORD_ENTRY.to_string());
         }
-
-        let names = removed
-            .iter()
-            .filter_map(|(path, _)| path.last().cloned())
-            .chain(trimmed.iter().map(|item| item.name().to_string()))
-            .collect();
         let profile: ConnectionProfile = serde_json::from_value(json).map_err(|error| {
             ChannelError::new(
                 error_code::INTERNAL,
@@ -499,9 +440,8 @@ impl OperatorServer {
         Ok(Withholding {
             profile,
             names,
-            uri_password,
-            removed,
-            trimmed,
+            login,
+            hidden,
         })
     }
 }

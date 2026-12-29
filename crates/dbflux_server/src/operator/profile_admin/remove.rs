@@ -110,11 +110,11 @@ impl OperatorServer {
             return Err(ChannelError::new(error_code::AUDIT_UNAVAILABLE, failure));
         }
 
-        let orphan_proxy = profile.proxy_profile_id.filter(|proxy_id| {
+        let orphan_proxy = super::proxy_of(&profile).filter(|proxy_id| {
             !manager
                 .profiles
                 .iter()
-                .any(|other| other.id != profile_id && other.proxy_profile_id == Some(*proxy_id))
+                .any(|other| other.id != profile_id && super::proxy_of(other) == Some(*proxy_id))
         });
         self.delete_profile_rows(profile_id, orphan_proxy).await?;
         if let Some(index) = manager

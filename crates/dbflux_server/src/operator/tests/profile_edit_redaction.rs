@@ -1,34 +1,60 @@
 //! What a read and an update do with a credential written inside a setting, for
-//! every driver whose config can hold one: it is never sent, an unchanged
-//! update keeps it, a changed host keeps it too, and no redaction marker is
-//! ever stored.
+//! every driver whose config has a URI, a URL, an endpoint or free-form
+//! values. "What the driver would use" is the profile row and the store.
 
 use std::collections::HashMap;
 
-use dbflux_core::{ConnectionProfile, DbConfig, DbKind, InfluxVersion, ValueRef};
+use dbflux_core::{ConnectionProfile, DaemonEgressMode, DbConfig, InfluxVersion, ValueRef};
 use serde_json::{Value, json};
 
-use super::harness::{Harness, Peer};
+use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup};
 use super::profile_edit::{
-    copy, machine, postgres, put, read, saved, stored, unchanged, update, updated,
+    copy, entry, machine, put, read, saved, stored, unchanged, update, updated,
 };
 
-/// Part of every planted credential.
-const PLANTED: &str = "fakesecret";
+/// Every part of the stored credential holds one of these.
+const OLD: [&str; 2] = ["Azz", "Bzz"];
+const OLD_PASSWORD: &str = "Azz-old";
+const NEW_PASSWORD: &str = "Nzz-new";
 
-/// Puts a connection with `config` on the machine, past the copy.
-async fn connection(harness: &Harness, peer: &mut Peer, config: DbConfig) -> String {
-    let id = copy(peer, &postgres(), Vec::new()).await;
-    put(harness, &id, |profile| {
-        let mut replaced = ConnectionProfile::new("shop", config);
-        replaced.id = profile.id;
-        *profile = replaced;
-    })
-    .await;
-    id
+/// How a stored setting is served.
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    /// Sent without the URI's password.
+    Stripped,
+    /// A connection URI sent empty, with its own password inside.
+    Withheld,
+    /// An endpoint sent empty; its credential is not the password field.
+    Endpoint,
 }
 
-fn uri_config(mut config: DbConfig, text: &str) -> DbConfig {
+struct Case {
+    name: &'static str,
+    rule: Rule,
+    /// The setting's text, `{}` standing for the password.
+    template: &'static str,
+    config: fn(String) -> DbConfig,
+    /// Where the setting is in the sent profile.
+    at: &'static str,
+}
+
+impl Case {
+    fn text(&self, password: &str) -> String {
+        self.template.replace("{}", password)
+    }
+
+    /// A text the user types anew: nothing of the old credential in it.
+    fn new_text(&self) -> String {
+        self.text(NEW_PASSWORD).replace("Bzz", "Mzz")
+    }
+
+    /// The name the setting has in `cleared`.
+    fn setting(&self) -> &'static str {
+        self.at.rsplit('/').next().unwrap_or_default()
+    }
+}
+
+fn uri_config(mut config: DbConfig, text: String) -> DbConfig {
     match &mut config {
         DbConfig::Postgres {
             use_uri,
@@ -43,24 +69,33 @@ fn uri_config(mut config: DbConfig, text: &str) -> DbConfig {
             ..
         } => {
             *use_uri = true;
-            *uri = Some(text.to_string());
+            *uri = Some(text);
             *ssl_mode = Some("verify-full".to_string());
         }
         DbConfig::Redshift { use_uri, uri, .. }
         | DbConfig::Redis { use_uri, uri, .. }
+        | DbConfig::MongoDB { use_uri, uri, .. }
         | DbConfig::SqlServer { use_uri, uri, .. } => {
             *use_uri = true;
-            *uri = Some(text.to_string());
+            *uri = Some(text);
         }
         _ => panic!("a URI driver"),
     }
     config
 }
 
-fn influx(url: &str) -> DbConfig {
+fn postgres_uri(text: String) -> DbConfig {
+    uri_config(DbConfig::default_postgres(), text)
+}
+
+fn sqlserver_uri(text: String) -> DbConfig {
+    uri_config(DbConfig::default_sqlserver(), text)
+}
+
+fn influx(url: String) -> DbConfig {
     DbConfig::InfluxDB {
         version: InfluxVersion::V1,
-        url: url.to_string(),
+        url,
         org: None,
         default_bucket: None,
         retention_policy: None,
@@ -69,207 +104,504 @@ fn influx(url: &str) -> DbConfig {
     }
 }
 
-/// The drivers that take a connection URI or string.
-fn uri_cases() -> Vec<(&'static str, DbConfig)> {
-    vec![
+fn case(
+    name: &'static str,
+    rule: Rule,
+    template: &'static str,
+    at: &'static str,
+    config: fn(String) -> DbConfig,
+) -> Case {
+    Case {
+        name,
+        rule,
+        template,
+        config,
+        at,
+    }
+}
+
+fn postgres_cases() -> Vec<Case> {
+    use Rule::{Stripped, Withheld};
+    let at = "/config/Postgres/uri";
+    [
         (
             "postgres",
-            uri_config(
-                DbConfig::default_postgres(),
-                "postgres://app:fakesecret@old.example.com/app?sslmode=verify-full",
-            ),
+            Stripped,
+            "postgres://app:{}@old.example.com/app?sslmode=verify-full",
         ),
         (
-            "postgres with an unencoded slash",
-            uri_config(
-                DbConfig::default_postgres(),
-                "postgres://app:fakesecret/tail@old.example.com/app",
-            ),
+            "unencoded slash",
+            Withheld,
+            "postgres://app:{}/Bzz@old.example.com/app",
         ),
         (
-            "postgres with a password parameter",
-            uri_config(
-                DbConfig::default_postgres(),
-                "postgres://app@old.example.com/app?password=fakesecret&application_name=x",
-            ),
+            "unencoded at",
+            Withheld,
+            "postgres://app:{}@Bzz/x@old.example.com/app",
         ),
         (
+            "password parameter",
+            Withheld,
+            "postgres://app@old.example.com/app?password={}&application_name=x",
+        ),
+        (
+            "hash in a parameter",
+            Withheld,
+            "postgres://app@old.example.com/app?password={}#Bzz",
+        ),
+        (
+            "semicolon in a parameter",
+            Withheld,
+            "postgres://app@old.example.com/app?password={};Bzz",
+        ),
+        (
+            "libpq keywords",
+            Withheld,
+            "host=old.example.com user=app password = {} dbname=app",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, rule, template)| case(name, rule, template, at, postgres_uri))
+    .collect()
+}
+
+fn sqlserver_cases() -> Vec<Case> {
+    let at = "/config/SqlServer/uri";
+    let mut cases: Vec<Case> = [
+        (
+            "ado",
+            "Server=old.example.com;User Id=sa;Password={};Encrypt=true",
+        ),
+        (
+            "ado without a server key",
+            "Database=d;User Id=u;Password={}",
+        ),
+        (
+            "quoted ado",
+            "Server=old.example.com;PWD=\"{};Bzz\";Encrypt=true",
+        ),
+        (
+            "jdbc with braces",
+            "jdbc:sqlserver://old.example.com;user=sa;password={{};Bzz}",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, template)| case(name, Rule::Withheld, template, at, sqlserver_uri))
+    .collect();
+    cases.push(case(
+        "sqlserver url",
+        Rule::Stripped,
+        "sqlserver://sa:{}@old.example.com:1433/app",
+        at,
+        sqlserver_uri,
+    ));
+    cases
+}
+
+fn other_uri_cases() -> Vec<Case> {
+    use Rule::Stripped;
+    vec![
+        case(
             "mysql",
-            uri_config(
-                DbConfig::default_mysql(),
-                "mysql://app:fakesecret@old.example.com:3306/app",
-            ),
+            Stripped,
+            "mysql://app:{}@old.example.com:3306/app",
+            "/config/MySQL/uri",
+            |text| uri_config(DbConfig::default_mysql(), text),
         ),
-        (
+        case(
+            "redshift",
+            Stripped,
+            "postgres://app:{}@old.example.com:5439/app",
+            "/config/Redshift/uri",
+            |text| uri_config(DbConfig::default_redshift(), text),
+        ),
+        case(
             "redis without a user",
-            uri_config(
-                DbConfig::default_redis(),
-                "rediss://:fakesecret@old.example.com:6379/0",
-            ),
+            Stripped,
+            "rediss://:{}@old.example.com:6379/0",
+            "/config/Redis/uri",
+            |text| uri_config(DbConfig::default_redis(), text),
         ),
-        (
-            "sqlserver ado",
-            uri_config(
-                DbConfig::default_sqlserver(),
-                "Server=old.example.com;User Id=sa;Password=fakesecret;Encrypt=true",
-            ),
+        case(
+            "clickhouse",
+            Stripped,
+            "https://app:{}@old.example.com:8443",
+            "/config/ClickHouse/url",
+            |url| DbConfig::ClickHouse {
+                url,
+                user: "app".to_string(),
+                database: "app".to_string(),
+                request_timeout_seconds: None,
+            },
         ),
-        (
-            "sqlserver quoted ado",
-            uri_config(
-                DbConfig::default_sqlserver(),
-                "Server=old.example.com;Password=\"fakesecret;tail\";Encrypt=true",
-            ),
+        case(
+            "trino",
+            Stripped,
+            "https://app:{}@old.example.com:8443",
+            "/config/Trino/url",
+            |url| DbConfig::Trino {
+                url,
+                user: "app".to_string(),
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            },
         ),
-        (
-            "sqlserver jdbc",
-            uri_config(
-                DbConfig::default_sqlserver(),
-                "jdbc:sqlserver://old.example.com;user=sa;password=fakesecret",
-            ),
+        case(
+            "presto",
+            Stripped,
+            "https://app:{}@old.example.com:8443",
+            "/config/Presto/url",
+            |url| DbConfig::Presto {
+                url,
+                user: "app".to_string(),
+                catalog: None,
+                schema: None,
+                request_timeout_seconds: None,
+            },
         ),
     ]
 }
 
-/// The drivers that name an endpoint or a URL.
-fn url_cases() -> Vec<(&'static str, DbConfig)> {
-    let endpoint = "http://key:fakesecret@old.example.com:8000".to_string();
-    let coordinator = "https://app:fakesecret@old.example.com:8443".to_string();
+fn free_form_cases() -> Vec<Case> {
+    use Rule::{Endpoint, Withheld};
+    let endpoint = "http://key:{}@old.example.com:8000";
     vec![
-        (
+        case(
+            "influxdb",
+            Withheld,
+            "http://admin:{}@old.example.com:8086",
+            "/config/InfluxDB/url",
+            influx,
+        ),
+        case(
+            "influxdb p parameter",
+            Withheld,
+            "http://old.example.com:8086?u=admin&p={}",
+            "/config/InfluxDB/url",
+            influx,
+        ),
+        case(
+            "turso",
+            Withheld,
+            "libsql://old.example.com?authToken={}",
+            "/config/Turso/url",
+            |url| DbConfig::Turso { url },
+        ),
+        case(
             "dynamodb",
-            DbConfig::DynamoDB {
+            Endpoint,
+            endpoint,
+            "/config/DynamoDB/endpoint",
+            |endpoint| DbConfig::DynamoDB {
                 region: "eu-west-1".to_string(),
                 profile: None,
-                endpoint: Some(endpoint.clone()),
+                endpoint: Some(endpoint),
                 table: None,
             },
         ),
-        (
+        case(
             "cloudwatch",
-            DbConfig::CloudWatchLogs {
+            Endpoint,
+            endpoint,
+            "/config/CloudWatchLogs/endpoint",
+            |endpoint| DbConfig::CloudWatchLogs {
                 region: "eu-west-1".to_string(),
                 profile: None,
-                endpoint: Some(endpoint.clone()),
+                endpoint: Some(endpoint),
             },
         ),
-        (
+        case(
             "s3",
-            DbConfig::S3 {
+            Endpoint,
+            endpoint,
+            "/config/S3/endpoint",
+            |endpoint| DbConfig::S3 {
                 region: "eu-west-1".to_string(),
                 profile: None,
                 access_key_id: None,
-                endpoint: Some(endpoint.clone()),
+                endpoint: Some(endpoint),
                 path_style: true,
             },
         ),
-        (
+        case(
             "aws secrets",
-            DbConfig::AwsSecrets {
+            Endpoint,
+            endpoint,
+            "/config/AwsSecrets/endpoint",
+            |endpoint| DbConfig::AwsSecrets {
                 region: "eu-west-1".to_string(),
                 profile: None,
                 access_key_id: None,
                 endpoint: Some(endpoint),
             },
         ),
-        (
-            "influxdb",
-            influx("http://admin:fakesecret@old.example.com:8086"),
-        ),
-        (
-            "influxdb p parameter",
-            influx("http://old.example.com:8086?u=admin&p=fakesecret"),
-        ),
-        (
-            "clickhouse",
-            DbConfig::ClickHouse {
-                url: coordinator.clone(),
-                user: "app".to_string(),
-                database: "app".to_string(),
-                request_timeout_seconds: None,
-            },
-        ),
-        (
-            "trino",
-            DbConfig::Trino {
-                url: coordinator.clone(),
-                user: "app".to_string(),
-                catalog: None,
-                schema: None,
-                request_timeout_seconds: None,
-            },
-        ),
-        (
-            "presto",
-            DbConfig::Presto {
-                url: coordinator,
-                user: "app".to_string(),
-                catalog: None,
-                schema: None,
-                request_timeout_seconds: None,
-            },
-        ),
-        (
-            "turso",
-            DbConfig::Turso {
-                url: "libsql://old.example.com?authToken=fakesecret".to_string(),
-            },
-        ),
     ]
 }
 
-/// What an update could lose: egress admission adds its own setting beside.
-fn kept_parts(harness: &Harness, id: &str) -> Option<(DbConfig, HashMap<String, ValueRef>)> {
-    saved(harness, id).map(|profile| (profile.config, profile.value_refs))
+/// Puts a connection with `config` on the machine, past the copy.
+async fn connection(harness: &Harness, peer: &mut Peer, config: DbConfig) -> String {
+    let base = if matches!(config, DbConfig::MongoDB { .. }) {
+        DbConfig::default_mongodb()
+    } else {
+        let mut base = DbConfig::default_postgres();
+        if let DbConfig::Postgres { ssl_mode, .. } = &mut base {
+            *ssl_mode = Some("verify-full".to_string());
+        }
+        base
+    };
+    let id = copy(peer, &ConnectionProfile::new("shop", base), Vec::new()).await;
+    put(harness, &id, |profile| {
+        let mut replaced = ConnectionProfile::new("shop", config);
+        replaced.id = profile.id;
+        *profile = replaced;
+    })
+    .await;
+    id
 }
 
-fn move_host(value: &Value) -> Value {
-    serde_json::from_str(
-        &value
-            .to_string()
-            .replace("old.example.com", "new.example.com"),
-    )
-    .expect("still JSON")
+/// What the driver would use: the row's settings and the stored password.
+#[derive(Debug, PartialEq)]
+struct Used {
+    config: DbConfig,
+    value_refs: HashMap<String, ValueRef>,
+    password: Option<String>,
+}
+
+impl Used {
+    fn holds(&self, part: &str) -> bool {
+        format!("{self:?}").contains(part)
+    }
+
+    fn holds_the_old(&self) -> bool {
+        OLD.iter().any(|part| self.holds(part))
+    }
+}
+
+fn used(harness: &Harness, id: &str) -> Used {
+    let profile = saved(harness, id).expect("saved");
+    Used {
+        config: profile.config,
+        value_refs: profile.value_refs,
+        password: stored(harness, id, "password"),
+    }
+}
+
+/// Runs every operation on a fresh connection of `case`; returns what failed.
+async fn run(harness: &Harness, peer: &mut Peer, case: &Case) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut fail = |what: &str, detail: String| {
+        failures.push(format!("{}: {what}: {detail}", case.name));
+    };
+    let start = (case.config)(case.text(OLD_PASSWORD));
+
+    let id = connection(harness, peer, start.clone()).await;
+    let before = used(harness, &id);
+    let settings = read(peer, &id).await;
+    let sent = settings.to_string();
+    let named = if case.rule == Rule::Stripped {
+        "password"
+    } else {
+        case.setting()
+    };
+    if OLD.iter().any(|part| sent.contains(part))
+        || sent.contains("***")
+        || !settings["stored"]
+            .as_array()
+            .is_some_and(|stored| stored.iter().any(|item| item["name"] == named))
+    {
+        fail("read", sent);
+        return failures;
+    }
+
+    let answer = update(peer, unchanged(&settings)).await;
+    if answer["type"] != "profile_updated" || used(harness, &id) != before {
+        fail("unchanged", format!("{answer} {:?}", used(harness, &id)));
+    }
+
+    let mut change = unchanged(&settings);
+    set(&mut change, case.at, json!(case.new_text()));
+    let answer = update(peer, change).await;
+    let after = used(harness, &id);
+    if answer["type"] != "profile_updated" || after.holds_the_old() || !after.holds(NEW_PASSWORD) {
+        fail("new password in the text", format!("{answer} {after:?}"));
+    }
+
+    let id = connection(harness, peer, start.clone()).await;
+    let before = used(harness, &id);
+    let mut change = unchanged(&read(peer, &id).await);
+    change["secrets"] = json!([entry("password", NEW_PASSWORD)]);
+    let answer = update(peer, change).await;
+    let after = used(harness, &id);
+    let kept = match case.rule {
+        Rule::Stripped => {
+            answer["type"] == "profile_updated"
+                && !after.holds_the_old()
+                && after.password.as_deref() == Some(NEW_PASSWORD)
+        }
+        Rule::Withheld => answer["code"] == "invalid_profile" && after == before,
+        Rule::Endpoint => {
+            answer["type"] == "profile_updated"
+                && after.config == before.config
+                && after.password.as_deref() == Some(NEW_PASSWORD)
+        }
+    };
+    if !kept {
+        fail("new password in the field", format!("{answer} {after:?}"));
+    }
+
+    let mut names = vec![case.setting()];
+    if case.rule == Rule::Stripped {
+        names.push("password");
+    }
+    for name in names {
+        let id = connection(harness, peer, start.clone()).await;
+        let mut change = unchanged(&read(peer, &id).await);
+        change["cleared"] = json!([name]);
+        let answer = update(peer, change).await;
+        let after = used(harness, &id);
+        if answer["type"] != "profile_updated" || after.holds_the_old() {
+            fail(&format!("cleared {name}"), format!("{answer} {after:?}"));
+        }
+    }
+
+    if case.rule == Rule::Stripped {
+        let id = connection(harness, peer, start).await;
+        let mut change = unchanged(&read(peer, &id).await);
+        let edited = change["profile"]
+            .pointer(case.at)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .replace("old.example.com", "new.example.com");
+        set(&mut change, case.at, json!(edited));
+        let answer = update(peer, change).await;
+        let after = used(harness, &id);
+        if answer["type"] != "profile_updated"
+            || !after.holds("new.example.com")
+            || after.password.as_deref() != Some(OLD_PASSWORD)
+            || format!("{:?}", after.config).contains(OLD_PASSWORD)
+        {
+            fail("new host", format!("{answer} {after:?}"));
+        }
+    }
+    failures
+}
+
+/// Writes `value` into the sent profile of an update.
+fn set(change: &mut Value, at: &str, value: Value) {
+    if let Some(slot) = change["profile"].pointer_mut(at) {
+        *slot = value;
+    }
+}
+
+async fn check(harness: &Harness, cases: Vec<Case>) {
+    let mut peer = harness.full_peer().await;
+    let mut failures = Vec::new();
+    for case in &cases {
+        failures.extend(run(harness, &mut peer, case).await);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[tokio::test]
-async fn a_credential_inside_a_setting_is_never_sent_and_never_lost() {
+async fn postgres_texts() {
+    check(&machine().await, postgres_cases()).await;
+}
+
+#[tokio::test]
+async fn sqlserver_texts() {
+    check(&machine().await, sqlserver_cases()).await;
+}
+
+#[tokio::test]
+async fn uri_and_url_drivers() {
+    check(&machine().await, other_uri_cases()).await;
+}
+
+#[tokio::test]
+async fn endpoints_and_free_form_values() {
+    check(&machine().await, free_form_cases()).await;
+}
+
+#[tokio::test]
+async fn mongodb_texts() {
+    // Strict egress has no gate for MongoDB.
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            with_profile_store: true,
+            unlocked_store: true,
+            mongodb: true,
+            egress_mode: DaemonEgressMode::Relaxed,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    let at = "/config/MongoDB/uri";
+    let config: fn(String) -> DbConfig = |text| uri_config(DbConfig::default_mongodb(), text);
+    check(
+        &harness,
+        vec![
+            case(
+                "mongodb",
+                Rule::Stripped,
+                "mongodb://app:{}@old.example.com/app",
+                at,
+                config,
+            ),
+            case(
+                "mongodb session token",
+                Rule::Withheld,
+                "mongodb://app:{}@old.example.com/app?authMechanismProperties=AWS_SESSION_TOKEN:Bzz",
+                at,
+                config,
+            ),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_new_uri_of_another_shape_leaves_nothing_of_the_old_password() {
     let harness = machine().await;
     let mut peer = harness.full_peer().await;
+    let postgres = "postgres://app:{}@new.example.com/app";
+    let sqlserver = "sqlserver://sa:{}@new.example.com:1433/app";
     let mut failures = Vec::new();
 
-    // One connection per driver shape that can hold a credential in a setting.
-    for (name, config) in uri_cases().into_iter().chain(url_cases()) {
-        let id = connection(&harness, &mut peer, config).await;
-        let before = kept_parts(&harness, &id);
-        let settings = read(&mut peer, &id).await;
-        let sent = settings.to_string();
-        if sent.contains(PLANTED) || sent.contains("***") {
-            failures.push(format!("{name}: the read sent {sent}"));
+    for case in postgres_cases().iter().chain(&sqlserver_cases()) {
+        if case.rule != Rule::Withheld {
             continue;
         }
-
-        let answer = update(&mut peer, unchanged(&settings)).await;
-        if answer["type"] != "profile_updated" || kept_parts(&harness, &id) != before {
-            failures.push(format!(
-                "{name}: an unchanged update gave {answer} and {:?}",
-                kept_parts(&harness, &id)
-            ));
-            continue;
-        }
-
-        let mut change = unchanged(&settings);
-        change["profile"] = move_host(&change["profile"]);
-        let answer = update(&mut peer, change).await;
-        let row = format!("{:?}", saved(&harness, &id));
-        let kept = row.contains(PLANTED)
-            || stored(&harness, &id, "password").is_some_and(|value| value.contains(PLANTED));
-        if answer["type"] != "profile_updated"
-            || !row.contains("new.example.com")
-            || row.contains("***")
-            || !kept
-        {
-            failures.push(format!("{name}: a new host gave {answer} and {row}"));
+        // With and without a password the machine had stored beside the URI.
+        for beside in [false, true] {
+            let id = connection(&harness, &mut peer, (case.config)(case.text(OLD_PASSWORD))).await;
+            if beside {
+                let mut change = unchanged(&read(&mut peer, &id).await);
+                set(
+                    &mut change,
+                    case.at,
+                    json!("postgres://app@old.example.com/app"),
+                );
+                change["secrets"] = json!([entry("password", OLD_PASSWORD)]);
+                updated(&mut peer, change).await;
+            }
+            let shape = if case.setting() == "uri" && case.at.contains("SqlServer") {
+                sqlserver
+            } else {
+                postgres
+            };
+            let mut change = unchanged(&read(&mut peer, &id).await);
+            set(
+                &mut change,
+                case.at,
+                json!(shape.replace("{}", NEW_PASSWORD)),
+            );
+            updated(&mut peer, change).await;
+            let after = used(&harness, &id);
+            if after.holds_the_old() || after.password.as_deref() != Some(NEW_PASSWORD) {
+                failures.push(format!("{}: {after:?}", case.name));
+            }
         }
     }
 
@@ -277,92 +609,90 @@ async fn a_credential_inside_a_setting_is_never_sent_and_never_lost() {
 }
 
 #[tokio::test]
-async fn a_literal_reference_and_driver_values_are_redacted_like_the_config() {
+async fn a_new_uri_with_a_password_that_cannot_be_split_drops_the_stored_one() {
     let harness = machine().await;
     let mut peer = harness.full_peer().await;
     let id = connection(
         &harness,
         &mut peer,
-        uri_config(
-            DbConfig::default_postgres(),
-            "postgres://old.example.com/app",
+        postgres_uri("postgres://app@old.example.com/app".to_string()),
+    )
+    .await;
+    let mut change = unchanged(&read(&mut peer, &id).await);
+    change["secrets"] = json!([entry("password", OLD_PASSWORD)]);
+    updated(&mut peer, change).await;
+
+    let text = format!("postgres://app:{NEW_PASSWORD}/tail@old.example.com/app");
+    let mut change = unchanged(&read(&mut peer, &id).await);
+    set(&mut change, "/config/Postgres/uri", json!(text));
+    updated(&mut peer, change).await;
+
+    let after = used(&harness, &id);
+    assert_eq!(after.password, None, "{after:?}");
+    assert!(
+        after.holds(NEW_PASSWORD) && !after.holds_the_old(),
+        "{after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_text_without_a_credential_is_sent_as_it_is() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    for (config, at) in [
+        (
+            influx("http://old.example.com:8086".to_string()),
+            "/config/InfluxDB/url",
         ),
+        (
+            sqlserver_uri("Server=old.example.com;Database=d;User Id=sa".to_string()),
+            "/config/SqlServer/uri",
+        ),
+        (
+            postgres_uri("postgres://app@old.example.com:5432/app".to_string()),
+            "/config/Postgres/uri",
+        ),
+    ] {
+        let id = connection(&harness, &mut peer, config.clone()).await;
+        let settings = read(&mut peer, &id).await;
+        let kept = serde_json::to_value(&config).expect("serialize");
+        assert_eq!(
+            settings["profile"].pointer(at),
+            kept.pointer(at.trim_start_matches("/config")),
+            "{settings}"
+        );
+        assert_eq!(settings["stored"], json!([]), "{settings}");
+    }
+}
+
+#[tokio::test]
+async fn a_literal_reference_and_a_secret_field_are_withheld_like_the_config() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let id = connection(
+        &harness,
+        &mut peer,
+        postgres_uri("postgres://old.example.com/app".to_string()),
     )
     .await;
     put(&harness, &id, |profile| {
         profile.value_refs.insert(
             "uri".to_string(),
-            ValueRef::literal("postgres://app:fakesecret@old.example.com/app"),
+            ValueRef::literal(format!("postgres://app:{OLD_PASSWORD}@old.example.com/app")),
         );
+        profile
+            .value_refs
+            .insert("password".to_string(), ValueRef::literal(OLD_PASSWORD));
     })
     .await;
-    let before = kept_parts(&harness, &id);
+    let before = used(&harness, &id);
 
     let settings = read(&mut peer, &id).await;
-    assert!(!settings.to_string().contains(PLANTED), "{settings}");
-    assert_eq!(settings["stored"], json!([{"name": "uri", "stored": true}]));
+    assert!(!settings.to_string().contains("Azz"), "{settings}");
+    assert_eq!(
+        settings["stored"],
+        json!([{"name": "password", "stored": true}, {"name": "uri", "stored": true}])
+    );
     updated(&mut peer, unchanged(&settings)).await;
-    assert_eq!(kept_parts(&harness, &id), before);
-
-    let values = HashMap::from([
-        (
-            "uri".to_string(),
-            "custom://app:fakesecret@old.example.com".to_string(),
-        ),
-        ("password".to_string(), "fakesecret".to_string()),
-    ]);
-    let external = connection(
-        &harness,
-        &mut peer,
-        DbConfig::External {
-            kind: DbKind::Postgres,
-            values,
-        },
-    )
-    .await;
-    let settings = read(&mut peer, &external).await;
-    assert!(!settings.to_string().contains(PLANTED), "{settings}");
-    assert!(!settings.to_string().contains("***"), "{settings}");
-
-    // Strict egress has no gate for MongoDB, so only the read is served here.
-    let mut mongodb = DbConfig::default_mongodb();
-    if let DbConfig::MongoDB { use_uri, uri, .. } = &mut mongodb {
-        *use_uri = true;
-        *uri = Some(
-            "mongodb://app:fakesecret@old.example.com,two.example.com/app\
-             ?authMechanismProperties=AWS_SESSION_TOKEN:fakesecret"
-                .to_string(),
-        );
-    }
-    let mongodb = connection(&harness, &mut peer, mongodb).await;
-    let settings = read(&mut peer, &mongodb).await;
-    assert!(!settings.to_string().contains(PLANTED), "{settings}");
-    assert!(!settings.to_string().contains("***"), "{settings}");
-}
-
-#[tokio::test]
-async fn a_credential_that_cannot_be_put_back_refuses_the_update_and_names_the_field() {
-    let harness = machine().await;
-    let mut peer = harness.full_peer().await;
-    let id = connection(
-        &harness,
-        &mut peer,
-        influx("http://admin:fakesecret@old.example.com:8086"),
-    )
-    .await;
-    let before = saved(&harness, &id);
-    let mut change = unchanged(&read(&mut peer, &id).await);
-    change["profile"]["config"]["InfluxDB"]["url"] = json!("http://new.example.com:8086");
-
-    let answer = update(&mut peer, change.clone()).await;
-
-    assert_eq!(answer["code"], "invalid_profile", "{answer}");
-    let message = answer["message"].as_str().expect("a message");
-    assert!(message.contains("'url'"), "{message}");
-    assert!(!message.contains(PLANTED), "{message}");
-    assert_eq!(saved(&harness, &id), before);
-
-    change["cleared"] = json!(["url"]);
-    updated(&mut peer, change).await;
-    assert!(!format!("{:?}", saved(&harness, &id)).contains(PLANTED));
+    assert_eq!(used(&harness, &id), before);
 }

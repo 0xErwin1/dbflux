@@ -375,3 +375,47 @@ async fn an_update_that_fixes_an_egress_refusal_clears_it() {
 
     assert_eq!(load_error(&harness, &id).await, None);
 }
+
+#[tokio::test]
+async fn removing_a_connection_removes_the_proxy_row_only_its_access_names() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let (id, row) = proxied(&harness, &mut peer).await;
+    put(&harness, &id, |profile| profile.proxy_profile_id = None).await;
+
+    let answer = peer
+        .call(json!({"op": "remove_profile", "profile_id": id}))
+        .await;
+
+    assert_eq!(answer["type"], "profile_removed", "{answer}");
+    assert_eq!(proxy_row(&harness, row), None);
+}
+
+#[tokio::test]
+async fn an_external_driver_connection_whose_row_cannot_be_loaded_is_left_alone() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let id = copy(&mut peer, &postgres(), Vec::new()).await;
+    put(&harness, &id, |profile| {
+        profile.config = dbflux_core::DbConfig::External {
+            kind: dbflux_core::DbKind::Postgres,
+            values: [("host".to_string(), "db.example.com".to_string())]
+                .into_iter()
+                .collect(),
+        };
+    })
+    .await;
+    let before = live(&harness, &id).await;
+
+    let read = peer
+        .call(json!({"op": "read_profile", "profile_id": id}))
+        .await;
+    assert_eq!(read["code"], "invalid_profile", "{read}");
+    let answer = update(
+        &mut peer,
+        json!({"profile": serde_json::to_value(&before).expect("serialize")}),
+    )
+    .await;
+    assert_eq!(answer["code"], "invalid_profile", "{answer}");
+    assert_eq!(live(&harness, &id).await, before);
+}

@@ -2,19 +2,20 @@
 //! profile under the rules a copy meets, what of the old one stays because the
 //! new settings still use it, and what leaves the store.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use dbflux_core::{
     CarriedFileKind, ConnectionProfile, ProfileManager, ProxyAuth, ProxyKind, ProxyProfile,
     SshTunnelConfig, ValueRef,
 };
 use dbflux_ipc::daemon_socket::{OperatorSecret, ProfileUpdate, error_code};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::proxy_of;
 use super::super::read::is_own_entry;
 use super::super::slots::{DATABASE_PASSWORD_ENTRY, TUNNEL_PRIVATE_KEY_ENTRY};
-use super::super::withheld::{Withholding, differences};
+use super::super::withheld::{brings_its_own_password, stripped_login};
 use crate::daemon::egress::HOST_KEY_PIN_SETTING;
 use crate::operator::copy::{Kept, NormalizedCopy, StoreEntry, normalize_copy_in};
 use crate::operator::copy_auth::{AuthFrame, AuthPlacement};
@@ -23,6 +24,7 @@ use crate::operator::profile_copy::{InlineFrames, oversized_entry_reason, parse_
 use crate::operator::{
     ChannelError, ClientFeatures, OperatorServer, PROXY_SECRET_ENTRY, SSH_SECRET_ENTRY,
 };
+use dbflux_core::daemon_egress::STRICT_EGRESS_TLS_SETTING;
 
 /// An update that passed every check.
 pub(super) struct UpdatePlan {
@@ -177,15 +179,17 @@ impl OperatorServer {
         }
         // As the desktop does on save: a password typed into the URI is stored
         // with the other credentials, and what was typed in the field wins.
-        if let Some(password) = profile.config.strip_uri_password()
-            && !entries
+        if let Some((stripped, password)) = stripped_login(&profile.config) {
+            profile.config = stripped;
+            if !entries
                 .iter()
                 .any(|entry| entry.field == DATABASE_PASSWORD_ENTRY)
-        {
-            entries.push(OperatorSecret {
-                field: DATABASE_PASSWORD_ENTRY.to_string(),
-                value: dbflux_ipc::daemon_socket::SecretValue::new(password),
-            });
+            {
+                entries.push(OperatorSecret {
+                    field: DATABASE_PASSWORD_ENTRY.to_string(),
+                    value: dbflux_ipc::daemon_socket::SecretValue::new(password),
+                });
+            }
         }
         let echoed: Vec<(String, ValueRef)> = old
             .value_refs
@@ -302,6 +306,7 @@ impl OperatorServer {
             swapped: &swapped,
         };
         let removed = self.keep_what_stays(old, &mut copy, held, stays)?;
+        keep_egress_setting(old, &mut copy.profile);
 
         let fields = changed_fields(old, &copy)?;
         Ok(UpdatePlan {
@@ -323,7 +328,7 @@ impl OperatorServer {
         access: InlineAccess,
         kept: &Kept,
     ) -> Result<NormalizedCopy, ChannelError> {
-        let mut copy = normalize_copy_in(
+        let copy = normalize_copy_in(
             self.egress_mode,
             profile,
             entries,
@@ -335,9 +340,11 @@ impl OperatorServer {
         .map_err(|refusal| {
             ChannelError::new(refusal.code, refusal.reason).with_file_kind(refusal.file_kind)
         })?;
+        // Admission adds its own setting, which the registry needs and the
+        // row keeps only as it had it: this checks, the caller admits again.
         crate::daemon::egress::admit_profile(
             &self.state.driver_registry,
-            &mut copy.profile,
+            &mut copy.profile.clone(),
             self.egress_mode,
         )
         .map_err(|reason| ChannelError::new(error_code::DRIVER_UNAVAILABLE, reason))?;
@@ -361,11 +368,14 @@ impl OperatorServer {
             cleared,
             swapped,
         } = stays;
-        let sent: HashSet<String> = copy
+        let mut sent: HashSet<String> = copy
             .store_entries
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
+        let mut cleared = cleared.clone();
+        self.restore_withheld(old, copy, &mut sent, &mut cleared)?;
+        let cleared = &cleared;
         let password_generated = self
             .state
             .driver_registry
@@ -394,8 +404,6 @@ impl OperatorServer {
         };
         copy.profile.value_refs.extend(kept_refs);
 
-        restore_withheld(copy, &self.withhold(old)?, &sent, cleared)?;
-
         let uses = Uses {
             old,
             new: &copy.profile,
@@ -408,6 +416,56 @@ impl OperatorServer {
             .into_iter()
             .filter(|name| !sent.contains(name) && (cleared.contains(name) || !uses.entry(name)))
             .collect())
+    }
+
+    /// Puts back what the desktop handed back as it was sent, and moves the
+    /// URI's password into the store when the row no longer carries it.
+    fn restore_withheld(
+        &self,
+        old: &ConnectionProfile,
+        copy: &mut NormalizedCopy,
+        sent: &mut HashSet<String>,
+        cleared: &mut HashSet<String>,
+    ) -> Result<(), ChannelError> {
+        let unwritable = |error: serde_json::Error| {
+            ChannelError::new(
+                error_code::INTERNAL,
+                format!("the updated connection could not be rebuilt: {error}"),
+            )
+        };
+        let before = to_json(old)?;
+        let mut json = to_json(&copy.profile)?;
+        let withheld = self.withhold(old)?;
+        let moved = withheld
+            .restore(&mut json, sent, cleared)
+            .map_err(|field| {
+                invalid(format!(
+                    "the stored '{field}' holds its own password, which the driver would go on \
+                     using; type the '{field}' again without it, or clear '{field}'"
+                ))
+            })?;
+        // A new URI with its own password leaves the stored one unused.
+        if brings_its_own_password(&before, &json) && !sent.contains(DATABASE_PASSWORD_ENTRY) {
+            cleared.insert(DATABASE_PASSWORD_ENTRY.to_string());
+        }
+        copy.profile = serde_json::from_value(json).map_err(unwritable)?;
+
+        if let Some(password) = moved {
+            copy.profile.value_refs.insert(
+                DATABASE_PASSWORD_ENTRY.to_string(),
+                ValueRef::Secret {
+                    provider: crate::store::STORE_PROVIDER_ID.to_string(),
+                    locator: format!("{}/{DATABASE_PASSWORD_ENTRY}", copy.profile.id),
+                    json_key: None,
+                },
+            );
+            copy.store_entries.push(StoreEntry {
+                name: DATABASE_PASSWORD_ENTRY.to_string(),
+                value: dbflux_ipc::daemon_socket::SecretValue::new(password),
+            });
+            sent.insert(DATABASE_PASSWORD_ENTRY.to_string());
+        }
+        Ok(())
     }
 
     /// Stands in for what the desktop leaves out because it does not change:
@@ -476,66 +534,76 @@ fn place_proxy(
     (previous, orphan)
 }
 
-/// Puts the withheld credentials back, and moves the URI's password into the
-/// store when the URI no longer carries it.
-fn restore_withheld(
-    copy: &mut NormalizedCopy,
-    withheld: &Withholding,
-    sent: &HashSet<String>,
-    cleared: &HashSet<String>,
-) -> Result<(), ChannelError> {
-    let superseded: HashSet<String> = sent.union(cleared).cloned().collect();
-    let unwritable = |error: serde_json::Error| {
-        ChannelError::new(
-            error_code::INTERNAL,
-            format!("the updated connection could not be rebuilt: {error}"),
-        )
-    };
-    let mut json = serde_json::to_value(&copy.profile).map_err(unwritable)?;
-    let moved = withheld.restore(&mut json, &superseded).map_err(|field| {
-        invalid(format!(
-            "the field '{field}' holds a stored credential that cannot be put into its new \
-                 value; type the credential again, or clear '{field}'"
-        ))
-    })?;
-    copy.profile = serde_json::from_value(json).map_err(unwritable)?;
-
-    if let Some(password) = moved {
-        copy.profile.value_refs.insert(
-            DATABASE_PASSWORD_ENTRY.to_string(),
-            ValueRef::Secret {
-                provider: crate::store::STORE_PROVIDER_ID.to_string(),
-                locator: format!("{}/{DATABASE_PASSWORD_ENTRY}", copy.profile.id),
-                json_key: None,
-            },
-        );
-        copy.store_entries.push(StoreEntry {
-            name: DATABASE_PASSWORD_ENTRY.to_string(),
-            value: dbflux_ipc::daemon_socket::SecretValue::new(password),
-        });
-    }
-    Ok(())
-}
-
 /// The names of the settings the update changes.
 fn changed_fields(
     old: &ConnectionProfile,
     copy: &NormalizedCopy,
 ) -> Result<Vec<String>, ChannelError> {
-    let unwritable = |error: serde_json::Error| {
-        ChannelError::new(
-            error_code::INTERNAL,
-            format!("the connection could not be written as JSON: {error}"),
-        )
-    };
-    let before = serde_json::to_value(old).map_err(unwritable)?;
-    let after = serde_json::to_value(&copy.profile).map_err(unwritable)?;
-    let mut fields: Vec<String> = differences(&before, &after)
-        .into_iter()
-        .map(|difference| difference.path.join("."))
-        .collect();
+    let mut fields = Vec::new();
+    differences(
+        &mut Vec::new(),
+        Some(&to_json(old)?),
+        Some(&to_json(&copy.profile)?),
+        &mut fields,
+    );
     if copy.proxy.is_some() {
         fields.push("proxy".to_string());
     }
     Ok(fields)
+}
+
+/// The dotted paths where `before` and `after` differ, objects walked key by
+/// key.
+fn differences<'a>(
+    path: &mut Vec<&'a str>,
+    before: Option<&'a Value>,
+    after: Option<&'a Value>,
+    found: &mut Vec<String>,
+) {
+    if before == after {
+        return;
+    }
+    if let (Some(Value::Object(left)), Some(Value::Object(right))) = (before, after) {
+        let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
+        for key in keys {
+            path.push(key);
+            differences(path, left.get(key), right.get(key), found);
+            path.pop();
+        }
+        return;
+    }
+    found.push(path.join("."));
+}
+
+fn to_json(profile: &ConnectionProfile) -> Result<Value, ChannelError> {
+    serde_json::to_value(profile).map_err(|error| {
+        ChannelError::new(
+            error_code::INTERNAL,
+            format!("the connection could not be written as JSON: {error}"),
+        )
+    })
+}
+
+/// The row keeps the strict TLS setting as it had it, whether or not the
+/// desktop's form handed it back: egress admission applies at every load.
+fn keep_egress_setting(old: &ConnectionProfile, new: &mut ConnectionProfile) {
+    let kept = old
+        .connection_settings
+        .as_ref()
+        .and_then(|settings| settings.get(STRICT_EGRESS_TLS_SETTING));
+    match kept {
+        Some(value) => {
+            new.connection_settings
+                .get_or_insert_with(Default::default)
+                .insert(STRICT_EGRESS_TLS_SETTING.to_string(), value.clone());
+        }
+        None => {
+            if let Some(settings) = &mut new.connection_settings {
+                settings.remove(STRICT_EGRESS_TLS_SETTING);
+                if settings.is_empty() && old.connection_settings.is_none() {
+                    new.connection_settings = None;
+                }
+            }
+        }
+    }
 }

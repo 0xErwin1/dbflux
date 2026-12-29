@@ -198,6 +198,12 @@ impl OperatorServer {
         // The registry keeps the hooks as the daemon resolved them; the rows
         // keep the ones they had.
         let mut profile = plan.copy.profile.clone();
+        crate::daemon::egress::admit_profile(
+            &self.state.driver_registry,
+            &mut profile,
+            self.egress_mode,
+        )
+        .map_err(|reason| ChannelError::new(error_code::DRIVER_UNAVAILABLE, reason))?;
         profile.hooks = live.hooks;
         profile.hook_bindings = live.hook_bindings;
         let audited_auth = placed.as_ref().map(|placed| {
