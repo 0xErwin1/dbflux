@@ -1,7 +1,9 @@
 use crate::audit::AuditEventEmitDto;
 use crate::envelope::{
-    DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, ProtocolVersion,
+    DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_V1_11,
+    ProtocolVersion,
 };
+use crate::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_core::{
     CodeGenCapabilities, CodeGeneratorInfo, CollectionBrowseRequest, CollectionCountRequest,
     CollectionRef, ColumnMeta, CrudResult, CustomTypeInfo, DatabaseInfo, DbSchemaInfo,
@@ -808,6 +810,8 @@ pub enum DriverRequestBody {
     UpdateRowV2 {
         patch: RowPatch,
     },
+    // v1.11: object storage, appended after the last v1.10 variant.
+    ObjectStore(ObjectStoreRequest),
 }
 
 /// The v1.9 wire shape of `RowInsert`, frozen so `InsertRow` stays decodable by
@@ -968,6 +972,14 @@ mod row_patch_v1_9 {
 pub fn protocol_carries_cell_expressions(version: ProtocolVersion) -> bool {
     version.major > DRIVER_RPC_V1_10.major
         || (version.major == DRIVER_RPC_V1_10.major && version.minor >= DRIVER_RPC_V1_10.minor)
+}
+
+/// Whether the object storage requests (`ObjectStore`) and their responses are
+/// available on a session that negotiated `version`. Introduced in v1.11; an
+/// older peer cannot decode them, so it is offered no object store.
+pub fn protocol_carries_object_store(version: ProtocolVersion) -> bool {
+    version.major > DRIVER_RPC_V1_11.major
+        || (version.major == DRIVER_RPC_V1_11.major && version.minor >= DRIVER_RPC_V1_11.minor)
 }
 
 /// Request envelope for driver RPC operations.
@@ -1153,6 +1165,9 @@ pub enum DriverResponseBody {
         page: RootSectionPage,
     },
     RootSectionActionDone,
+    // v1.11: the answers to the object storage requests, appended after the
+    // last v1.9 variant (v1.10 added no response).
+    ObjectStore(ObjectStoreResponse),
 }
 
 /// Response envelope for driver RPC operations.
@@ -1224,8 +1239,8 @@ mod tests {
         DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
         DriverRpcError, DriverRpcErrorCode, QueryRequestDto, QueryResultDto, QueryResultSetsDto,
         QueryResultShapeDto, ResultSetDto, protocol_carries_cell_expressions,
-        protocol_carries_request_row_limit, protocol_carries_result_sets,
-        protocol_carries_root_sections,
+        protocol_carries_object_store, protocol_carries_request_row_limit,
+        protocol_carries_result_sets, protocol_carries_root_sections,
     };
     use crate::ProtocolVersion;
     use dbflux_core::{
@@ -2118,6 +2133,25 @@ mod tests {
         assert_eq!(
             wire_variant_index(&DriverRequestBody::UpdateRowV2 { patch }),
             62
+        );
+    }
+
+    #[test]
+    fn object_store_requests_need_v1_11_and_are_appended_last() {
+        use crate::object_store::{ObjectStoreRequest, ObjectStoreResponse};
+
+        assert!(!protocol_carries_object_store(ProtocolVersion::new(1, 10)));
+        assert!(protocol_carries_object_store(ProtocolVersion::new(1, 11)));
+        assert!(protocol_carries_object_store(ProtocolVersion::new(2, 0)));
+        assert_eq!(
+            wire_variant_index(&DriverRequestBody::ObjectStore(
+                ObjectStoreRequest::ListBuckets
+            )),
+            63
+        );
+        assert_eq!(
+            wire_variant_index(&DriverResponseBody::ObjectStore(ObjectStoreResponse::Done)),
+            43
         );
     }
 

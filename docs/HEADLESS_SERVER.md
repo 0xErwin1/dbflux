@@ -1649,7 +1649,8 @@ because `driver_request` carries the driver protocol's own request and response
 types (`DriverRequestBody` and `DriverResponseBody`, the types an external driver
 host speaks): statements, schema, browsing and counting tables and collections,
 explain and describe, row and document edits, key-value operations, code
-generation, and the root sections of object stores with their item actions. It is
+generation, the root sections of object stores with their item actions, and the
+buckets and objects of object stores (§ Buckets and objects). It is
 advertised as `driver_tunnel`, and a connection uses it only when its client
 declared the capability in its `hello`; a client that did not declare it gets
 `not_supported` and sees nothing else change. Everything that existed before is
@@ -1741,6 +1742,41 @@ sent: the rows of an `Execute*` or a browse come in the `driver_response`'s body
 that declared `result_paging` gets the first page with a `page` and fetches the rest
 with `fetch_page`. Without paging, a statement keeps its 500-row clamp, and a reply
 that would not fit the 16 MiB frame is replaced by `response_too_large`.
+
+#### Buckets and objects
+
+`ObjectStore` carries the object storage calls of an S3-like connection, rated like
+the desktop's own actions on a local connection. No confirmation is asked beyond the
+profile's environment rules: there is no dangerous-request check for objects, and the
+desktop's own delete dialogs are the same as for a local connection.
+
+| `ObjectStore` request | Class | Audit row names |
+|---|---|---|
+| `ListBuckets`, `BucketDetails`, `EstimateBucketSize`, `List`, `Head`, `Versions` | Read | the bucket, and the prefix or key |
+| `Presign` for `Get` | Read | the key, method and lifetime |
+| `CreateEmpty`, `CreateBucket`, `Presign` for `Put` | Write | the bucket and key |
+| `Copy`, `Delete`, `DeletePrefix` | Destructive | the keys or prefix |
+| `DeleteBucket` | AdminDestructive, as the S3 driver rates its bucket action | the bucket |
+
+A presigned URL gives whoever holds it access with the server's credentials until it
+expires, whatever the profile allows afterwards. A download URL is therefore a read
+and an upload URL a write, refused on a read-only profile. The URL is returned to the
+operator and never written to the audit log or a log file.
+
+The desktop renames an object with a `Copy` and a `Delete`. A copy can replace the
+object at the new key, so both have the same class and a rule that refuses the
+deletion refuses the rename before anything changes. A deletion that fails later, for
+example because S3 denies it, leaves both objects: delete the old one again.
+
+Replies are bounded: a listing comes a page at a time, buckets and versions stop with
+an error past 10,000 entries, and a size estimate walks at most 100,000 objects.
+`DeletePrefix` removes every object under the prefix; in a versioned bucket their
+older versions stay. If it takes longer than the desktop waits for a reply
+(5 minutes), the desktop reports a timeout while the server goes on, and the audit row
+is written when it ends. A server that stops before that leaves no row.
+
+Object content does not travel yet: downloading, uploading, previewing and editing
+objects are not available on a remote connection. No request takes a file path.
 
 ### Granular schema calls
 
@@ -2599,7 +2635,9 @@ for every driver the machine has: the connections tree opens as a local one does
 (databases, tables and views with their columns, indexes and foreign keys, types
 and routines, collections, keys, buckets and other root sections), and the data
 grid, the document and key editors and the object browsers read, edit and run
-actions through the machine. Nothing runs on this computer. What a profile's driver
+actions through the machine. The exception is object content: a remote S3
+connection lists, copies, renames and deletes objects and buckets, but cannot yet
+download, upload, preview or edit them (§ Buckets and objects). Nothing runs on this computer. What a profile's driver
 is and can do comes from `driver_metadata` in its summary; a machine that sends none
 falls back to the driver this desktop has registered under the same id, and a
 profile with neither says that the machine did not describe the driver when you

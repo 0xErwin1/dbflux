@@ -19,6 +19,7 @@ use crate::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcError, DriverRpcErrorCode, QueryResultDto,
     QueryResultSetsDto,
 };
+use crate::object_store::call_object_store;
 
 /// How a caller wants the mapping applied.
 #[derive(Clone, Copy)]
@@ -296,6 +297,17 @@ pub fn call_connection(
                 |()| DriverResponseBody::RootSectionActionDone,
             )
         }),
+
+        Body::ObjectStore(request) => match connection.object_store_api() {
+            Some(store) => call.answer(
+                call_object_store(store, request),
+                DriverResponseBody::ObjectStore,
+            ),
+            None => rpc_error(
+                DriverRpcErrorCode::UnsupportedMethod,
+                "Driver does not support object storage",
+            ),
+        },
 
         Body::KvScanKeys { request } => call.key_value(|api| {
             call.answer(api.scan_keys(&request), |page| {

@@ -44,6 +44,7 @@ use dbflux_ipc::driver_protocol::{
     CollectionBrowseRequestDto, CollectionCountRequestDto, CrudResultDto, DocumentDeleteDto,
     DocumentInsertDto, DocumentUpdateDto, JsonText,
 };
+use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_ipc::{
     AuditEventEmitDto, DRIVER_RPC_VERSION, DriverCapability, DriverHelloRequest,
     DriverHelloResponse, DriverRequestBody, DriverRequestEnvelope, DriverResponseBody,
@@ -730,6 +731,10 @@ fn request_variants() -> Vec<(&'static str, DriverRequestBody)> {
             "UpdateRowV2",
             DriverRequestBody::UpdateRowV2 { patch: row_patch() },
         ),
+        (
+            "ObjectStore",
+            DriverRequestBody::ObjectStore(ObjectStoreRequest::ListBuckets),
+        ),
     ]
 }
 
@@ -1010,6 +1015,10 @@ fn response_variants() -> Vec<(&'static str, DriverResponseBody)> {
             "RootSectionActionDone",
             DriverResponseBody::RootSectionActionDone,
         ),
+        (
+            "ObjectStore",
+            DriverResponseBody::ObjectStore(ObjectStoreResponse::Done),
+        ),
     ]
 }
 
@@ -1129,6 +1138,7 @@ fn request_variant_name(body: &DriverRequestBody) -> &'static str {
         DriverRequestBody::ExecuteRootSectionAction { .. } => "ExecuteRootSectionAction",
         DriverRequestBody::InsertRowV2 { .. } => "InsertRowV2",
         DriverRequestBody::UpdateRowV2 { .. } => "UpdateRowV2",
+        DriverRequestBody::ObjectStore(_) => "ObjectStore",
     }
 }
 
@@ -1180,6 +1190,7 @@ fn response_variant_name(body: &DriverResponseBody) -> &'static str {
         DriverResponseBody::RootSections { .. } => "RootSections",
         DriverResponseBody::RootSectionPage { .. } => "RootSectionPage",
         DriverResponseBody::RootSectionActionDone => "RootSectionActionDone",
+        DriverResponseBody::ObjectStore(_) => "ObjectStore",
     }
 }
 
@@ -1227,6 +1238,152 @@ fn enum_variant_names<T: DeserializeOwned>() -> BTreeSet<&'static str> {
         .iter()
         .copied()
         .collect()
+}
+
+#[test]
+fn every_object_store_request_round_trips() {
+    use dbflux_core::{BucketCreateOptions, BucketEncryption, PresignMethod};
+
+    let bucket = || "reports".to_string();
+    let key = || "2026/q1.csv".to_string();
+    for request in [
+        ObjectStoreRequest::ListBuckets,
+        ObjectStoreRequest::BucketDetails { bucket: bucket() },
+        ObjectStoreRequest::EstimateBucketSize {
+            bucket: bucket(),
+            object_cap: 10,
+        },
+        ObjectStoreRequest::List {
+            bucket: bucket(),
+            prefix: String::new(),
+            continuation_token: None,
+        },
+        ObjectStoreRequest::Head {
+            bucket: bucket(),
+            key: key(),
+        },
+        ObjectStoreRequest::Versions {
+            bucket: bucket(),
+            key: key(),
+        },
+        ObjectStoreRequest::Copy {
+            bucket: bucket(),
+            source_key: key(),
+            target_key: key(),
+        },
+        ObjectStoreRequest::CreateEmpty {
+            bucket: bucket(),
+            key: key(),
+            content_type: None,
+        },
+        ObjectStoreRequest::Delete {
+            bucket: bucket(),
+            key: key(),
+        },
+        ObjectStoreRequest::DeletePrefix {
+            bucket: bucket(),
+            prefix: String::new(),
+        },
+        ObjectStoreRequest::Presign {
+            bucket: bucket(),
+            key: key(),
+            method: PresignMethod::Put,
+            expiry_secs: 60,
+        },
+        ObjectStoreRequest::CreateBucket {
+            bucket: bucket(),
+            options: BucketCreateOptions {
+                region: "us-east-1".to_string(),
+                versioning: true,
+                block_public_access: true,
+                object_lock: false,
+                encryption: BucketEncryption::SseKms { key_id: None },
+            },
+        },
+        ObjectStoreRequest::DeleteBucket { bucket: bucket() },
+    ] {
+        assert_postcard_roundtrip(&request_envelope(DriverRequestBody::ObjectStore(request)));
+    }
+}
+
+#[test]
+fn every_object_store_response_round_trips() {
+    use dbflux_core::{
+        BucketCreateOutcome, BucketDetails, BucketInfo, BucketSizeEstimate, DeletePrefixOutcome,
+        ObjectListingPage, ObjectMetadata, ObjectSummary, ObjectVersionSummary, VersioningStatus,
+    };
+
+    for response in [
+        ObjectStoreResponse::Buckets {
+            buckets: vec![BucketInfo {
+                name: "reports".to_string(),
+                created_at: None,
+            }],
+        },
+        ObjectStoreResponse::BucketDetails {
+            details: BucketDetails {
+                region: "us-east-1".to_string(),
+                versioning: VersioningStatus::Suspended,
+                encryption: None,
+                public_access: None,
+            },
+        },
+        ObjectStoreResponse::SizeEstimate {
+            estimate: BucketSizeEstimate {
+                object_count: 1,
+                total_bytes: 2,
+                truncated: true,
+            },
+        },
+        ObjectStoreResponse::Page {
+            page: ObjectListingPage {
+                objects: vec![ObjectSummary {
+                    key: "a".to_string(),
+                    size_bytes: 1,
+                    storage_class: None,
+                    last_modified: None,
+                }],
+                common_prefixes: vec!["b/".to_string()],
+                next_continuation_token: Some("next".to_string()),
+            },
+        },
+        ObjectStoreResponse::Metadata {
+            metadata: ObjectMetadata {
+                key: "a".to_string(),
+                size_bytes: 1,
+                content_type: None,
+                last_modified: None,
+                etag: None,
+                storage_class: None,
+                encryption: None,
+                version_count: None,
+            },
+        },
+        ObjectStoreResponse::Versions {
+            versions: vec![ObjectVersionSummary {
+                version_id: "v1".to_string(),
+                is_latest: true,
+                size_bytes: 1,
+                last_modified: None,
+            }],
+        },
+        ObjectStoreResponse::Done,
+        ObjectStoreResponse::PrefixDeleted {
+            outcome: DeletePrefixOutcome { deleted_count: 3 },
+        },
+        ObjectStoreResponse::Presigned {
+            url: "https://store.invalid/a".to_string(),
+        },
+        ObjectStoreResponse::BucketCreated {
+            outcome: BucketCreateOutcome {
+                warnings: vec!["no versioning".to_string()],
+            },
+        },
+    ] {
+        assert_postcard_roundtrip(&response_envelope(DriverResponseBody::ObjectStore(
+            response,
+        )));
+    }
 }
 
 #[test]

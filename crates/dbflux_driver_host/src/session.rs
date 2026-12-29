@@ -4,8 +4,8 @@ use dbflux_core::{Connection, DbError, ReadOnlyEnforcement};
 use dbflux_ipc::ProtocolVersion;
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, QueryResultDto, QueryResultSetsDto,
-    protocol_carries_request_row_limit, protocol_carries_result_sets,
-    protocol_carries_root_sections,
+    protocol_carries_object_store, protocol_carries_request_row_limit,
+    protocol_carries_result_sets, protocol_carries_root_sections,
 };
 use dbflux_ipc::{ConnectionCallOptions, call_connection};
 use uuid::Uuid;
@@ -138,6 +138,13 @@ pub(crate) fn dispatch(
             rpc_error(
                 DriverRpcErrorCode::VersionMismatch,
                 "root section requests require driver RPC protocol 1.9 or newer",
+            )
+        }
+
+        DriverRequestBody::ObjectStore(_) if !protocol_carries_object_store(negotiated_version) => {
+            rpc_error(
+                DriverRpcErrorCode::VersionMismatch,
+                "object storage requests require driver RPC protocol 1.11 or newer",
             )
         }
 
@@ -1265,6 +1272,31 @@ mod tests {
                 .is_empty()
         );
         assert!(connection.actions.lock().expect("actions lock").is_empty());
+    }
+
+    #[test]
+    fn a_host_refuses_object_requests_by_version_and_by_capability() {
+        use dbflux_ipc::object_store::ObjectStoreRequest;
+
+        let connection = UnsupportedSemanticPlanConnection::new();
+        for (version, expected) in [
+            (
+                dbflux_ipc::DRIVER_RPC_V1_10,
+                DriverRpcErrorCode::VersionMismatch,
+            ),
+            (DRIVER_RPC_VERSION, DriverRpcErrorCode::UnsupportedMethod),
+        ] {
+            let response = dispatch(
+                &connection,
+                version,
+                DriverRequestBody::ObjectStore(ObjectStoreRequest::ListBuckets),
+            );
+
+            assert!(
+                matches!(&response, DriverResponseBody::Error(error) if error.code == expected),
+                "{response:?}"
+            );
+        }
     }
 
     #[test]
