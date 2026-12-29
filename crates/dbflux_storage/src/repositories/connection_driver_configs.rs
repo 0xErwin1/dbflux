@@ -469,6 +469,15 @@ impl ConnectionDriverConfigDto {
         reason = "legacy; split into helpers before extending"
     )]
     pub fn to_db_config(&self) -> Option<DbConfig> {
+        // Only an external driver sets this kind. Its `config_key` names the
+        // kind it declares, which a built-in driver can share.
+        if let Some(external_kind) = &self.external_kind {
+            return Some(DbConfig::External {
+                kind: str_to_db_kind(external_kind)?,
+                values: serde_json::from_str(self.external_values_json.as_deref()?).ok()?,
+            });
+        }
+
         let kind = str_to_db_kind(&self.config_key)?;
 
         match kind {
@@ -1549,6 +1558,23 @@ mod tests {
             config,
             "every Presto field must survive the DTO round trip"
         );
+    }
+
+    #[test]
+    fn an_external_driver_keeps_its_settings() {
+        let config = DbConfig::External {
+            kind: DbKind::Postgres,
+            values: [
+                ("endpoint".to_string(), "db.example.com:9999".to_string()),
+                ("workspace".to_string(), "analytics".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+
+        let dto = ConnectionDriverConfigDto::from_db_config("profile".to_string(), &config);
+
+        assert_eq!(dto.to_db_config().expect("db config"), config);
     }
 
     #[test]
