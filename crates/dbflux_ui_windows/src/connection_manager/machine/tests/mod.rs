@@ -1,6 +1,7 @@
 //! The connection window against a scripted machine: what it reads, what it
 //! sends, what it shows for each answer, and that nothing is written here.
 
+mod followup;
 mod picks;
 mod review;
 mod stored;
@@ -18,7 +19,8 @@ use dbflux_core::{
 };
 use dbflux_ipc::daemon_socket::{
     ALL_CAPABILITIES, OperatorCapability, OperatorOp, OperatorReply, ProfileSettings,
-    ProfileUpdate, ServedDriver, StoreState, StoredCredential, error_code,
+    ProfileSummary, ProfileUpdate, SecretValue, ServedDriver, StoreState, StoredCredential,
+    error_code,
 };
 use dbflux_machine_link::scripted::{ScriptedMachine, fleet, unscripted};
 use dbflux_storage::bootstrap::StorageRuntime;
@@ -91,6 +93,10 @@ struct Answers {
     settings: Arc<Mutex<OperatorReply>>,
     update: Arc<Mutex<OperatorReply>>,
     tests: Arc<Mutex<Vec<OperatorReply>>>,
+    cancels: Arc<Mutex<Vec<OperatorReply>>>,
+    listed: Arc<Mutex<Vec<ProfileSummary>>>,
+    /// A login that stays waiting for the person.
+    login_waits: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn stored(name: &str) -> StoredCredential {
@@ -163,6 +169,9 @@ fn answers(profile: &ConnectionProfile, stored_names: &[&str]) -> Answers {
         settings: Arc::new(Mutex::new(settings_of(profile, stored_names, None, None))),
         update: Arc::new(Mutex::new(updated())),
         tests: Arc::new(Mutex::new(vec![tested(7)])),
+        cancels: Arc::default(),
+        listed: Arc::default(),
+        login_waits: Arc::default(),
     }
 }
 
@@ -182,10 +191,39 @@ fn scripted(answers: Answers, capabilities: Vec<OperatorCapability>) -> Scripted
                 tests[0].clone()
             }
         }
-        OperatorOp::CancelProfileTest { test_id } => OperatorReply::ProfileTestCancelled {
-            test_id: test_id.clone(),
+        OperatorOp::CancelProfileTest { test_id } => {
+            let mut cancels = answers.cancels.lock().expect("cancels");
+            if cancels.is_empty() {
+                OperatorReply::ProfileTestCancelled {
+                    test_id: test_id.clone(),
+                }
+            } else {
+                cancels.remove(0)
+            }
+        }
+        OperatorOp::ListProfiles => OperatorReply::Profiles {
+            profiles: answers.listed.lock().expect("listed").clone(),
         },
-        OperatorOp::StartSsoLogin { .. } => OperatorReply::SsoLoginSignedIn,
+        OperatorOp::StartSsoLogin { .. } => {
+            if answers
+                .login_waits
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                OperatorReply::SsoLoginStarted {
+                    login_id: "login-1".to_string(),
+                    verification_url: SecretValue::new(
+                        "https://device.sso.us-east-1.amazonaws.com/",
+                    ),
+                    user_code: SecretValue::new("ABCD-EFGH"),
+                    expires_in_seconds: 600,
+                }
+            } else {
+                OperatorReply::SsoLoginSignedIn
+            }
+        }
+        OperatorOp::CancelSsoLogin { auth_profile } => OperatorReply::SsoLoginCancelled {
+            auth_profile: auth_profile.clone(),
+        },
         OperatorOp::StoreStatus => OperatorReply::StoreStatus {
             state: StoreState::Unlocked,
             started_at_epoch_ms: 0,
@@ -202,7 +240,7 @@ struct Rig {
     app_state: Entity<AppStateEntity>,
     keyring: Keyring,
     changed: Rc<RefCell<Vec<String>>>,
-    sign_ins: Rc<RefCell<usize>>,
+    sign_ins: Rc<RefCell<Vec<uuid::Uuid>>>,
     _subscriptions: Vec<gpui::Subscription>,
     _directory: tempfile::TempDir,
 }
@@ -239,7 +277,7 @@ fn rig(cx: &mut TestAppContext, machine: ScriptedMachine) -> Rig {
     });
 
     let changed = Rc::new(RefCell::new(Vec::new()));
-    let sign_ins = Rc::new(RefCell::new(0));
+    let sign_ins: Rc<RefCell<Vec<uuid::Uuid>>> = Rc::default();
     let subscriptions = cx.update(|cx| {
         let sink = changed.clone();
         let count = sign_ins.clone();
@@ -247,8 +285,8 @@ fn rig(cx: &mut TestAppContext, machine: ScriptedMachine) -> Rig {
             cx.subscribe(&app_state, move |_, event: &MachineProfilesChanged, _| {
                 sink.borrow_mut().push(event.machine_id.clone());
             }),
-            cx.subscribe(&app_state, move |_, _: &MachineSignInRequested, _| {
-                *count.borrow_mut() += 1;
+            cx.subscribe(&app_state, move |_, event: &MachineSignInRequested, _| {
+                count.borrow_mut().push(event.profile_id);
             }),
         ]
     });
@@ -689,7 +727,7 @@ fn a_test_that_needs_a_login_signs_in_and_runs_again(cx: &mut TestAppContext) {
     start_test(cx, window);
     test_finished(cx, window);
 
-    assert_eq!(*rig.sign_ins.borrow(), 1);
+    assert_eq!(rig.sign_ins.borrow().len(), 1);
     assert_eq!(
         read(cx, window, |manager| manager.test_status),
         TestStatus::Success

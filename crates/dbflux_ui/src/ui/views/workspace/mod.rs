@@ -3116,8 +3116,7 @@ impl Workspace {
 
         let profile_id = progress.read(cx).profile_id();
         self.app_state.update(cx, |state, cx| {
-            state.dismiss_machine_sign_in(profile_id);
-            state.cancel_running_connect_tasks_for_profile(profile_id);
+            state.dismiss_sign_in_dialog(profile_id);
             cx.emit(AppStateChanged);
         });
 

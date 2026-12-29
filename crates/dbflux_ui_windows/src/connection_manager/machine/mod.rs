@@ -24,9 +24,16 @@ use gpui::{App, Context, Entity, Window};
 
 use super::{ActiveTab, ConnectionManagerWindow, FormFocus, SslCertSlot};
 
-/// Stands in, while the form builds its settings, for a stored setting the
-/// machine does not send, so the driver accepts the empty field.
-const KEPT_SETTING: &str = "dbflux-kept-on-machine";
+/// Stands in, while the form builds its settings, for the stored setting
+/// `name` the machine does not send, so the driver accepts the empty field.
+fn stand_in(name: &str, uri_scheme: &str) -> String {
+    let value = format!("dbflux-kept-on-machine.{name}");
+    if matches!(name, "uri" | "url" | "endpoint") {
+        format!("{uri_scheme}://{value}")
+    } else {
+        value
+    }
+}
 
 impl SslCertSlot {
     /// The file the slot names, as a machine stores it.
@@ -59,6 +66,8 @@ pub(super) struct Machine {
     remote_id: Option<String>,
     /// What the machine answered to the read of the connection.
     loaded: Option<Loaded>,
+    /// Set when a create got no answer: what the machine listed before it.
+    unanswered: Option<HashSet<String>>,
     /// Whether the server tests settings before they are saved.
     can_test: bool,
     test: Option<test_connection::RunningTest>,
@@ -318,30 +327,50 @@ impl ConnectionManagerWindow {
                 .is_some_and(|input| input.read(cx).value().is_empty())
     }
 
+    /// The scheme a stand-in of a stored address takes.
+    fn uri_scheme(&self) -> String {
+        self.form
+            .selected_driver
+            .as_ref()
+            .map(|driver| driver.metadata().uri_scheme.clone())
+            .unwrap_or_default()
+    }
+
     /// Fills the empty fields whose stored value the machine keeps, so the
     /// driver builds settings from them.
     pub(super) fn fill_kept_settings(&self, values: &mut FormValues) {
         let Some(loaded) = self.loaded() else {
             return;
         };
-        let scheme = self
-            .form
-            .selected_driver
-            .as_ref()
-            .map(|driver| driver.metadata().uri_scheme.clone())
-            .unwrap_or_default();
+        let scheme = self.uri_scheme();
         for name in &loaded.stored {
             if let Some(value) = values.get_mut(name)
                 && value.is_empty()
                 && name != "password"
             {
-                *value = if matches!(name.as_str(), "uri" | "url" | "endpoint") {
-                    format!("{scheme}://{KEPT_SETTING}")
-                } else {
-                    KEPT_SETTING.to_string()
-                };
+                *value = stand_in(name, &scheme);
             }
         }
+    }
+
+    /// The stand-ins the settings were built with: those of the inputs left
+    /// empty.
+    pub(super) fn filled_stand_ins(&self, cx: &App) -> Vec<String> {
+        let Some(loaded) = self.loaded() else {
+            return Vec::new();
+        };
+        let scheme = self.uri_scheme();
+        loaded
+            .stored
+            .iter()
+            .filter(|name| {
+                self.form
+                    .driver_inputs
+                    .get(*name)
+                    .is_some_and(|input| input.read(cx).value().is_empty())
+            })
+            .map(|name| stand_in(name, &scheme))
+            .collect()
     }
 }
 
@@ -354,6 +383,7 @@ impl Machine {
             target,
             remote_id,
             loaded: None,
+            unanswered: None,
             can_test,
             test: None,
         }

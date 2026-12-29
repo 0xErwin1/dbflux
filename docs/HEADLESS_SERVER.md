@@ -2712,10 +2712,11 @@ tunnels, proxies and AWS SSO auth profiles of this computer are offered and trav
 the connection, as in a copy; a proxy or auth profile the connection already has on the
 machine is kept.
 
-The window leaves out what a machine does not support: value sources other than a
+The window leaves out what a machine does not support: new value sources other than a
 literal, hooks, the MCP tab, diagnostics, importing, the SSH config host,
 **Test SSH**, **Save as tunnel**, the auth profile's **Login** and **Refresh**,
-external drivers and drivers that open a local file.
+external drivers and drivers that open a local file. A value source the connection
+already has on the machine stays visible and is kept.
 
 ### Unlocking a machine's store
 

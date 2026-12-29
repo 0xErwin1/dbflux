@@ -3870,6 +3870,9 @@ impl ConnectionManagerWindow {
             self.access.ssm_auth_profile_uuids.push(profile.id);
         }
 
+        // Before the creation row, so each row's index names its profile.
+        self.list_machine_auth_profile(&mut auth_items, &mut ssm_items);
+
         auth_items.push(dbflux_components::controls::DropdownItem::with_value(
             dbflux_i18n::t!("connection_manager.new_auth_profile"),
             "__new_auth_profile__",
@@ -3879,8 +3882,6 @@ impl ConnectionManagerWindow {
             dbflux_i18n::t!("connection_manager.new_auth_profile"),
             "__new_auth_profile__",
         ));
-
-        self.list_machine_auth_profile(&mut auth_items, &mut ssm_items);
 
         // If the bound auth-profile UUID is not in the current reflected list,
         // add a "(profile not found)" placeholder entry so the dropdown shows
@@ -4102,6 +4103,10 @@ impl ConnectionManagerWindow {
     }
 
     fn handle_auth_profile_created(&mut self, profile_id: Uuid, cx: &mut Context<Self>) {
+        // Another window's profile is listed, and this form keeps its own.
+        if !self.auth_profile.pending_wizard_auth_profile_selection {
+            return;
+        }
         self.auth_profile.selected_auth_profile_id = Some(profile_id);
 
         if self.access.selected_ssm_auth_profile_id.is_none() {

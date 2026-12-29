@@ -12,9 +12,9 @@ use dbflux_machine_link::{
     ReferenceKind, Refusal, build_form_settings, carried_auth_profile, read_carried_files,
 };
 use dbflux_ui_base::machine_text::refusal_text;
+use dbflux_ui_base::user_error::ErrorKind;
 use gpui::Context;
 
-use super::KEPT_SETTING;
 use crate::connection_manager::{ConnectionManagerWindow, KEYRING_SECRETS_READ_ERROR};
 
 type Keyring = Arc<RwLock<Box<dyn SecretStore>>>;
@@ -34,6 +34,7 @@ pub(super) struct Pending {
     auth: Option<CarriedAuthProfile>,
     kept: KeptOnMachine,
     cleared: Vec<String>,
+    stand_ins: Vec<String>,
     /// The bastion whose recorded key this computer vouches for.
     new_bastion: Option<(String, u16)>,
 }
@@ -49,13 +50,23 @@ fn hop(tunnel: Option<&SshTunnelConfig>) -> Option<(String, u16)> {
     tunnel.map(|tunnel| (tunnel.host.clone(), tunnel.port))
 }
 
-/// Empties every stand-in of a stored setting.
-fn blank_kept_settings(value: &mut serde_json::Value) {
+/// Empties the settings that hold a stand-in of a stored one, and nothing the
+/// person typed.
+fn blank_kept_settings(value: &mut serde_json::Value, stand_ins: &[String]) {
     match value {
-        serde_json::Value::Object(map) => map.values_mut().for_each(blank_kept_settings),
-        serde_json::Value::String(text) if text.contains(KEPT_SETTING) => text.clear(),
+        serde_json::Value::Object(map) => map
+            .values_mut()
+            .for_each(|value| blank_kept_settings(value, stand_ins)),
+        serde_json::Value::String(text) if stand_ins.contains(text) => text.clear(),
         _ => {}
     }
+}
+
+/// Why nothing was sent. `failed` names what broke, for the report; the
+/// form's own checks have none.
+pub(super) struct Unsent {
+    pub lines: Vec<String>,
+    pub failed: Option<ErrorKind>,
 }
 
 impl ConnectionManagerWindow {
@@ -208,6 +219,7 @@ impl ConnectionManagerWindow {
             password,
             ssh_secret,
             cleared: self.cleared_on_machine(saving, cx),
+            stand_ins: self.filled_stand_ins(cx),
             tunnel_ref: tunnel.as_ref().map(|tunnel| tunnel.secret_ref()),
             proxy_ref: proxy.as_ref().map(|proxy| proxy.secret_ref()),
             keyring: state.secret_store(),
@@ -276,11 +288,10 @@ fn form_refusal_lines(refusal: &Refusal) -> Vec<String> {
 }
 
 impl Pending {
-    /// Reads the keyring and the files and builds what is sent. Blocks. The
-    /// error holds the lines the form shows.
-    pub(super) fn resolve(self) -> Result<ProfileUpdate, Vec<String>> {
+    /// Reads the keyring and the files and builds what is sent. Blocks.
+    pub(super) fn resolve(self) -> Result<ProfileUpdate, Unsent> {
         let mut source = self.source;
-        let read = |secret_ref: &Option<String>| -> Result<Option<SecretValue>, Vec<String>> {
+        let read = |secret_ref: &Option<String>| -> Result<Option<SecretValue>, Unsent> {
             let Some(secret_ref) = secret_ref else {
                 return Ok(None);
             };
@@ -295,10 +306,10 @@ impl Pending {
                 Ok(secret) => {
                     Ok(secret.map(|secret| SecretValue::new(secret.expose_secret().to_string())))
                 }
-                Err(error) => Err(vec![
-                    KEYRING_SECRETS_READ_ERROR.to_string(),
-                    error.to_string(),
-                ]),
+                Err(error) => Err(Unsent {
+                    lines: vec![KEYRING_SECRETS_READ_ERROR.to_string(), error.to_string()],
+                    failed: Some(ErrorKind::Storage),
+                }),
             }
         };
 
@@ -323,13 +334,16 @@ impl Pending {
 
         let name = source.profile.name.clone();
         let mut update = build_form_settings(&source, &name, secrets, self.auth, &self.kept)
-            .map_err(|error| match error {
-                FormBuildError::Refused(refusals) => {
-                    refusals.iter().flat_map(form_refusal_lines).collect()
-                }
-                FormBuildError::Build(error) => vec![error.to_string()],
+            .map_err(|error| Unsent {
+                lines: match error {
+                    FormBuildError::Refused(refusals) => {
+                        refusals.iter().flat_map(form_refusal_lines).collect()
+                    }
+                    FormBuildError::Build(error) => vec![error.to_string()],
+                },
+                failed: None,
             })?;
-        blank_kept_settings(&mut update.profile);
+        blank_kept_settings(&mut update.profile, &self.stand_ins);
         update.cleared = self.cleared;
         Ok(update)
     }

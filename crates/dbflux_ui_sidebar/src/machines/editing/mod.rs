@@ -6,9 +6,9 @@ use dbflux_ipc::daemon_socket::{OperatorCapability, ProfileUpdate};
 use dbflux_machine_link::{
     AdminRefusal, UpdateResult, read_profile_op, read_profile_settings, read_update, update_op,
 };
-use dbflux_ui_base::machine_text::refusal_lines;
+use dbflux_ui_base::machine_text::{refusal_lines, report_machine_lines};
 use dbflux_ui_base::toast::{Toast, now_hms};
-use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
+use dbflux_ui_base::user_error::ErrorKind;
 use dbflux_ui_base::{AppStateChanged, MachineProfilesChanged};
 use gpui::{App, Context};
 use uuid::Uuid;
@@ -118,10 +118,8 @@ impl Sidebar {
                     cx.emit(AppStateChanged);
                 }),
                 Err(refusal) => {
-                    let mut lines = refusal_lines(&refusal, &entry.machine_name).into_iter();
-                    let summary = lines.next().unwrap_or_default();
-                    let error = UserFacingError::new(ErrorKind::Network, summary);
-                    report_error(error.with_cause(lines.collect::<Vec<_>>().join(" ")), cx);
+                    let lines = refusal_lines(&refusal, &entry.machine_name);
+                    report_machine_lines(ErrorKind::Network, lines, cx);
                 }
             });
         })

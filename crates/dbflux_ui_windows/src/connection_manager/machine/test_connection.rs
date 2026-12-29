@@ -1,16 +1,18 @@
 //! Test connection, run by the machine, with the result shown as a local one.
 
+use std::time::Duration;
+
 use dbflux_app::machine_links::{SignInAudit, SignInProgress};
 use dbflux_core::{CancelPolicy, CancelToken, ConnectionProfile, PipelineState, TaskKind};
-use dbflux_core::{TaskRequest, TaskTarget, TestConnectionResult};
+use dbflux_core::{TaskId, TaskRequest, TaskTarget, TestConnectionResult};
 use dbflux_driver_remote::sanitize_machine_text;
-use dbflux_ipc::daemon_socket::{OperatorOp, ProfileUpdate};
+use dbflux_ipc::daemon_socket::{OperatorReply, ProfileUpdate};
 use dbflux_machine_link::{AdminRefusal, TestResult, cancel_test_op, read_test, test_op};
 use dbflux_ui_base::machine_text::refusal_lines;
 use dbflux_ui_base::machine_text::{sign_in_failure_text, waiting_for_login};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity, MachineSignInRequested};
 use futures::future::{Either, select};
-use gpui::{AsyncApp, Context, Entity, Window};
+use gpui::{AsyncApp, Context, Entity, Task, Window};
 
 use super::MachineTarget;
 use crate::connection_manager::ConnectionManagerWindow;
@@ -34,8 +36,12 @@ enum Answer {
     Cancelled,
 }
 
+/// How long before a cancel the machine did not take is sent again.
+const CANCEL_RETRY: Duration = Duration::from_millis(500);
+
 struct Test {
     app_state: Entity<AppStateEntity>,
+    task_id: TaskId,
     target: MachineTarget,
     test_id: String,
     stored: bool,
@@ -45,49 +51,71 @@ struct Test {
 }
 
 impl Test {
-    /// Sends the settings once and waits for the answer or for a cancel.
+    /// Sends the settings once and waits for the machine's answer. After a
+    /// cancel it waits until the machine stopped.
     async fn send(&self, settings: ProfileUpdate, cx: &mut AsyncApp) -> Answer {
+        if self.cancel.is_cancelled() {
+            return Answer::Cancelled;
+        }
         let request = self.target.host.request(
             &self.target.machine_id,
             test_op(&self.test_id, self.stored, settings),
         );
-        let cancel = self.cancel.clone();
-        let answered = async move {
-            Answer::Tested(match request.await {
+        let answered = cx.background_executor().spawn(async move {
+            match request.await {
                 Ok(Ok(reply)) => read_test(&reply),
                 Ok(Err(error)) => failed(AdminRefusal::unreachable(error.to_string())),
                 Err(error) => failed(AdminRefusal::unreachable(error.to_string())),
-            })
-        };
-        let cancelled = async move {
-            cancel.cancelled().await;
-            Answer::Cancelled
-        };
+            }
+        });
 
-        let answer = cx
-            .background_executor()
-            .spawn(async move {
-                match select(Box::pin(cancelled), Box::pin(answered)).await {
-                    Either::Left((answer, _)) | Either::Right((answer, _)) => answer,
-                }
-            })
-            .await;
-        if matches!(answer, Answer::Cancelled) {
-            self.send_cancel(cx);
+        match select(answered, Box::pin(self.cancel.cancelled())).await {
+            Either::Left((tested, _)) => Answer::Tested(tested),
+            Either::Right((_, answered)) => {
+                self.stop(answered, cx).await;
+                Answer::Cancelled
+            }
         }
-        answer
     }
 
-    fn send_cancel(&self, cx: &mut AsyncApp) {
-        let operation: OperatorOp = cancel_test_op(&self.test_id);
-        let request = self.target.host.request(&self.target.machine_id, operation);
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(Err(error)) = request.await {
-                    log::warn!("the machine was not told to stop the test: {error}");
+    /// Tells the machine to end the test until it has, by the cancel's reply
+    /// or by the test's own, which a lost link also ends. A cancel that
+    /// arrives before the test is refused, so it is sent again.
+    async fn stop(&self, mut answered: Task<TestResult>, cx: &mut AsyncApp) {
+        // Also when the window was closed, which no one asked the task list.
+        self.app_state.update(cx, |state, cx| {
+            state.cancel_task(self.task_id);
+            cx.emit(AppStateChanged);
+        });
+
+        loop {
+            let request = self
+                .target
+                .host
+                .request(&self.target.machine_id, cancel_test_op(&self.test_id));
+            let reply = cx.background_executor().spawn(request);
+            let pending = match select(answered, reply).await {
+                Either::Left(_) => return,
+                Either::Right((reply, pending)) => {
+                    match reply {
+                        Ok(Ok(OperatorReply::ProfileTestCancelled { .. })) => return,
+                        Ok(Ok(refused)) => log::debug!("the test is not cancelled: {refused:?}"),
+                        Ok(Err(error)) => {
+                            log::warn!("the machine was not told to stop the test: {error}")
+                        }
+                        Err(error) => {
+                            log::warn!("the machine was not told to stop the test: {error}")
+                        }
+                    }
+                    pending
                 }
-            })
-            .detach();
+            };
+            let pause = cx.background_executor().timer(CANCEL_RETRY);
+            answered = match select(pending, pause).await {
+                Either::Left(_) => return,
+                Either::Right((_, pending)) => pending,
+            };
+        }
     }
 
     /// Waits on the machine's login behind the sign-in dialog. `Ok(true)` once
@@ -96,7 +124,8 @@ impl Test {
         let (state_tx, watcher) = dbflux_core::pipeline_state_channel();
         let notices = cx.update(|cx| {
             let notices = self.app_state.read(cx).remote_audit_notices().clone();
-            self.app_state.update(cx, |_, cx| {
+            self.app_state.update(cx, |state, cx| {
+                state.await_form_test_sign_in(self.profile_id, self.task_id);
                 cx.emit(MachineSignInRequested {
                     profile_id: self.profile_id,
                     profile_name: self.profile_name.clone(),
@@ -245,6 +274,7 @@ impl ConnectionManagerWindow {
         let task_id = task.id();
         let test = Test {
             app_state: app_state.clone(),
+            task_id,
             target,
             test_id: uuid::Uuid::new_v4().to_string(),
             stored,
@@ -266,7 +296,7 @@ impl ConnectionManagerWindow {
                 .await;
             let result = match resolved {
                 Ok(settings) => test.run(settings, cx).await,
-                Err(lines) => Some(Err(lines.join("\n"))),
+                Err(unsent) => Some(Err(unsent.lines.join("\n"))),
             };
 
             cx.update(|cx| {

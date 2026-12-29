@@ -301,4 +301,18 @@ fn a_rename_shows_the_machines_durability_warning(cx: &mut TestAppContext) {
                 == 1
         })
     });
+    window.update(|_, cx| {
+        let host = cx
+            .global::<dbflux_ui_base::toast::ToastGlobal>()
+            .host
+            .read(cx);
+        assert_eq!(
+            host.last_toast_title().as_deref(),
+            Some("it may not survive a crash")
+        );
+        assert_eq!(
+            host.last_toast_kind(),
+            Some(dbflux_ui_base::toast::ToastKind::Warning)
+        );
+    });
 }

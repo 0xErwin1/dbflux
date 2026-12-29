@@ -6,6 +6,9 @@ use dbflux_app::machine_links::SignInFailure;
 use dbflux_core::PipelineState;
 use dbflux_driver_remote::sanitize_machine_text;
 use dbflux_machine_link::{AdminRefusal, ReferenceKind, Refusal};
+use gpui::App;
+
+use crate::user_error::{ErrorKind, UserFacingError, report_error};
 
 /// The provider the sign-in dialog names. A machine's login is AWS SSO, and
 /// its reply names only the auth profile.
@@ -194,4 +197,13 @@ pub fn refusal_lines(refusal: &AdminRefusal, machine: &str) -> Vec<String> {
             vec![dbflux_i18n::t!("machines.admin.refused.other_title")]
         }
     }
+}
+
+/// Reports what went wrong with a machine: the first line says what happened,
+/// the others are its cause.
+pub fn report_machine_lines(kind: ErrorKind, lines: Vec<String>, cx: &mut App) {
+    let mut lines = lines.into_iter();
+    let summary = lines.next().unwrap_or_default();
+    let cause = lines.collect::<Vec<_>>().join(" ");
+    report_error(UserFacingError::new(kind, summary).with_cause(cause), cx);
 }

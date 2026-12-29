@@ -4,7 +4,7 @@ use dbflux_app::machine_links::RemoteProfileEntry;
 use dbflux_ipc::daemon_socket::OperatorOp;
 use dbflux_machine_link::{AdminRefusal, read_drivers};
 use dbflux_ui_base::MachineSignInRequested;
-use dbflux_ui_base::machine_text::refusal_lines;
+use dbflux_ui_base::machine_text::{refusal_lines, report_machine_lines};
 use dbflux_ui_windows::connection_manager::{
     MachineConnection, MachineTarget, machine_drivers, read_machine_connection,
 };
@@ -40,25 +40,32 @@ fn open_machine_window(
     build: impl FnOnce(&mut Window, &mut Context<ConnectionManagerWindow>) -> ConnectionManagerWindow
     + 'static,
 ) {
+    let title = options
+        .titlebar
+        .as_ref()
+        .and_then(|titlebar| titlebar.title.clone())
+        .unwrap_or_default();
     let opened = cx.open_window(options, move |window, cx| {
         dbflux_ui_base::ui_automation::install(window, cx);
         let manager = cx.new(|cx| build(window, cx));
         cx.new(|cx| Root::new(manager, window, cx))
     });
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         if let Err(error) = opened.await {
-            log::warn!("Failed to open the connection window: {error:?}");
+            report_error_async(
+                UserFacingError::new(
+                    ErrorKind::User,
+                    dbflux_i18n::t!(
+                        "document.delimited.error.open_failed",
+                        name = title.as_ref()
+                    ),
+                )
+                .with_cause(format!("{error}")),
+                cx,
+            );
         }
     })
     .detach();
-}
-
-/// Reports why a connection window of a machine could not open.
-fn report_machine_lines(lines: Vec<String>, cx: &mut App) {
-    let mut lines = lines.into_iter();
-    let summary = lines.next().unwrap_or_default();
-    let error = UserFacingError::new(ErrorKind::Network, summary);
-    report_error(error.with_cause(lines.collect::<Vec<_>>().join(" ")), cx);
 }
 
 impl Workspace {
@@ -97,7 +104,7 @@ impl Workspace {
                         )
                     });
                 }
-                Err(lines) => report_machine_lines(lines, cx),
+                Err(lines) => report_machine_lines(ErrorKind::Network, lines, cx),
             });
         })
         .detach();
@@ -114,12 +121,21 @@ impl Workspace {
         let Ok(host) = app_state.read(cx).machines_host() else {
             return;
         };
-        let Some(machine_name) = host.machines().ok().and_then(|machines| {
-            machines
-                .iter()
-                .find(|machine| machine.id() == machine_id)
-                .map(|machine| machine.display_name().to_string())
-        }) else {
+        let machines = match host.machines() {
+            Ok(machines) => machines,
+            Err(error) => {
+                report_error(
+                    UserFacingError::new(ErrorKind::Storage, error.to_string()),
+                    cx,
+                );
+                return;
+            }
+        };
+        let Some(machine_name) = machines
+            .iter()
+            .find(|machine| machine.id() == machine_id)
+            .map(|machine| machine.display_name().to_string())
+        else {
             return;
         };
         let request = host.request(&machine_id, OperatorOp::ListDrivers);
@@ -150,7 +166,8 @@ impl Workspace {
                     });
                 }
                 Err(refusal) => {
-                    report_machine_lines(refusal_lines(&refusal, &target.machine_name), cx);
+                    let lines = refusal_lines(&refusal, &target.machine_name);
+                    report_machine_lines(ErrorKind::Network, lines, cx);
                 }
             });
         })
