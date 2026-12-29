@@ -293,6 +293,8 @@ Content is raw bytes on the driver socket and base64 where the messages are JSON
 
 **Writing.** `WriteBegin` announces the size. Chunks arrive in order and wait in a temporary file on the serving side; nothing reaches the store before `WriteCommit`, which hands the whole file to `upload_object`. Send `WriteCommit` again while the answer is `Committing`. A commit under way cannot be given up.
 
+**One write per key.** While the store is being written, `WriteBegin` and `WriteCommit` for the same bucket and key are refused, saying that an earlier write is still finishing, and so are `Copy` from or to it, `CreateEmpty`, `Delete` and a `DeletePrefix` that covers it. A commit whose answer is lost may have stored the object.
+
 **Cleanup.** A failed step ends the transfer. So do `EndTransfer`, closing the session, losing the connection, stopping the server and 10 minutes without a request. An ended write stores nothing and its temporary file is removed.
 
 **Limits.** An object written, or copied for reading, is at most 5 GiB, what one S3 `PutObject` accepts. A session may have 8 transfers and 5 GiB of temporary files under way, and the server 64 and 10 GiB. A ranged read holds no file and has no size limit.

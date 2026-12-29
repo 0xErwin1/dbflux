@@ -1,0 +1,361 @@
+//! The transfer rules that need a step no request can reach, or a recorder of
+//! their own.
+
+#![allow(clippy::result_large_err)]
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use dbflux_core::{
+    BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketInfo, BucketSizeEstimate,
+    Connection, DbError, DbKind, DeletePrefixOutcome, DriverMetadata, ObjectListingPage,
+    ObjectMetadata, ObjectStoreConnection, ObjectVersionSummary, PresignMethod, QueryHandle,
+    QueryRequest, QueryResult, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect,
+};
+use uuid::Uuid;
+
+use super::{Handled, ObjectTransfers, TransferEnd, TransferLimits, TransferRecorder};
+use crate::object_store::{Content, ObjectStoreRequest as Request, ObjectStoreResponse};
+
+const OBJECT: &[u8] = b"0123456789abcdef";
+
+#[derive(Default)]
+struct Store {
+    uploads: Mutex<usize>,
+}
+
+fn not_here<T>() -> Result<T, DbError> {
+    Err(DbError::NotSupported("not in this fake".to_string()))
+}
+
+impl Connection for Store {
+    fn metadata(&self) -> &DriverMetadata {
+        unreachable!("no transfer asks for metadata")
+    }
+    fn ping(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), DbError> {
+        Ok(())
+    }
+    fn execute(&self, _request: &QueryRequest) -> Result<QueryResult, DbError> {
+        not_here()
+    }
+    fn cancel(&self, _handle: &QueryHandle) -> Result<(), DbError> {
+        not_here()
+    }
+    fn schema(&self) -> Result<SchemaSnapshot, DbError> {
+        not_here()
+    }
+    fn kind(&self) -> DbKind {
+        DbKind::S3
+    }
+    fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+        SchemaLoadingStrategy::SingleDatabase
+    }
+    fn dialect(&self) -> &dyn SqlDialect {
+        &dbflux_core::DefaultSqlDialect
+    }
+    fn object_store_api(&self) -> Option<&dyn ObjectStoreConnection> {
+        Some(self)
+    }
+}
+
+impl ObjectStoreConnection for Store {
+    fn list_buckets(&self) -> Result<Vec<BucketInfo>, DbError> {
+        not_here()
+    }
+    fn list_objects(
+        &self,
+        _bucket: &str,
+        _prefix: &str,
+        _token: Option<&str>,
+    ) -> Result<ObjectListingPage, DbError> {
+        not_here()
+    }
+    fn head_object(&self, _bucket: &str, key: &str) -> Result<ObjectMetadata, DbError> {
+        Ok(ObjectMetadata {
+            key: key.to_string(),
+            size_bytes: OBJECT.len() as u64,
+            content_type: None,
+            last_modified: None,
+            etag: Some("1".to_string()),
+            storage_class: None,
+            encryption: None,
+            version_count: None,
+        })
+    }
+    fn get_object(&self, _bucket: &str, _key: &str) -> Result<Vec<u8>, DbError> {
+        Ok(OBJECT.to_vec())
+    }
+    fn supports_range_reads(&self) -> bool {
+        true
+    }
+    fn get_object_range(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, DbError> {
+        Ok(OBJECT[range.start as usize..range.end as usize].to_vec())
+    }
+    fn download_object(&self, _bucket: &str, _key: &str, _dest: &Path) -> Result<u64, DbError> {
+        not_here()
+    }
+    fn put_object(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _bytes: Vec<u8>,
+        _content_type: Option<&str>,
+    ) -> Result<(), DbError> {
+        not_here()
+    }
+    fn upload_object(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _source_path: &Path,
+        _content_type: Option<&str>,
+    ) -> Result<(), DbError> {
+        *self.uploads.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Ok(())
+    }
+    fn delete_object(&self, _bucket: &str, _key: &str) -> Result<(), DbError> {
+        not_here()
+    }
+    fn delete_prefix(&self, _bucket: &str, _prefix: &str) -> Result<DeletePrefixOutcome, DbError> {
+        not_here()
+    }
+    fn copy_object(&self, _bucket: &str, _source: &str, _target: &str) -> Result<(), DbError> {
+        not_here()
+    }
+    fn presign(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _method: PresignMethod,
+        _expiry: Duration,
+    ) -> Result<String, DbError> {
+        not_here()
+    }
+    fn get_bucket_details(&self, _bucket: &str) -> Result<BucketDetails, DbError> {
+        not_here()
+    }
+    fn estimate_bucket_size(
+        &self,
+        _bucket: &str,
+        _object_cap: u64,
+    ) -> Result<BucketSizeEstimate, DbError> {
+        not_here()
+    }
+    fn list_object_versions(
+        &self,
+        _bucket: &str,
+        _key: &str,
+    ) -> Result<Vec<ObjectVersionSummary>, DbError> {
+        not_here()
+    }
+    fn create_bucket(
+        &self,
+        _bucket: &str,
+        _options: BucketCreateOptions,
+    ) -> Result<BucketCreateOutcome, DbError> {
+        not_here()
+    }
+    fn delete_bucket(&self, _bucket: &str) -> Result<(), DbError> {
+        not_here()
+    }
+}
+
+struct Fixture {
+    store: Arc<Store>,
+    connection: Arc<dyn Connection>,
+    transfers: Arc<ObjectTransfers>,
+    directory: std::path::PathBuf,
+    /// Each record, with the temporary files that existed when it was made.
+    records: Arc<Mutex<Vec<(TransferEnd, usize)>>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.transfers.close_all();
+        if let Err(error) = std::fs::remove_dir(&self.directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("the test directory stayed: {error}");
+        }
+    }
+}
+
+fn files(directory: &Path) -> usize {
+    std::fs::read_dir(directory).map_or(0, |entries| entries.count())
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let store = Arc::new(Store::default());
+        let directory =
+            std::env::temp_dir().join(format!("dbflux-transfer-test-{}", Uuid::new_v4()));
+        Self {
+            connection: store.clone(),
+            store,
+            transfers: ObjectTransfers::new(directory.clone(), TransferLimits::default()),
+            directory,
+            records: Arc::default(),
+        }
+    }
+
+    /// A recorder that keeps what it is told and answers `notice`.
+    fn recorder(&self, notice: Option<&str>) -> TransferRecorder {
+        let records = Arc::clone(&self.records);
+        let directory = self.directory.clone();
+        let notice = notice.map(str::to_string);
+        Box::new(move |end| {
+            records
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((end, files(&directory)));
+            notice
+        })
+    }
+
+    fn records(&self) -> Vec<(TransferEnd, usize)> {
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn ask(
+        &self,
+        request: Request,
+        notice: Option<&str>,
+    ) -> Result<Handled, super::TransferFailure> {
+        self.transfers
+            .handle("session", &self.connection, request, self.recorder(notice))
+    }
+
+    fn begin_write(&self, notice: Option<&str>) -> Uuid {
+        let request = Request::WriteBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            content_type: None,
+            size: 3,
+        };
+        match self.ask(request, notice).expect("begin").response {
+            ObjectStoreResponse::WriteStarted { transfer_id } => transfer_id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn chunk(&self, transfer_id: Uuid, offset: u64) -> Result<Handled, super::TransferFailure> {
+        self.ask(
+            Request::WriteChunk {
+                transfer_id,
+                offset,
+                data: Content(b"abc".to_vec()),
+            },
+            None,
+        )
+    }
+}
+
+/// A commit that looked its transfer up before the transfer was ended must not
+/// upload: its record already says the write failed.
+#[test]
+fn a_commit_of_a_transfer_that_ended_meanwhile_uploads_nothing() {
+    for end in ["given up", "session closed"] {
+        let fixture = Fixture::new();
+        let id = fixture.begin_write(None);
+        fixture.chunk(id, 0).expect("chunk");
+        let held = fixture.transfers.transfer("session", id).expect("held");
+
+        if end == "given up" {
+            fixture
+                .ask(Request::EndTransfer { transfer_id: id }, None)
+                .expect("ended");
+        } else {
+            fixture.transfers.close_owner("session");
+        }
+        let committed = fixture.transfers.start_commit(id, &held);
+        std::thread::sleep(Duration::from_millis(100));
+
+        assert!(committed.is_err(), "{end}");
+        assert_eq!(*fixture.store.uploads.lock().expect("uploads"), 0, "{end}");
+    }
+}
+
+/// The audit database is on the disk the temporary file fills.
+#[test]
+fn a_failed_transfer_frees_its_file_before_recording_and_keeps_the_notice() {
+    let fixture = Fixture::new();
+    let id = fixture.begin_write(Some("not recorded"));
+
+    let failure = fixture.chunk(id, 1).err().expect("the chunk is refused");
+
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1, 0, "the file was still there");
+    assert_eq!(failure.notice.as_deref(), Some("not recorded"));
+}
+
+#[test]
+fn the_row_of_ranged_reads_names_the_objects_size_and_is_retried() {
+    let fixture = Fixture::new();
+    let read = |range, notice| {
+        fixture
+            .ask(
+                Request::ReadBegin {
+                    bucket: "b".to_string(),
+                    key: "k".to_string(),
+                    range: Some(range),
+                },
+                notice,
+            )
+            .expect("read")
+    };
+
+    let first = read((0, 3), Some("not written"));
+    read((3, 9), None);
+    read((9, 12), None);
+
+    assert_eq!(first.notice.as_deref(), Some("not written"));
+    let sizes: Vec<u64> = fixture.records().iter().map(|(end, _)| end.size).collect();
+    assert_eq!(sizes, [16, 16], "one retry, then recorded");
+}
+
+/// A second process on the same data directory, and a restart.
+#[test]
+fn only_the_files_no_process_holds_are_removed_at_start() {
+    let fixture = Fixture::new();
+    fixture.begin_write(None);
+    let abandoned = fixture.directory.join("transfer-left-over");
+    std::fs::write(&abandoned, b"old").expect("a file of a process that stopped");
+
+    let second = ObjectTransfers::new(fixture.directory.clone(), TransferLimits::default());
+
+    assert!(!abandoned.exists(), "the left over file stayed");
+    assert_eq!(files(&fixture.directory), 1, "the live file was removed");
+    drop(second);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_transfer_directory_open_to_others_is_closed_before_use() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(&fixture.directory).expect("directory");
+    std::fs::set_permissions(&fixture.directory, std::fs::Permissions::from_mode(0o755))
+        .expect("open it to others");
+
+    fixture.begin_write(None);
+
+    let mode = std::fs::metadata(&fixture.directory)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+}

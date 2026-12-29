@@ -69,6 +69,10 @@ impl ObjectStoreConnection for IpcConnection {
         }
     }
 
+    fn supports_content_writes(&self) -> bool {
+        self.carries_object_content()
+    }
+
     fn supports_range_reads(&self) -> bool {
         self.range_reads
     }

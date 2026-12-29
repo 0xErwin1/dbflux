@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::spool::SpoolFile;
 use super::{
-    Handled, Job, ObjectTransfers, RangedRead, Subject, Transfer, Work, lock, not_running,
-    size_text, store_of,
+    Handled, Job, ObjectTransfers, RangedRead, Running, Subject, Transfer, TransferFailure, Work,
+    lock, not_running, size_text, store_of,
 };
 use crate::object_store::{Content, ObjectStoreResponse};
 
@@ -28,6 +28,16 @@ pub(super) struct Copied {
     file: Arc<SpoolFile>,
     size: u64,
     start: u64,
+}
+
+impl Copied {
+    pub(super) fn running(&self) -> bool {
+        self.job.running()
+    }
+
+    pub(super) fn remove_file(&self) {
+        self.file.remove();
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -72,6 +82,7 @@ impl ObjectTransfers {
             return self.begin_copy(connection, subject, &version, start);
         }
 
+        subject.object_size = range.map(|_| version.size_bytes);
         let record_once = range.map(|_| RangedRead {
             owner: subject.owner.clone(),
             bucket: subject.bucket.clone(),
@@ -117,14 +128,21 @@ impl ObjectTransfers {
         }))
     }
 
-    /// Records a read that reached its end.
+    /// Records a read that reached its end. The one row of an object's ranges
+    /// is tried again by the next range when it could not be written.
     fn record_read(&self, subject: &Subject, once: Option<RangedRead>) -> Option<String> {
-        if let Some(read) = once
-            && !lock(&self.state).recorded.insert(read)
+        if let Some(read) = &once
+            && !lock(&self.state).recorded.insert(read.clone())
         {
             return None;
         }
-        subject.record(None)
+        let notice = subject.record(None);
+        if notice.is_some()
+            && let Some(read) = &once
+        {
+            lock(&self.state).recorded.remove(read);
+        }
+        notice
     }
 
     /// Copies the object to a temporary file on a thread of its own: it may
@@ -158,16 +176,27 @@ impl ObjectTransfers {
         let id = self.admit(Transfer::new(subject, object_size, Work::Copy(copied)))?;
 
         let connection = Arc::clone(connection);
+        let running = Running {
+            transfers: Arc::clone(self),
+            id,
+            job,
+            unrecorded: None,
+            lost: "the driver stopped while it was copying the object",
+        };
         std::thread::spawn(move || {
             let outcome = store_of(connection.as_ref())
                 .and_then(|store| store.download_object(&bucket, &key, file.path()));
-            job.finish(outcome.and_then(|written| {
-                if written == object_size {
-                    Ok(None)
-                } else {
-                    Err(object_changed_while_read())
-                }
-            }));
+            drop(file);
+            running.finish(
+                outcome.and_then(|written| {
+                    if written == object_size {
+                        Ok(())
+                    } else {
+                        Err(object_changed_while_read())
+                    }
+                }),
+                None,
+            );
         });
 
         Ok(Handled::of(ObjectStoreResponse::Preparing {
@@ -181,7 +210,7 @@ impl ObjectTransfers {
         owner: &str,
         id: Uuid,
         offset: u64,
-    ) -> Result<Handled, DbError> {
+    ) -> Result<Handled, TransferFailure> {
         let transfer = self.transfer(owner, id)?;
         let size = transfer.subject.size;
         if offset >= size {
@@ -207,14 +236,17 @@ impl ObjectTransfers {
                         size,
                     }));
                 }
-                Some(outcome) => outcome.and_then(|_| copied.chunk(offset, length)),
+                Some(outcome) => outcome.and_then(|()| copied.chunk(offset, length)),
             },
-            Work::Write(_) => return Err(not_running()),
+            Work::Write(_) => return Err(not_running().into()),
         };
         let data = Content(data.map_err(|error| self.fail(id, error))?);
 
         let mut notice = None;
         if offset + length == size && self.remove(id).is_some() {
+            if let Work::Copy(copied) = &transfer.work {
+                copied.remove_file();
+            }
             let once = match &transfer.work {
                 Work::Ranged(ranged) => ranged.record_once.clone(),
                 _ => None,

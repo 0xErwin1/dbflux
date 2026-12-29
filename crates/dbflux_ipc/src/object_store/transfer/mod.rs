@@ -16,7 +16,7 @@ mod write;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,23 @@ impl Handled {
     }
 }
 
+/// Why a content request failed, with what the recorder of a transfer that
+/// ended there asked to be told.
+#[derive(Debug)]
+pub struct TransferFailure {
+    pub error: DbError,
+    pub notice: Option<String>,
+}
+
+impl From<DbError> for TransferFailure {
+    fn from(error: DbError) -> Self {
+        Self {
+            error,
+            notice: None,
+        }
+    }
+}
+
 /// The transfers of one serving process.
 pub struct ObjectTransfers {
     directory: PathBuf,
@@ -133,6 +150,9 @@ struct Subject {
     key: String,
     /// The bytes to move.
     size: u64,
+    /// The size its record names, when that is not what moves: the object's,
+    /// for the one record of the ranges read from it.
+    object_size: Option<u64>,
     direction: TransferDirection,
     recorder: Mutex<Option<TransferRecorder>>,
 }
@@ -144,7 +164,7 @@ impl Subject {
             direction: self.direction,
             bucket: self.bucket.clone(),
             key: self.key.clone(),
-            size: self.size,
+            size: self.object_size.unwrap_or(self.size),
             error,
         })
     }
@@ -155,6 +175,10 @@ struct Transfer {
     /// The bytes of temporary file it holds.
     spooled: Arc<AtomicU64>,
     touched: Mutex<Instant>,
+    /// Ended while the store call on its thread was still running. It keeps
+    /// its place, its reservation and its key until that call returns, and no
+    /// request reaches it.
+    abandoned: AtomicBool,
     work: Work,
 }
 
@@ -170,6 +194,7 @@ impl Transfer {
             subject: Arc::new(subject),
             spooled: Arc::new(AtomicU64::new(spooled)),
             touched: Mutex::new(Instant::now()),
+            abandoned: AtomicBool::new(false),
             work,
         })
     }
@@ -178,38 +203,61 @@ impl Transfer {
     fn committing(&self) -> bool {
         matches!(&self.work, Work::Write(write) if write.committing())
     }
+
+    /// Whether a thread of this transfer is in a store call.
+    fn busy(&self) -> bool {
+        self.committing() || matches!(&self.work, Work::Copy(copy) if copy.running())
+    }
+
+    fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Records the end of a transfer that did not finish. The temporary file
+    /// goes first: the audit database is on the disk it fills.
+    fn finish(&self, error: String) -> Option<String> {
+        if !self.busy() {
+            match &self.work {
+                Work::Write(write) => write.remove_file(),
+                Work::Copy(copy) => copy.remove_file(),
+                Work::Ranged(_) => {}
+            }
+        }
+        self.subject.record(Some(error))
+    }
 }
 
 /// The outcome of the one store call a transfer makes on a thread of its own.
 #[derive(Default)]
 struct Job {
-    outcome: Mutex<Option<Result<Option<String>, DbError>>>,
+    outcome: Mutex<Option<Result<(), DbError>>>,
+    notice: Mutex<Option<String>>,
     finished: Condvar,
 }
 
 impl Job {
-    fn finish(&self, outcome: Result<Option<String>, DbError>) {
-        *lock(&self.outcome) = Some(outcome);
-        self.finished.notify_all();
-    }
-
     fn running(&self) -> bool {
         lock(&self.outcome).is_none()
+    }
+
+    /// What the record of the call asked to be told.
+    fn notice(&self) -> Option<String> {
+        lock(&self.notice).clone()
     }
 
     /// `None` while the call has not answered within `wait`. A failure is
     /// handed out once; the transfer it ends is removed with it.
     #[allow(clippy::result_large_err)]
-    fn wait(&self, wait: Duration) -> Option<Result<Option<String>, DbError>> {
+    fn wait(&self, wait: Duration) -> Option<Result<(), DbError>> {
         let (mut outcome, _) = self
             .finished
             .wait_timeout_while(lock(&self.outcome), wait, |outcome| outcome.is_none())
             .unwrap_or_else(PoisonError::into_inner);
 
         match outcome.take()? {
-            Ok(notice) => {
-                *outcome = Some(Ok(notice.clone()));
-                Some(Ok(notice))
+            Ok(()) => {
+                *outcome = Some(Ok(()));
+                Some(Ok(()))
             }
             Err(error) => {
                 *outcome = Some(Err(not_running()));
@@ -219,8 +267,68 @@ impl Job {
     }
 }
 
+/// The thread of one store call. Dropped without [`Running::finish`], because
+/// the driver panicked, it still ends the job, or the client would ask for
+/// ever and the key would stay taken.
+struct Running {
+    transfers: Arc<ObjectTransfers>,
+    id: Uuid,
+    job: Arc<Job>,
+    /// The subject of a write until its record is made.
+    unrecorded: Option<Arc<Subject>>,
+    lost: &'static str,
+}
+
+impl Running {
+    #[allow(clippy::result_large_err)]
+    fn finish(self, outcome: Result<(), DbError>, notice: Option<String>) {
+        *lock(&self.job.notice) = notice;
+        *lock(&self.job.outcome) = Some(outcome);
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Before the job ends, so whoever waits for it finds the row written.
+        if let Some(subject) = self.unrecorded.take() {
+            subject.record(Some(self.lost.to_string()));
+        }
+        {
+            let mut outcome = lock(&self.job.outcome);
+            if outcome.is_none() {
+                *outcome = Some(Err(DbError::query_failed(self.lost)));
+            }
+        }
+        self.job.finished.notify_all();
+        self.transfers.release(self.id);
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn still_finishing(bucket: &str, key: &str) -> DbError {
+    DbError::query_failed(format!(
+        "an earlier write of s3://{bucket}/{key} is still finishing on the server; try again when \
+         it has ended"
+    ))
+}
+
+impl State {
+    /// The key of `bucket` that `matches` and that the store is being written
+    /// to. The bucket and key alone name it: two profiles may reach one bucket
+    /// through other addresses and credentials.
+    fn written_key(&self, bucket: &str, matches: impl Fn(&str) -> bool) -> Option<&str> {
+        self.transfers
+            .values()
+            .find(|transfer| {
+                transfer.subject.bucket == bucket
+                    && matches(&transfer.subject.key)
+                    && transfer.committing()
+            })
+            .map(|transfer| transfer.subject.key.as_str())
+    }
 }
 
 fn not_running() -> DbError {
@@ -263,6 +371,52 @@ impl ObjectTransfers {
         &self.directory
     }
 
+    /// Refuses an object request that would replace, move or remove a key
+    /// while an earlier write of it is still under way: that write would end
+    /// after it and undo it.
+    #[allow(clippy::result_large_err)]
+    pub fn refuse_while_writing(&self, request: &ObjectStoreRequest) -> Result<(), DbError> {
+        use ObjectStoreRequest as Request;
+
+        let state = lock(&self.state);
+        let refuse = |bucket: &str, matches: &dyn Fn(&str) -> bool| match state
+            .written_key(bucket, matches)
+        {
+            Some(key) => Err(still_finishing(bucket, key)),
+            None => Ok(()),
+        };
+
+        match request {
+            Request::Copy {
+                bucket,
+                source_key,
+                target_key,
+            } => refuse(bucket, &|key| key == source_key || key == target_key),
+            Request::CreateEmpty { bucket, key, .. } | Request::Delete { bucket, key } => {
+                refuse(bucket, &|written| written == key)
+            }
+            Request::DeletePrefix { bucket, prefix } => {
+                refuse(bucket, &|key| key.starts_with(prefix.as_str()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Ends a write whose profile no longer allows it, before it is committed.
+    /// `None` when there is no such write left to stop.
+    pub fn refuse_commit(&self, owner: &str, id: Uuid, reason: &str) -> Option<TransferFailure> {
+        let transfer = self
+            .take(|held, transfer| {
+                held == id && transfer.subject.owner == owner && !transfer.committing()
+            })
+            .pop()?;
+
+        Some(TransferFailure {
+            notice: transfer.finish(reason.to_string()),
+            error: DbError::query_failed(reason.to_string()),
+        })
+    }
+
     /// Serves one content request of `owner` against its `connection`.
     /// `recorder` is kept by a request that begins a transfer and records how
     /// it ended; a request refused here records nothing. Blocking.
@@ -272,21 +426,21 @@ impl ObjectTransfers {
         connection: &Arc<dyn Connection>,
         request: ObjectStoreRequest,
         recorder: TransferRecorder,
-    ) -> Result<Handled, DbError> {
+    ) -> Result<Handled, TransferFailure> {
         use ObjectStoreRequest as Request;
 
-        match request {
-            Request::RangeReads => Ok(Handled::of(ObjectStoreResponse::RangeReads {
+        Ok(match request {
+            Request::RangeReads => Handled::of(ObjectStoreResponse::RangeReads {
                 supported: store_of(connection.as_ref())?.supports_range_reads(),
-            })),
+            }),
             Request::ReadBegin { bucket, key, range } => {
                 let subject = self.subject(owner, bucket, key, TransferDirection::Read, recorder);
-                self.begin_read(connection, subject, range)
+                self.begin_read(connection, subject, range)?
             }
             Request::ReadChunk {
                 transfer_id,
                 offset,
-            } => self.read_chunk(owner, transfer_id, offset),
+            } => self.read_chunk(owner, transfer_id, offset)?,
             Request::WriteBegin {
                 bucket,
                 key,
@@ -296,19 +450,22 @@ impl ObjectTransfers {
                 let mut subject =
                     self.subject(owner, bucket, key, TransferDirection::Write, recorder);
                 subject.size = size;
-                self.begin_write(connection, subject, content_type)
+                self.begin_write(connection, subject, content_type)?
             }
             Request::WriteChunk {
                 transfer_id,
                 offset,
                 data,
-            } => self.write_chunk(owner, transfer_id, offset, &data.0),
-            Request::WriteCommit { transfer_id } => self.commit(owner, transfer_id),
-            Request::EndTransfer { transfer_id } => Ok(self.end(owner, transfer_id)),
-            _ => Err(DbError::NotSupported(
-                "this request moves no object content".to_string(),
-            )),
-        }
+            } => self.write_chunk(owner, transfer_id, offset, &data.0)?,
+            Request::WriteCommit { transfer_id } => self.commit(owner, transfer_id)?,
+            Request::EndTransfer { transfer_id } => self.end(owner, transfer_id),
+            _ => {
+                return Err(DbError::NotSupported(
+                    "this request moves no object content".to_string(),
+                )
+                .into());
+            }
+        })
     }
 
     fn subject(
@@ -324,6 +481,7 @@ impl ObjectTransfers {
             bucket,
             key,
             size: 0,
+            object_size: None,
             direction,
             recorder: Mutex::new(Some(recorder)),
         }
@@ -393,7 +551,7 @@ impl ObjectTransfers {
         let transfer = state
             .transfers
             .get(&id)
-            .filter(|transfer| transfer.subject.owner == owner)
+            .filter(|transfer| transfer.subject.owner == owner && !transfer.abandoned())
             .ok_or_else(not_running)?;
         *lock(&transfer.touched) = Instant::now();
         Ok(Arc::clone(transfer))
@@ -404,80 +562,104 @@ impl ObjectTransfers {
     }
 
     /// Ends the transfer `id` with `error`, which its record and the caller
-    /// get.
-    fn fail(&self, id: Uuid, error: DbError) -> DbError {
-        if let Some(transfer) = self.remove(id) {
-            transfer.subject.record(Some(error.to_string()));
-        }
-        error
+    /// get. A write the store already has goes on and records its own end.
+    fn fail(&self, id: Uuid, error: DbError) -> TransferFailure {
+        let notice = self
+            .take(|held, transfer| held == id && !transfer.committing())
+            .pop()
+            .and_then(|transfer| transfer.finish(error.to_string()));
+        TransferFailure { error, notice }
     }
 
     /// A client gives a transfer up. A commit under way goes on: the store may
     /// already hold the object.
     fn end(&self, owner: &str, id: Uuid) -> Handled {
-        let mut notice = None;
-        if let Ok(transfer) = self.transfer(owner, id)
-            && !transfer.committing()
-            && let Some(transfer) = self.remove(id)
-        {
-            notice = transfer.subject.record(Some(
-                "the transfer was given up before it finished".to_string(),
-            ));
-        }
+        let notice = self
+            .take(|held, transfer| {
+                held == id && transfer.subject.owner == owner && !transfer.committing()
+            })
+            .pop()
+            .and_then(|transfer| {
+                transfer.finish("the transfer was given up before it finished".to_string())
+            });
         Handled {
             response: ObjectStoreResponse::Done,
             notice,
         }
     }
 
-    fn take(&self, matching: impl Fn(&Transfer) -> bool) -> Vec<Arc<Transfer>> {
+    /// Ends every transfer `matching` picks and returns them. One whose thread
+    /// is in a store call stays, abandoned, until that call returns.
+    fn take(&self, matching: impl Fn(Uuid, &Transfer) -> bool) -> Vec<Arc<Transfer>> {
         let mut state = lock(&self.state);
         let ids: Vec<Uuid> = state
             .transfers
             .iter()
-            .filter(|(_, transfer)| matching(transfer))
+            .filter(|(id, transfer)| !transfer.abandoned() && matching(**id, transfer))
             .map(|(id, _)| *id)
             .collect();
         ids.iter()
-            .filter_map(|id| state.transfers.remove(id))
+            .filter_map(|id| {
+                let transfer = Arc::clone(state.transfers.get(id)?);
+                if transfer.busy() {
+                    transfer.abandoned.store(true, Ordering::SeqCst);
+                } else {
+                    state.transfers.remove(id);
+                }
+                Some(transfer)
+            })
             .collect()
+    }
+
+    /// Frees the place of an abandoned transfer whose store call returned.
+    fn release(&self, id: Uuid) {
+        let mut state = lock(&self.state);
+        if state
+            .transfers
+            .get(&id)
+            .is_some_and(|transfer| transfer.abandoned())
+        {
+            state.transfers.remove(&id);
+        }
     }
 
     /// Ends the transfers of `owner`, whose session is over. A commit under
     /// way goes on and records its own outcome. Blocking.
     pub fn close_owner(&self, owner: &str) {
-        let ended = self.take(|transfer| transfer.subject.owner == owner);
+        let ended = self.take(|_, transfer| transfer.subject.owner == owner);
         lock(&self.state)
             .recorded
             .retain(|read| read.owner != owner);
         for transfer in ended.iter().filter(|transfer| !transfer.committing()) {
-            transfer.subject.record(Some(
-                "the session ended before the transfer finished".to_string(),
-            ));
+            transfer.finish("the session ended before the transfer finished".to_string());
         }
     }
 
     /// Ends every transfer, for a process that is stopping. Blocking.
     pub fn close_all(&self) {
-        for transfer in self.take(|_| true) {
+        let ended: Vec<Arc<Transfer>> = lock(&self.state)
+            .transfers
+            .drain()
+            .map(|(_, transfer)| transfer)
+            .collect();
+        for transfer in ended {
             let error = if transfer.committing() {
                 "the server stopped before the store answered: the object may or may not have \
                  been written"
             } else {
                 "the server stopped before the transfer finished"
             };
-            transfer.subject.record(Some(error.to_string()));
+            transfer.finish(error.to_string());
         }
     }
 
     fn expire(&self) {
         let idle = self.limits.idle_timeout;
-        let ended = self
-            .take(|transfer| !transfer.committing() && lock(&transfer.touched).elapsed() >= idle);
+        let ended = self.take(|_, transfer| {
+            !transfer.committing() && lock(&transfer.touched).elapsed() >= idle
+        });
         for transfer in ended {
-            transfer.subject.record(Some(
-                "the transfer went too long without a request".to_string(),
-            ));
+            transfer.finish("the transfer went too long without a request".to_string());
         }
     }
 
@@ -501,3 +683,6 @@ impl ObjectTransfers {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

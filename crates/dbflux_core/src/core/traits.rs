@@ -1095,8 +1095,8 @@ pub struct BucketCreateOutcome {
 /// The failure of a read whose object was replaced while it was being read.
 pub fn object_changed_while_read() -> DbError {
     DbError::query_failed(
-        "The object changed while it was being read, so what was read was discarded. Read it \
-         again.",
+        "The object changed while it was being read, so the read stopped before the end. Read \
+         it again.",
     )
 }
 
@@ -1187,6 +1187,13 @@ pub trait ObjectStoreConnection: Send + Sync {
         }
 
         Ok(bytes)
+    }
+
+    /// Whether this store can write an object's content. A store reached
+    /// through a peer that carries no content answers false, so a write is
+    /// refused before any of it is collected.
+    fn supports_content_writes(&self) -> bool {
+        true
     }
 
     /// Whether `get_object_range` fetches only the requested bytes.

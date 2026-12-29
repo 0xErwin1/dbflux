@@ -7,13 +7,14 @@ use std::path::Path;
 
 use dbflux_core::DbError;
 use dbflux_ipc::CONTENT_CHUNK_BYTES;
+use dbflux_ipc::driver_protocol::DriverRequestBody;
 use dbflux_ipc::object_store::{
     Content, ObjectStoreRequest as Request, ObjectStoreResponse as Response,
 };
 use uuid::Uuid;
 
 use super::unexpected;
-use crate::connection::IpcConnection;
+use crate::connection::{IpcConnection, object_store_answer};
 
 /// The most bytes reserved for a read before any of it arrives.
 const MAX_RESERVED_BYTES: u64 = 64 * 1024 * 1024;
@@ -215,9 +216,21 @@ impl IpcConnection {
         self.send_chunks(transfer_id, size, source, from)
             .map_err(|error| self.give_up(Some(transfer_id), error))?;
 
-        // A commit that was sent is never given up: the object may be stored.
+        self.commit(transfer_id)
+    }
+
+    /// Commits, asking again while the store has not answered. A commit that
+    /// was sent is never given up, and one whose answer never arrives may have
+    /// stored the object.
+    fn commit(&self, transfer_id: Uuid) -> Result<(), DbError> {
         loop {
-            match self.object_store_call(Request::WriteCommit { transfer_id })? {
+            let request = DriverRequestBody::ObjectStore(Request::WriteCommit { transfer_id });
+            let answer = self.kv_call(request).map_err(|error| {
+                DbError::query_failed(format!(
+                    "{error}. The object may have been stored; check it before writing it again."
+                ))
+            })?;
+            match object_store_answer(answer)? {
                 Response::Done => return Ok(()),
                 Response::Committing => {}
                 _ => return Err(unexpected()),

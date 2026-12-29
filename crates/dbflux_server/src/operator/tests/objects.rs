@@ -28,6 +28,8 @@ pub(super) struct Bucket {
     replacement: Mutex<Option<(usize, Vec<u8>)>>,
     pub(super) no_ranges: AtomicBool,
     pub(super) refuse_upload: AtomicBool,
+    pub(super) panic_in_transfer: AtomicBool,
+    pub(super) no_writes: AtomicBool,
     upload_gate: Mutex<Option<Receiver<()>>>,
 }
 
@@ -75,6 +77,10 @@ impl Bucket {
 }
 
 impl ObjectStoreConnection for FakeConnection {
+    fn supports_content_writes(&self) -> bool {
+        !self.database.bucket.no_writes.load(Ordering::SeqCst)
+    }
+
     fn supports_range_reads(&self) -> bool {
         !self.database.bucket.no_ranges.load(Ordering::SeqCst)
     }
@@ -141,6 +147,12 @@ impl ObjectStoreConnection for FakeConnection {
         dest: &std::path::Path,
     ) -> Result<u64, DbError> {
         self.database.record("download_object");
+        let panics = self
+            .database
+            .bucket
+            .panic_in_transfer
+            .load(Ordering::SeqCst);
+        assert!(!panics, "the driver panics");
         let bytes = self.database.bucket.read(key).unwrap_or_default();
         self.database.bucket.count_read(key);
         std::fs::write(dest, &bytes).map_err(|error| DbError::query_failed(error.to_string()))?;
@@ -166,6 +178,12 @@ impl ObjectStoreConnection for FakeConnection {
         _content_type: Option<&str>,
     ) -> Result<(), DbError> {
         self.database.record("upload_object");
+        let panics = self
+            .database
+            .bucket
+            .panic_in_transfer
+            .load(Ordering::SeqCst);
+        assert!(!panics, "the driver panics");
         let gate = self
             .database
             .bucket

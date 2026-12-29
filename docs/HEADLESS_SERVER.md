@@ -1800,8 +1800,17 @@ An object written, or copied for reading, is at most 5 GiB, the largest a local 
 takes too; a larger one is refused before anything is sent. A connection may have 8
 transfers and 5 GiB of temporary files under way, and the server 64 and 10 GiB. A
 transfer that fails, is given up, loses its link or goes 10 minutes without a request
-stores nothing and its file is removed; so is every file when the server stops or
-starts. A commit already under way runs to its end.
+stores nothing and its file is removed; so is every file when the server stops, and
+when it starts every file no running server holds. A profile that became read-only,
+or whose environment now refuses writes, stores nothing at the commit either.
+
+A commit already under way runs to its end. Until then the server refuses another
+write of that bucket and key, and a copy, rename or deletion of it, so that the older
+write cannot end after a newer change and undo it. The server matches on bucket and
+key alone, so it holds across sessions, profiles and credentials, and also refuses the
+same names on an unrelated endpoint while the write lasts. It does not cover writes
+made by anything other than this server, deleting the bucket, or a server restarted
+while the store is still receiving an upload.
 
 ### Granular schema calls
 

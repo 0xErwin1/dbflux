@@ -20,6 +20,8 @@ use crate::connection::IpcConnection;
 use crate::transport::{DriverWire, RpcClient, RpcError, WireAnswer};
 
 const TRANSFER: Uuid = Uuid::from_u128(7);
+/// An answer that never arrives.
+const LOST: &str = "lost";
 
 #[derive(Default)]
 struct Machine {
@@ -39,6 +41,9 @@ impl DriverWire for Machine {
                 held(&self.asked).push(asked);
                 match held(&self.answers).pop_front() {
                     Some(Ok(answer)) => DriverResponseBody::ObjectStore(answer),
+                    Some(Err(LOST)) => {
+                        return Err(RpcError::Io(std::io::Error::other("the link dropped")));
+                    }
                     Some(Err(message)) => DriverResponseBody::Error(DriverRpcError {
                         code: DriverRpcErrorCode::Driver,
                         message: message.to_string(),
@@ -322,5 +327,30 @@ fn the_store_behind_the_session_says_whether_it_reads_ranges() {
 
         let store = connection.object_store_api().expect("store");
         assert_eq!(store.supports_range_reads(), supported);
+    }
+}
+
+#[test]
+fn a_commit_whose_answer_is_lost_says_the_object_may_have_been_stored() {
+    for (answers, unknown) in [
+        (vec![Err(LOST)], true),
+        (vec![Ok(Response::Committing), Err(LOST)], true),
+        (vec![Err("the store refused")], false),
+    ] {
+        let mut script = vec![write_started(), Ok(Response::Done)];
+        script.extend(answers);
+        let (_machine, connection) = connection(script);
+        let store = connection.object_store_api().expect("store");
+
+        let failure = store
+            .put_object("b", "k", b"body".to_vec(), None)
+            .expect_err("fails")
+            .to_string();
+
+        assert_eq!(
+            failure.contains("may have been stored"),
+            unknown,
+            "{failure}"
+        );
     }
 }

@@ -108,6 +108,8 @@ enum Ready {
         connection: Arc<dyn Connection>,
         request: ObjectStoreRequest,
         session_id: String,
+        /// Why the profile no longer allows the commit this request asks.
+        refused: Option<String>,
     },
     Call {
         connection: Arc<dyn Connection>,
@@ -475,6 +477,12 @@ impl OperatorServer {
         } else {
             ReadOnlyEnforcement::None
         };
+        let refused = match &body {
+            DriverRequestBody::ObjectStore(ObjectStoreRequest::WriteCommit { .. }) => {
+                self.write_refusal(profile).await
+            }
+            _ => None,
+        };
         let ready = gated.and_then(|connection| match (rated.shape, body) {
             (
                 ResultShape::Statement { with_handle },
@@ -496,6 +504,7 @@ impl OperatorServer {
                     connection,
                     request,
                     session_id: session_id.to_string(),
+                    refused,
                 })
             }
             (shape, body) => Ok(Ready::Call {
@@ -530,10 +539,11 @@ impl OperatorServer {
                 connection,
                 request,
                 session_id,
+                refused,
             }) => {
                 let row = transfer::TransferRow::new(identity.uid, &profile, &audit, confirmation);
                 let (outcome, notice) = self
-                    .run_transfer(&session, session_id, connection, request, row)
+                    .run_transfer(&session, session_id, connection, request, row, refused)
                     .await;
                 transfer_notice = notice;
                 outcome
@@ -714,6 +724,12 @@ impl OperatorServer {
                 shape,
                 read_only,
             } => {
+                if let DriverRequestBody::ObjectStore(request) = &body
+                    && let Err(error) = self.transfers.refuse_while_writing(request)
+                {
+                    let body = call::db_error_response(&error);
+                    return Ok(Answer { body, page: None });
+                }
                 let body = tokio::task::spawn_blocking(move || {
                     call::call(connection.as_ref(), body, read_only)
                 })

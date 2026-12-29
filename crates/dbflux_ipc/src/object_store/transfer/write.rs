@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use super::spool::SpoolFile;
 use super::{
-    Handled, Job, ObjectTransfers, Subject, Transfer, Work, lock, not_running, size_text, store_of,
+    Handled, Job, ObjectTransfers, Running, Subject, Transfer, TransferFailure, Work, lock,
+    not_running, size_text, still_finishing, store_of,
 };
 use crate::object_store::ObjectStoreResponse;
 
@@ -25,6 +26,10 @@ pub(super) struct Write {
 impl Write {
     pub(super) fn committing(&self) -> bool {
         lock(&self.commit).as_ref().is_some_and(|job| job.running())
+    }
+
+    pub(super) fn remove_file(&self) {
+        self.file.remove();
     }
 
     #[allow(clippy::result_large_err)]
@@ -57,7 +62,17 @@ impl ObjectTransfers {
         subject: Subject,
         content_type: Option<String>,
     ) -> Result<Handled, DbError> {
-        store_of(connection.as_ref())?;
+        if !store_of(connection.as_ref())?.supports_content_writes() {
+            return Err(DbError::NotSupported(
+                "this connection's driver cannot write object content".to_string(),
+            ));
+        }
+        if lock(&self.state)
+            .written_key(&subject.bucket, |key| key == subject.key)
+            .is_some()
+        {
+            return Err(still_finishing(&subject.bucket, &subject.key));
+        }
         let size = subject.size;
         if size > self.limits.max_object_bytes {
             return Err(DbError::query_failed(format!(
@@ -86,10 +101,10 @@ impl ObjectTransfers {
         id: Uuid,
         offset: u64,
         data: &[u8],
-    ) -> Result<Handled, DbError> {
+    ) -> Result<Handled, TransferFailure> {
         let transfer = self.transfer(owner, id)?;
         let Work::Write(write) = &transfer.work else {
-            return Err(not_running());
+            return Err(not_running().into());
         };
         if data.len() as u64 > self.limits.chunk_bytes {
             let error = DbError::query_failed("a chunk is larger than one request carries");
@@ -104,68 +119,101 @@ impl ObjectTransfers {
 
     /// Starts the upload once, on a thread of its own, and waits a while for
     /// it. The thread records the outcome, whether or not anyone asks again.
-    pub(super) fn commit(&self, owner: &str, id: Uuid) -> Result<Handled, DbError> {
+    pub(super) fn commit(
+        self: &Arc<Self>,
+        owner: &str,
+        id: Uuid,
+    ) -> Result<Handled, TransferFailure> {
         let transfer = self.transfer(owner, id)?;
-        let Work::Write(write) = &transfer.work else {
-            return Err(not_running());
-        };
-        let job = {
-            let mut commit = lock(&write.commit);
-            match &*commit {
-                Some(job) => Arc::clone(job),
-                None => {
-                    if lock(&write.written).1 != transfer.subject.size {
-                        drop(commit);
-                        return Err(self.fail(
-                            id,
-                            DbError::query_failed(
-                                "not all of the content arrived, so nothing was written",
-                            ),
-                        ));
-                    }
-                    let job = Arc::new(Job::default());
-                    *commit = Some(Arc::clone(&job));
-                    upload(&transfer, write, Arc::clone(&job));
-                    job
-                }
-            }
-        };
+        let job = self.start_commit(id, &transfer)?;
 
         match job.wait(self.limits.commit_wait) {
             None => Ok(Handled::of(ObjectStoreResponse::Committing)),
             Some(outcome) => {
                 self.remove(id);
-                Ok(Handled {
-                    notice: outcome?,
-                    response: ObjectStoreResponse::Done,
-                })
+                match outcome {
+                    Ok(()) => Ok(Handled {
+                        response: ObjectStoreResponse::Done,
+                        notice: job.notice(),
+                    }),
+                    Err(error) => Err(TransferFailure {
+                        error,
+                        notice: job.notice(),
+                    }),
+                }
             }
         }
     }
-}
 
-#[allow(clippy::result_large_err)]
-fn upload(transfer: &Transfer, write: &Write, job: Arc<Job>) {
-    let subject = Arc::clone(&transfer.subject);
-    let spooled = Arc::clone(&transfer.spooled);
-    let connection = Arc::clone(&write.connection);
-    let content_type = write.content_type.clone();
-    let file = Arc::clone(&write.file);
+    /// The upload of `transfer`, started if it was not yet. The state stays
+    /// locked from the check that the transfer and its key are free to the
+    /// start, so nothing ends it or commits the same key in between.
+    pub(super) fn start_commit(
+        self: &Arc<Self>,
+        id: Uuid,
+        transfer: &Transfer,
+    ) -> Result<Arc<Job>, TransferFailure> {
+        let Work::Write(write) = &transfer.work else {
+            return Err(not_running().into());
+        };
+        let refusal = {
+            let state = lock(&self.state);
+            if !state.transfers.contains_key(&id) || transfer.abandoned() {
+                return Err(not_running().into());
+            }
+            if let Some(job) = lock(&write.commit).as_ref() {
+                return Ok(Arc::clone(job));
+            }
+            let subject = &transfer.subject;
+            if lock(&write.written).1 != subject.size {
+                DbError::query_failed("not all of the content arrived, so nothing was written")
+            } else if state
+                .written_key(&subject.bucket, |key| key == subject.key)
+                .is_some()
+            {
+                still_finishing(&subject.bucket, &subject.key)
+            } else {
+                let job = Arc::new(Job::default());
+                *lock(&write.commit) = Some(Arc::clone(&job));
+                self.upload(id, transfer, write, Arc::clone(&job));
+                return Ok(job);
+            }
+        };
 
-    std::thread::spawn(move || {
-        let outcome = store_of(connection.as_ref()).and_then(|store| {
-            store.upload_object(
-                &subject.bucket,
-                &subject.key,
-                file.path(),
-                content_type.as_deref(),
-            )
+        Err(self.fail(id, refusal))
+    }
+
+    fn upload(self: &Arc<Self>, id: Uuid, transfer: &Transfer, write: &Write, job: Arc<Job>) {
+        let subject = Arc::clone(&transfer.subject);
+        let spooled = Arc::clone(&transfer.spooled);
+        let connection = Arc::clone(&write.connection);
+        let content_type = write.content_type.clone();
+        let file = Arc::clone(&write.file);
+        let mut running = Running {
+            transfers: Arc::clone(self),
+            id,
+            job,
+            unrecorded: Some(Arc::clone(&subject)),
+            lost: "the driver stopped while it was writing the object: it may or may not have \
+                   been stored",
+        };
+
+        std::thread::spawn(move || {
+            let outcome = store_of(connection.as_ref()).and_then(|store| {
+                store.upload_object(
+                    &subject.bucket,
+                    &subject.key,
+                    file.path(),
+                    content_type.as_deref(),
+                )
+            });
+            file.remove();
+            spooled.store(0, Ordering::SeqCst);
+            // A session that ended meanwhile no longer holds the connection.
+            drop(connection);
+            running.unrecorded = None;
+            let notice = subject.record(outcome.as_ref().err().map(ToString::to_string));
+            running.finish(outcome, notice);
         });
-        file.remove();
-        spooled.store(0, Ordering::SeqCst);
-        // A session that ended meanwhile no longer holds the connection.
-        drop(connection);
-        let notice = subject.record(outcome.as_ref().err().map(ToString::to_string));
-        job.finish(outcome.map(|()| notice));
-    });
+    }
 }

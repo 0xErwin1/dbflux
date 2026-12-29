@@ -70,6 +70,24 @@ impl Default for SqlServices {
     }
 }
 
+/// What an answer to an object storage request says.
+#[allow(clippy::result_large_err)]
+pub(crate) fn object_store_answer(
+    answer: DriverResponseBody,
+) -> Result<ObjectStoreResponse, DbError> {
+    match answer {
+        DriverResponseBody::ObjectStore(response) => Ok(response),
+        DriverResponseBody::Error(error) => Err(match error.code {
+            DriverRpcErrorCode::UnsupportedMethod => DbError::NotSupported(error.message),
+            DriverRpcErrorCode::Timeout => DbError::Timeout,
+            _ => DbError::query_failed(error.message),
+        }),
+        _ => Err(DbError::query_failed(
+            "Unexpected response to an object storage request",
+        )),
+    }
+}
+
 impl IpcConnection {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -165,21 +183,11 @@ impl IpcConnection {
         &self,
         request: ObjectStoreRequest,
     ) -> Result<ObjectStoreResponse, DbError> {
-        match self.kv_call(DriverRequestBody::ObjectStore(request))? {
-            DriverResponseBody::ObjectStore(response) => Ok(response),
-            DriverResponseBody::Error(error) => Err(match error.code {
-                DriverRpcErrorCode::UnsupportedMethod => DbError::NotSupported(error.message),
-                DriverRpcErrorCode::Timeout => DbError::Timeout,
-                _ => DbError::query_failed(error.message),
-            }),
-            _ => Err(DbError::query_failed(
-                "Unexpected response to an object storage request",
-            )),
-        }
+        object_store_answer(self.kv_call(DriverRequestBody::ObjectStore(request))?)
     }
 
     #[allow(clippy::result_large_err)]
-    fn kv_call(&self, body: DriverRequestBody) -> Result<DriverResponseBody, DbError> {
+    pub(crate) fn kv_call(&self, body: DriverRequestBody) -> Result<DriverResponseBody, DbError> {
         self.client
             .kv_call(self.session_id, body)
             .map_err(DbError::from)
@@ -1689,6 +1697,7 @@ mod tests {
             .expect("a v1.11 object store driver exposes it");
         let path = std::path::Path::new("/tmp/not-sent");
 
+        assert!(!store.supports_content_writes());
         for refused in [
             store.download_object("b", "k", path).map(drop),
             store.upload_object("b", "k", path, None),

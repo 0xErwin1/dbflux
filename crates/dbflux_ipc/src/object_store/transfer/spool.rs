@@ -10,6 +10,10 @@ const PREFIX: &str = "transfer-";
 
 pub(super) struct SpoolFile {
     path: PathBuf,
+    /// Held while the transfer lives, so another process that starts on this
+    /// directory knows the file is not left over.
+    #[cfg(unix)]
+    _held: File,
 }
 
 impl SpoolFile {
@@ -25,8 +29,23 @@ impl SpoolFile {
             options.open(&path)
         });
 
-        match created {
-            Ok(file) => Ok((Self { path }, file)),
+        let opened = created.and_then(|file| {
+            #[cfg(unix)]
+            let spool = {
+                let held = file.try_clone()?;
+                held.try_lock()?;
+                Self {
+                    path: path.clone(),
+                    _held: held,
+                }
+            };
+            #[cfg(not(unix))]
+            let spool = Self { path: path.clone() };
+            Ok((spool, file))
+        });
+
+        match opened {
+            Ok(opened) => Ok(opened),
             Err(error) => Err(DbError::query_failed(format!(
                 "the server could not create a temporary file for the transfer: {error}"
             ))),
@@ -58,13 +77,19 @@ fn make_private(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Removes what a process that stopped without cleaning left in `directory`.
+/// Removes what a process that stopped without cleaning left in `directory`:
+/// the files no process holds locked. Only a Unix server keeps a directory
+/// across processes; elsewhere nothing is removed.
 pub(super) fn remove_left_over(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(PREFIX) {
+        if cfg!(unix)
+            && entry.file_name().to_string_lossy().starts_with(PREFIX)
+            && let Ok(file) = File::open(entry.path())
+            && file.try_lock().is_ok()
+        {
             remove(&entry.path());
         }
     }

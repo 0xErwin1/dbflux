@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use dbflux_core::observability::types::EventOutcome;
-use dbflux_core::{Connection, ConnectionProfile};
+use dbflux_core::{Connection, ConnectionProfile, ExecutionClassification};
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::driver_protocol::DriverResponseBody;
 use dbflux_ipc::{
@@ -71,11 +71,18 @@ impl OperatorServer {
         connection: Arc<dyn Connection>,
         request: ObjectStoreRequest,
         row: TransferRow,
+        refused: Option<String>,
     ) -> (Result<Answer, ChannelError>, Option<String>) {
         let recorder = self.transfer_recorder(Arc::clone(session), row);
         let transfers = Arc::clone(&self.transfers);
 
         let handled = tokio::task::spawn_blocking(move || {
+            if let (ObjectStoreRequest::WriteCommit { transfer_id }, Some(reason)) =
+                (&request, &refused)
+                && let Some(failure) = transfers.refuse_commit(&owner, *transfer_id, reason)
+            {
+                return Err(Box::new(failure));
+            }
             transfers
                 .handle(&owner, &connection, request, recorder)
                 .map_err(Box::new)
@@ -87,13 +94,28 @@ impl OperatorServer {
                 DriverResponseBody::ObjectStore(handled.response),
                 handled.notice,
             ),
-            Ok(Err(error)) => (db_error_response(&error), None),
+            Ok(Err(failure)) => (db_error_response(&failure.error), failure.notice),
             Err(error) => {
                 let failure = ChannelError::new(error_code::INTERNAL, error.to_string());
                 return (Err(failure), None);
             }
         };
         (Ok(Answer { body, page: None }), notice)
+    }
+
+    /// Why a write that began may no longer be stored: the profile became
+    /// read-only, or its environment refuses writes. A typed confirmation was
+    /// already given where the write began and is not asked again.
+    pub(super) async fn write_refusal(&self, profile: &ConnectionProfile) -> Option<String> {
+        let write = ExecutionClassification::Write;
+        let environment = self
+            .state
+            .environment_decision(&profile.id.to_string(), write)
+            .await;
+        self.profile_requirement(profile, write, &environment, None)
+            .await
+            .err()
+            .map(|refusal| refusal.message)
     }
 
     /// The row of the transfer that begins with this request. It keeps the

@@ -85,10 +85,17 @@ pub(crate) fn serve(
                 transfers.handle(&session_id.to_string(), conn, request, Box::new(|_| None));
             match handled {
                 Ok(handled) => DriverResponseBody::ObjectStore(handled.response),
-                Err(error) => db_error_to_response(error),
+                Err(failure) => db_error_to_response(failure.error),
             }
         }
-        body => dispatch(conn.as_ref(), negotiated_version, body),
+        body => {
+            if let DriverRequestBody::ObjectStore(request) = &body
+                && let Err(error) = transfers.refuse_while_writing(request)
+            {
+                return db_error_to_response(error);
+            }
+            dispatch(conn.as_ref(), negotiated_version, body)
+        }
     }
 }
 

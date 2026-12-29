@@ -435,6 +435,8 @@ El contenido son bytes crudos en el socket del driver y base64 donde los mensaje
 
 **Escritura.** `WriteBegin` anuncia el tamaño. Los fragmentos llegan en orden y esperan en un archivo temporal del lado que sirve; nada llega al almacén antes de `WriteCommit`, que entrega el archivo entero a `upload_object`. Envía `WriteCommit` de nuevo mientras la respuesta sea `Committing`. Un commit en curso no se puede abandonar.
 
+**Una escritura por clave.** Mientras se escribe en el almacén, `WriteBegin` y `WriteCommit` para el mismo bucket y clave se rechazan, indicando que una escritura anterior todavía está terminando, y también `Copy` desde o hacia ella, `CreateEmpty`, `Delete` y un `DeletePrefix` que la incluya. Un commit cuya respuesta se pierde puede haber almacenado el objeto.
+
 **Limpieza.** Un paso fallido termina la transferencia. También `EndTransfer`, cerrar la sesión, perder la conexión, detener el servidor y 10 minutos sin solicitudes. Una escritura terminada así no almacena nada y su archivo temporal se borra.
 
 **Límites.** Un objeto que se escribe, o que se copia para leerlo, ocupa como máximo 5 GiB, lo que acepta un `PutObject` de S3. Una sesión puede tener 8 transferencias y 5 GiB de archivos temporales en curso, y el servidor 64 y 10 GiB. Una lectura por rangos no guarda ningún archivo y no tiene límite de tamaño.
