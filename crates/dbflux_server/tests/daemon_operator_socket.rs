@@ -541,6 +541,19 @@ fn an_operator_uid_that_is_an_agent_uid_refuses_the_daemon_start() {
 }
 
 #[test]
+fn a_daemon_without_agents_serves_the_operator_and_refuses_every_agent() {
+    let mut daemon = DaemonProcess::start_with(&[], current_uid(), |_| {}, &[], "");
+    daemon.wait_until_ready();
+    daemon.wait_for_operator_socket();
+
+    let (_client, hello) = OperatorClient::connect(&daemon.operator_socket_path());
+    assert_eq!(hello["type"], "hello", "{hello}");
+
+    daemon.refuse_once();
+    assert_eq!(daemon.wait_for_refusals(1).len(), 1);
+}
+
+#[test]
 fn a_hello_negotiates_the_protocol_and_answers_a_nonce_and_capabilities() {
     let daemon = start_operator(|_| {}, "");
     let (_client, hello) = OperatorClient::connect(&daemon.operator_socket_path());

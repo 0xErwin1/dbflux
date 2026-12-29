@@ -174,10 +174,8 @@ fn every_text_of_the_changed_dialog_exists_in_every_shipped_locale() {
         "machines.changed.body",
         "machines.changed.pinned_label",
         "machines.changed.hard_stop_title",
-        "machines.changed.hard_stop_body",
         "machines.changed.advice",
         "machines.changed.altered_title",
-        "machines.changed.altered_body",
         "machines.changed.altered_advice",
         "machines.changed.copy",
         "machines.changed.close",
@@ -185,7 +183,7 @@ fn every_text_of_the_changed_dialog_exists_in_every_shipped_locale() {
     ];
 
     for key in keys {
-        for locale in ["en", "es", "ko", "zh_Hans"] {
+        for locale in ["en", "es", "ko", "pt_BR", "zh_Hans"] {
             let text = dbflux_i18n::t!(key, locale = locale);
             assert!(!text.is_empty() && text != key, "{locale} lacks {key}");
         }

@@ -13,6 +13,7 @@ All notable changes to DBFlux will be documented in this file.
 - A connection that reaches its database through AWS SSM can be copied to a linked machine and connects from there, for you and for agents, with the machine's AWS SSO session. The server needs the `aws` CLI and `session-manager-plugin`
 * **AWS tools on an installed server** — The `dbflux-server` Nix package now brings `aws` and `session-manager-plugin`; other installs add both themselves, and the setup script says when one is missing. Stopping or restarting the service now lets an open SSM tunnel close its session at AWS. See `docs/HEADLESS_SERVER.md`.
 - The headless server can unlock its secret store at start from a passphrase file you provide: declare `auto_unlock = "credential-file"`, and `store init --from-credential` creates the store from the same file. See `docs/HEADLESS_SERVER.md`
+- **NixOS module for the headless server** — `services.dbflux-server`, exported by the flake as `nixosModules.default`, creates the users, sockets, `daemon.toml` and SSH forced commands, and can unlock the store from a passphrase file. See `docs/HEADLESS_SERVER.md`
 * **Contact by email** — Security reports can go to `security@dbflux.dev` without a GitHub account, privacy questions to `privacy@dbflux.dev`, and anything else to `hello@dbflux.dev`, linked from the website footer
 
 ### Changed
@@ -20,6 +21,7 @@ All notable changes to DBFlux will be documented in this file.
 * **Shorter remove and unlink dialogs for linked machines** — **Remove from machine…** and **Unlink machine…** now use the delete-connection dialog, adding only what the server makes necessary
 * **Less text for linked machines** — The block under a machine in the sidebar keeps the actions, the reason of a failure, the retry countdown and what a locked store holds up, without repeating the state. Only a relaxed machine carries an egress mark, and the connection chip tooltip is one line naming the machine
 * **Shorter unlock dialog for linked machines** — Unlocking a machine now uses the password prompt of SSH tunnels, with the machine's name, the attempts left and the retry wait
+* **Shorter link and changed-key dialogs for linked machines** — Linking a machine keeps the fingerprint command, the fingerprint DBFlux saw, the field for the server's own and one warning. A changed host key or an altered pin still stops the link and warns about a compromise, with less text
 * **New SQL connections start with TLS on** — The connection form now selects `prefer` (PostgreSQL, Redshift), `preferred` (MySQL, MariaDB) or `on` (SQL Server) instead of the unencrypted mode. Saved, imported and URI connections keep the mode they had. A SQL Server without encryption refuses `on`; choose `off` for it. Editing a Redshift connection also keeps its saved SSL mode, which went back to `disable`
 
 ### Fixed

@@ -93,8 +93,9 @@ toast holds its timer, which resumes when the pointer leaves.
 Error toasts do not follow **Toast timeout**. They stay until you dismiss them
 unless **Error toast timeout** sets a delay, which also closes those with
 buttons such as **Copy**; one with a progress bar stays. Most
-errors stay in the audit log or in the notifications center; one that is in
-neither cannot be read again once its toast closes.
+errors stay in the audit log or in the notifications center, which keeps the
+latest 200 of the session and shows only the summary and the first line of the
+cause; one that is in neither cannot be read again once its toast closes.
 
 Toasts stack in the top-right corner of the document area. At most four are
 shown at once; older ones fold into an *N more* entry that expands them or

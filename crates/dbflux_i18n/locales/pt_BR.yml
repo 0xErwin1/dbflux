@@ -4779,6 +4779,42 @@ machines:
       done_body_none: "A conexão e seus segredos armazenados foram excluídos. A remoção está no log de auditoria da máquina."
       durability_title: "Removida, mas pode não sobreviver a uma falha"
       durability_body: "%{machine} aplicou a remoção, mas não conseguiu sincronizar o diretório do cofre com o disco. Verifique o disco da máquina."
+  link:
+    title: "Vincular uma máquina"
+    step_machine: "Máquina"
+    step_host_key: "Chave de host"
+    name: "Nome"
+    port: "Porta"
+    host: "Host"
+    user: "Usuário"
+    identity: "Arquivo de identidade (opcional)"
+    socket: "Socket do operador no servidor"
+    cancel: "Cancelar"
+    read_key: "Ler a chave de host"
+  host_key:
+    title: "Chave de host de %{host}"
+    console_label: "No console do servidor"
+    copy_command: "Copiar comando"
+    presented: "Apresentada por %{address}"
+    warning_title: "Obtenha a impressão digital do próprio servidor"
+    warning_body: "Use o console dele ou outro canal confiável, não uma conexão a este endereço: quem responder ali passaria na comparação."
+    typed_label: "Impressão digital que você leu no console"
+    typed_placeholder: "SHA256:…"
+    fetching_title: "Consultando %{address}…"
+    back: "Voltar"
+    pin: "Fixar chave de host e vincular"
+    nothing_written_title: "Nada foi gravado"
+  changed:
+    title: "Chave de host alterada: %{name}"
+    body: "O DBFlux parou antes de enviar credenciais, consultas ou perfis."
+    pinned_label: "Impressão digital fixada"
+    hard_stop_title: "O vínculo continua parado até você desvinculá-lo"
+    advice: "Se você reconstruiu ou moveu este host, desvincule a máquina e registre-a novamente, comparando a nova impressão digital no console dele. Se não, trate o VPS como comprometido: o usuário do DBFlux, o log de auditoria e os segredos que ele guarda."
+    altered_title: "Fixação alterada: %{name}"
+    altered_advice: "Alguém alterou a fixação fora do registro. Desvincule a máquina e registre-a novamente, comparando a impressão digital no console."
+    copy: "Copiar detalhes"
+    close: "Fechar"
+    unlink: "Desvincular máquina"
   unlink:
     title: "Desvincular máquina"
     warning: "Você está prestes a desvincular a seguinte máquina."
@@ -4786,6 +4822,42 @@ machines:
     failed_banner: "Não foi possível desvincular. A máquina continua vinculada."
     close: "Fechar"
     retry: "Tentar novamente"
+  failure:
+    unavailable:
+      title: "As máquinas vinculadas não estão disponíveis"
+    scan_failed:
+      title: "Não foi possível ler a chave de host"
+      guidance: "Verifique o host e a porta e tente novamente. Nada foi salvo."
+    no_ed25519:
+      title: "Sem chave de host Ed25519"
+      guidance: "Ative uma HostKey Ed25519 no sshd do servidor e tente novamente."
+    keyscan_missing:
+      title: "Não foi possível executar o ssh-keyscan"
+      guidance: "Instale o cliente OpenSSH e tente novamente."
+    not_confirmed:
+      title: "A impressão digital não foi confirmada"
+      differs: "Leia a impressão digital no console novamente; se ainda for diferente da de cima, algo que não é o servidor está respondendo."
+      format: "Cole a linha SHA256: completa que o ssh-keygen imprimiu."
+    stale:
+      title: "Comece o registro novamente"
+      guidance: "A impressão digital mostrada pode pertencer a outro destino."
+    already_enrolled:
+      title: "Já registrada"
+    unknown_machine:
+      title: "A máquina não existe mais"
+    not_enrolled:
+      title: "A máquina não está registrada"
+    already_connected:
+      title: "A máquina já tem um vínculo"
+    invalid:
+      title: "Um campo foi recusado"
+    pin_not_saved:
+      title: "Não foi possível salvar a fixação"
+      keyring: "Nada foi gravado: desbloqueie o chaveiro e tente novamente."
+      other: "Nada foi gravado. Tente novamente."
+    store:
+      title: "Não foi possível salvar a máquina"
+      guidance: "Nada foi gravado. Tente novamente."
   unlock:
     title: "Desbloquear %{machine}"
     wrong_none: "Senha incorreta. Não restam tentativas: começa uma espera. O cofre continua bloqueado."

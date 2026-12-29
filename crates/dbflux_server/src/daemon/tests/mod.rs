@@ -100,15 +100,12 @@ fn other_uid(base: u32) -> u32 {
 }
 
 #[test]
-fn an_empty_identity_map_is_refused() {
+fn a_configuration_without_agents_serves_the_operator_alone() {
     let fixture = ConfigFixture::new();
 
-    let error = fixture
-        .load(&format!("operator_uid = {}\n", other_uid(current_uid())))
-        .expect_err("a daemon with no agent uid could never serve anyone");
-
-    assert!(matches!(error, DaemonStartupError::EmptyIdentityMap));
-    assert!(error.to_string().contains("maps no agent uid"), "{error}");
+    fixture
+        .load(&valid_config_with_agents(other_uid(current_uid()), &[]))
+        .expect("the operator needs no agent");
 }
 
 #[test]
@@ -537,7 +534,10 @@ fn the_operator_can_turn_hooks_on_explicitly() {
 #[test]
 fn a_refused_configuration_binds_no_socket() {
     let fixture = ConfigFixture::new();
-    let config = fixture.write(&format!("operator_uid = {}\n", other_uid(current_uid())));
+    let config = fixture.write(&config_with_agents(
+        other_uid(current_uid()),
+        &[(0, "root-agent")],
+    ));
     let sockets = fixture.directory().join("sockets");
     fs::create_dir(&sockets).expect("create the development socket directory");
     fs::set_permissions(
@@ -550,12 +550,12 @@ fn a_refused_configuration_binds_no_socket() {
         config,
         dev_bind: Some(sockets.clone()),
     })
-    .expect_err("an empty identity map must refuse to start");
+    .expect_err("an agent that is root must refuse to start");
 
     assert!(
         matches!(
             error,
-            DaemonError::Startup(DaemonStartupError::EmptyIdentityMap)
+            DaemonError::Startup(DaemonStartupError::AgentUidIsRoot)
         ),
         "{error:?}"
     );

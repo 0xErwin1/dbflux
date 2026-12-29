@@ -102,7 +102,11 @@
             ;
         };
 
-      # Per-system outputs (packages, devShells, apps).
+      # `services.dbflux-server` (docs/HEADLESS_SERVER.md § NixOS). Its default
+      # packages are built from the host's package set, as the overlay does.
+      nixosModule = import ./nix/module.nix { inherit mkPackages; };
+
+      # Per-system outputs (packages, devShells, apps, checks).
       perSystem = flake-utils.lib.eachDefaultSystem (
         system:
         let
@@ -196,6 +200,14 @@
 
           formatter = pkgs.nixpkgs-fmt;
 
+          # The NixOS VM test of the headless module; it boots virtual machines.
+          checks = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            headless-module = import ./nix/module-test.nix {
+              inherit pkgs;
+              module = nixosModule;
+            };
+          };
+
           # Apps
           apps = {
             default = flake-utils.lib.mkApp {
@@ -227,6 +239,11 @@
       );
     in
     perSystem // {
+      nixosModules = {
+        default = nixosModule;
+        dbflux-server = nixosModule;
+      };
+
       # Overlay for downstream consumers:
       #
       #   nixpkgs.overlays = [ inputs.dbflux.overlays.default ];
