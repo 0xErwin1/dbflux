@@ -26,6 +26,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
 - A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
