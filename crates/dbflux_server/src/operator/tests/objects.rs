@@ -267,13 +267,6 @@ fn reads() -> Vec<Case> {
 fn writes() -> Vec<Case> {
     vec![
         case(
-            "copy",
-            json!({"Copy": {"bucket": "reports", "source_key": "a", "target_key": "b"}}),
-            "copy_object",
-            "Write",
-            "s3://reports/a",
-        ),
-        case(
             "create empty object",
             json!({"CreateEmpty": {"bucket": "reports", "key": "new/", "content_type": null}}),
             "put_object:0",
@@ -302,6 +295,13 @@ fn writes() -> Vec<Case> {
 
 fn removals() -> Vec<Case> {
     vec![
+        case(
+            "copy",
+            json!({"Copy": {"bucket": "reports", "source_key": "a", "target_key": "b"}}),
+            "copy_object",
+            "Destructive",
+            "s3://reports/a",
+        ),
         case(
             "delete",
             json!({"Delete": {"bucket": "reports", "key": "q1.csv"}}),

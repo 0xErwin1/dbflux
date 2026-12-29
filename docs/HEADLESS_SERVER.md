@@ -1753,14 +1753,18 @@ desktop's own delete dialogs are the same as for a local connection.
 |---|---|---|
 | `ListBuckets`, `BucketDetails`, `EstimateBucketSize`, `List`, `Head`, `Versions` | Read | the bucket, and the prefix or key |
 | `Presign` for `Get` | Read | the key, method and lifetime |
-| `Copy`, `CreateEmpty`, `CreateBucket`, `Presign` for `Put` | Write | the bucket and keys |
-| `Delete`, `DeletePrefix` | Destructive | the key or prefix |
+| `CreateEmpty`, `CreateBucket`, `Presign` for `Put` | Write | the bucket and key |
+| `Copy`, `Delete`, `DeletePrefix` | Destructive | the keys or prefix |
 | `DeleteBucket` | AdminDestructive, as the S3 driver rates its bucket action | the bucket |
 
 A presigned URL gives whoever holds it access with the server's credentials until it
 expires, whatever the profile allows afterwards. A download URL is therefore a read
 and an upload URL a write, refused on a read-only profile. The URL is returned to the
 operator and never written to the audit log or a log file.
+
+The desktop renames an object with a `Copy` and a `Delete`. A copy can replace the
+object at the new key, so both have the same class and a rule that refuses the
+deletion refuses the rename before anything changes.
 
 Replies are bounded: a listing comes a page at a time, buckets and versions stop with
 an error past 10,000 entries, and a size estimate walks at most 100,000 objects.

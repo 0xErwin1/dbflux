@@ -57,12 +57,14 @@ pub(super) fn rate(request: &ObjectStoreRequest) -> ObjectRating {
         }
         Request::Head { bucket, key } => (Read, "object_head", key_target(bucket, key)),
         Request::Versions { bucket, key } => (Read, "object_versions", key_target(bucket, key)),
+        // It replaces what the target key holds, and it is the first half of
+        // the desktop's rename: refused here, a rename changes nothing.
         Request::Copy {
             bucket,
             source_key,
             target_key,
         } => (
-            Write,
+            Destructive,
             "object_copy",
             AuditTarget {
                 resource: format!("s3://{bucket}/{source_key} -> s3://{bucket}/{target_key}"),
