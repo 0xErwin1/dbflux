@@ -28,6 +28,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+- The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them
+- An S3 connection with an access key but no secret key is refused with that reason. It used the computer's default AWS credentials, which can belong to another account
 - A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect
 - The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
 - A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver

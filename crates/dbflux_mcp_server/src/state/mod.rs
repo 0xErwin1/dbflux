@@ -4,8 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, RwLock};
 
-#[cfg(feature = "mysql")]
-use dbflux_core::DbKind;
 use dbflux_core::auth::DynAuthProvider;
 use dbflux_core::values::DynSecretProvider;
 use dbflux_core::{
@@ -287,13 +285,17 @@ pub struct ServerState {
 pub const SHARED_DAEMON_CLIENT_ID: &str = "dbflux-daemon";
 
 impl ServerState {
-    /// Loads config and governance from disk, builds the driver registry,
-    /// and returns a fully-initialized `ServerState`.
+    /// Loads config and governance from disk and returns a fully-initialized
+    /// `ServerState` that serves `drivers`, keyed by driver id.
     ///
     /// `config_dir` is accepted for CLI compatibility but runtime state is loaded
     /// exclusively from `dbflux.db`.
-    pub fn new(client_id: String, config_dir: Option<PathBuf>) -> Result<Self, String> {
-        Self::open(client_id, config_dir, OpenMode::Client)
+    pub fn new(
+        client_id: String,
+        config_dir: Option<PathBuf>,
+        drivers: HashMap<String, Arc<dyn DbDriver>>,
+    ) -> Result<Self, String> {
+        Self::open(client_id, config_dir, OpenMode::Client, drivers)
     }
 
     /// Loads the state a daemon serves its peers from (C2', C3).
@@ -301,11 +303,15 @@ impl ServerState {
     /// The daemon owns `dbflux.db`, so it opens it once; the id is not known yet
     /// because it comes from the kernel for each connection. Serve
     /// [`Self::for_client`], never this value itself.
-    pub fn for_daemon(config_dir: Option<PathBuf>) -> Result<Self, String> {
+    pub fn for_daemon(
+        config_dir: Option<PathBuf>,
+        drivers: HashMap<String, Arc<dyn DbDriver>>,
+    ) -> Result<Self, String> {
         let mut state = Self::open(
             SHARED_DAEMON_CLIENT_ID.to_string(),
             config_dir,
             OpenMode::Daemon,
+            drivers,
         )?;
         // Hooks are commands, so daemon mode starts with them off and only the
         // operator's configuration turns them on (M7).
@@ -386,6 +392,7 @@ impl ServerState {
         client_id: String,
         config_dir: Option<PathBuf>,
         mode: OpenMode,
+        driver_registry: HashMap<String, Arc<dyn DbDriver>>,
     ) -> Result<Self, String> {
         let require_trusted_client = mode == OpenMode::Client;
         let storage_runtime = open_storage_runtime()?;
@@ -407,7 +414,6 @@ impl ServerState {
 
         let profile_manager =
             ProfileManager::with_profiles_and_errors(profiles, profile_load_errors);
-        let driver_registry = build_driver_registry();
         let auth_provider_registry = build_auth_provider_registry(&services);
         let secret_provider_registry = build_secret_provider_registry(&services);
         let auth_profile_manager =
@@ -2014,113 +2020,6 @@ fn read_stored_read_only_flag(
         )?;
 
     Ok(repository.get(profile_id)?.map(|profile| profile.read_only))
-}
-
-fn build_driver_registry() -> HashMap<String, Arc<dyn DbDriver>> {
-    #[allow(unused_mut)]
-    let mut registry: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
-
-    #[cfg(feature = "sqlite")]
-    {
-        registry.insert(
-            "sqlite".to_string(),
-            Arc::new(dbflux_driver_sqlite::SqliteDriver),
-        );
-    }
-
-    #[cfg(feature = "postgres")]
-    {
-        registry.insert(
-            "postgres".to_string(),
-            Arc::new(dbflux_driver_postgres::PostgresDriver),
-        );
-    }
-
-    #[cfg(feature = "mysql")]
-    {
-        registry.insert(
-            "mysql".to_string(),
-            Arc::new(dbflux_driver_mysql::MysqlDriver::new(DbKind::MySQL)),
-        );
-        registry.insert(
-            "mariadb".to_string(),
-            Arc::new(dbflux_driver_mysql::MysqlDriver::new(DbKind::MariaDB)),
-        );
-    }
-
-    #[cfg(feature = "mongodb")]
-    {
-        registry.insert(
-            "mongodb".to_string(),
-            Arc::new(dbflux_driver_mongodb::MongoDriver),
-        );
-    }
-
-    #[cfg(feature = "redis")]
-    {
-        registry.insert(
-            "redis".to_string(),
-            Arc::new(dbflux_driver_redis::RedisDriver),
-        );
-    }
-
-    #[cfg(feature = "dynamodb")]
-    {
-        registry.insert(
-            "dynamodb".to_string(),
-            Arc::new(dbflux_driver_dynamodb::DynamoDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "redshift")]
-    {
-        registry.insert(
-            "redshift".to_string(),
-            Arc::new(dbflux_driver_redshift::RedshiftDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "clickhouse")]
-    {
-        registry.insert(
-            "clickhouse".to_string(),
-            Arc::new(dbflux_driver_clickhouse::ClickHouseDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "trino")]
-    {
-        registry.insert(
-            "trino".to_string(),
-            Arc::new(dbflux_driver_trino::TrinoDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "presto")]
-    {
-        registry.insert(
-            "presto".to_string(),
-            Arc::new(dbflux_driver_presto::PrestoDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "turso")]
-    {
-        registry.insert(
-            "turso".to_string(),
-            Arc::new(dbflux_driver_turso::TursoDriver::new()),
-        );
-    }
-
-    #[cfg(feature = "duckdb")]
-    {
-        registry.insert(
-            "duckdb".to_string(),
-            Arc::new(dbflux_driver_duckdb::DuckDbDriver::new()),
-        );
-    }
-
-    registry
 }
 
 fn build_auth_provider_registry(

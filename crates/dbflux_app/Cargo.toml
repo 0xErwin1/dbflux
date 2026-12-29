@@ -78,25 +78,24 @@ telemetry = ["dep:dbflux_telemetry", "dbflux_storage/telemetry", "dbflux_core/te
 # telemetry-off builds do not contain the gated method.
 test-support = []
 default = ["sqlite", "postgres", "mysql", "mongodb", "redis", "dynamodb", "cloudwatch", "mssql"]
-# Per-driver features enable the driver crate (for registration here) and, when
-# the MCP server is compiled in, forward the matching driver feature to it. This
-# relay used to live in dbflux_ui; it belongs here because dbflux_app owns both
-# the driver crates and the optional dbflux_mcp_server dependency.
+# Per-driver features enable the driver crate, which is registered here. The MCP
+# server and the headless server take that list, so no driver feature is
+# forwarded to them.
 sqlite = ["dbflux_driver_sqlite", "dbflux_mcp_server?/sqlite"]
-postgres = ["dbflux_driver_postgres", "dbflux_mcp_server?/postgres"]
-mysql = ["dbflux_driver_mysql", "dbflux_mcp_server?/mysql"]
-mongodb = ["dbflux_driver_mongodb", "dbflux_mcp_server?/mongodb"]
-redis = ["dbflux_driver_redis", "dbflux_mcp_server?/redis"]
-dynamodb = ["dbflux_driver_dynamodb", "dbflux_mcp_server?/dynamodb"]
+postgres = ["dbflux_driver_postgres"]
+mysql = ["dbflux_driver_mysql"]
+mongodb = ["dbflux_driver_mongodb"]
+redis = ["dbflux_driver_redis"]
+dynamodb = ["dbflux_driver_dynamodb"]
 cloudwatch = ["dbflux_driver_cloudwatch"]
 influxdb = ["dep:dbflux_driver_influxdb"]
 mssql = ["dep:dbflux_driver_mssql"]
-redshift = ["dbflux_driver_redshift", "dbflux_mcp_server?/redshift"]
-clickhouse = ["dbflux_driver_clickhouse", "dbflux_mcp_server?/clickhouse"]
-trino = ["dbflux_driver_trino", "dbflux_mcp_server?/trino"]
-presto = ["dbflux_driver_presto", "dbflux_mcp_server?/presto"]
-turso = ["dbflux_driver_turso", "dbflux_mcp_server?/turso"]
-duckdb = ["dbflux_driver_duckdb", "dbflux_mcp_server?/duckdb"]
+redshift = ["dbflux_driver_redshift"]
+clickhouse = ["dbflux_driver_clickhouse"]
+trino = ["dbflux_driver_trino"]
+presto = ["dbflux_driver_presto"]
+turso = ["dbflux_driver_turso"]
+duckdb = ["dbflux_driver_duckdb"]
 s3 = ["dep:dbflux_driver_s3"]
 aws_secrets = ["dep:dbflux_driver_aws_secrets"]
 lua = ["dbflux_lua"]

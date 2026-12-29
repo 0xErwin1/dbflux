@@ -50,9 +50,21 @@ pub(crate) fn server_command() -> Command {
 }
 
 /// Spawns the daemon of the fixture directory `directory`.
+///
+/// The daemon reads and writes `~/.aws`: it gets a home of its own, and none of
+/// the runner's AWS or proxy variables. `environment` adds back what a test
+/// wants.
 fn spawn_daemon(directory: &Path, environment: &[(String, String)]) -> Child {
+    let home = directory.join("home");
+    std::fs::create_dir_all(&home).expect("create the daemon's home");
     let stderr = directory.join("daemon.stderr");
     let mut command = server_command();
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_uppercase();
+        if upper.starts_with("AWS_") || upper.ends_with("_PROXY") {
+            command.env_remove(&name);
+        }
+    }
     command
         .arg("daemon")
         .arg("--config")
@@ -60,6 +72,7 @@ fn spawn_daemon(directory: &Path, environment: &[(String, String)]) -> Child {
         .arg("--dev-bind")
         .arg(directory.join("sockets"))
         .env_remove("CREDENTIALS_DIRECTORY")
+        .env("HOME", &home)
         .env("XDG_DATA_HOME", directory.join("data"))
         .env("XDG_CONFIG_HOME", directory.join("config"))
         .env("XDG_STATE_HOME", directory.join("state"))

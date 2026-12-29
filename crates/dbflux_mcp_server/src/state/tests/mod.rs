@@ -15,42 +15,14 @@ use dbflux_test_support::{
 };
 
 #[test]
-#[cfg(feature = "clickhouse")]
-fn clickhouse_is_available_to_mcp_when_feature_enabled() {
-    assert_eq!(
-        str_to_db_kind("ClickHouse"),
-        Some(dbflux_core::DbKind::ClickHouse)
-    );
-
-    let registry = build_driver_registry();
-    let driver = registry
-        .get("clickhouse")
-        .expect("clickhouse driver must be registered");
-    assert_eq!(driver.driver_key(), "builtin:clickhouse");
-}
-
-#[test]
-#[cfg(feature = "trino")]
-fn trino_is_available_to_mcp_when_feature_enabled() {
-    assert_eq!(str_to_db_kind("Trino"), Some(dbflux_core::DbKind::Trino));
-
-    let registry = build_driver_registry();
-    let driver = registry
-        .get("trino")
-        .expect("trino driver must be registered");
-    assert_eq!(driver.driver_key(), "builtin:trino");
-}
-
-#[test]
-#[cfg(feature = "presto")]
-fn presto_is_available_to_mcp_when_feature_enabled() {
-    assert_eq!(str_to_db_kind("Presto"), Some(dbflux_core::DbKind::Presto));
-
-    let registry = build_driver_registry();
-    let driver = registry
-        .get("presto")
-        .expect("presto driver must be registered");
-    assert_eq!(driver.driver_key(), "builtin:presto");
+fn a_stored_kind_name_reads_back_as_its_kind() {
+    for (name, kind) in [
+        ("ClickHouse", dbflux_core::DbKind::ClickHouse),
+        ("Trino", dbflux_core::DbKind::Trino),
+        ("Presto", dbflux_core::DbKind::Presto),
+    ] {
+        assert_eq!(str_to_db_kind(name), Some(kind));
+    }
 }
 
 struct ReflectingAuthProvider {
