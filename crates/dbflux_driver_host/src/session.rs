@@ -1,18 +1,21 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dbflux_core::{Connection, DbError, ReadOnlyEnforcement};
 use dbflux_ipc::ProtocolVersion;
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, QueryResultDto, QueryResultSetsDto,
-    protocol_carries_object_store, protocol_carries_request_row_limit,
-    protocol_carries_result_sets, protocol_carries_root_sections,
+    protocol_carries_object_content, protocol_carries_object_store,
+    protocol_carries_request_row_limit, protocol_carries_result_sets,
+    protocol_carries_root_sections,
 };
-use dbflux_ipc::{ConnectionCallOptions, call_connection};
+use dbflux_ipc::{ConnectionCallOptions, ObjectTransfers, call_connection};
 use uuid::Uuid;
 
 /// Manages active sessions, each backed by a real `Connection`.
 pub(crate) struct SessionManager {
-    sessions: HashMap<Uuid, Box<dyn Connection>>,
+    /// Shared with the threads of a transfer that reads or writes through one.
+    sessions: HashMap<Uuid, Arc<dyn Connection>>,
 }
 
 impl SessionManager {
@@ -23,24 +26,31 @@ impl SessionManager {
     }
 
     pub(crate) fn insert(&mut self, id: Uuid, connection: Box<dyn Connection>) {
-        self.sessions.insert(id, connection);
+        self.sessions.insert(id, Arc::from(connection));
     }
 
-    pub(crate) fn remove(&mut self, id: &Uuid) -> Option<Box<dyn Connection>> {
+    pub(crate) fn remove(&mut self, id: &Uuid) -> Option<Arc<dyn Connection>> {
         self.sessions.remove(id)
     }
 
-    pub(crate) fn get(&self, id: &Uuid) -> Option<&dyn Connection> {
-        self.sessions.get(id).map(|c| c.as_ref())
+    pub(crate) fn get(&self, id: &Uuid) -> Option<&Arc<dyn Connection>> {
+        self.sessions.get(id)
     }
 
     pub(crate) fn close_all(&mut self) {
-        for (_, mut conn) in self.sessions.drain() {
-            if let Err(e) = conn.close() {
+        for (_, conn) in self.sessions.drain() {
+            if let Err(e) = close(conn) {
                 log::warn!("Error closing session: {e}");
             }
         }
     }
+}
+
+/// Closes a session's connection. One a transfer still writes through closes
+/// when that ends and drops it.
+#[allow(clippy::result_large_err)]
+pub(crate) fn close(mut conn: Arc<dyn Connection>) -> Result<(), DbError> {
+    Arc::get_mut(&mut conn).map_or(Ok(()), Connection::close)
 }
 
 /// Maps a `DriverRequestBody` to the appropriate `Connection` method call
@@ -52,6 +62,36 @@ impl SessionManager {
 /// the one mapping `dbflux_ipc::call_connection` shares with the daemon's
 /// operator tunnel. `negotiated_version` is the version the connection
 /// settled on in `Hello`.
+#[allow(clippy::result_large_err)]
+/// [`dispatch`] for a request of the session `session_id`: object content is
+/// served by the session's transfers, which outlive one request.
+pub(crate) fn serve(
+    transfers: &Arc<ObjectTransfers>,
+    session_id: Uuid,
+    conn: &Arc<dyn Connection>,
+    negotiated_version: ProtocolVersion,
+    body: DriverRequestBody,
+) -> DriverResponseBody {
+    match body {
+        DriverRequestBody::ObjectStore(request) if request.is_content() => {
+            if !protocol_carries_object_content(negotiated_version) {
+                return rpc_error(
+                    DriverRpcErrorCode::VersionMismatch,
+                    "object content requests require driver RPC protocol 1.12 or newer",
+                );
+            }
+            // The daemon or the desktop on the other end keeps the audit.
+            let handled =
+                transfers.handle(&session_id.to_string(), conn, request, Box::new(|_| None));
+            match handled {
+                Ok(handled) => DriverResponseBody::ObjectStore(handled.response),
+                Err(error) => db_error_to_response(error),
+            }
+        }
+        body => dispatch(conn.as_ref(), negotiated_version, body),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn dispatch(
     conn: &dyn Connection,
@@ -217,7 +257,7 @@ fn rpc_error(code: DriverRpcErrorCode, message: &str) -> DriverResponseBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverRpcErrorCode, dispatch};
+    use super::{DriverRpcErrorCode, dispatch, serve};
     use dbflux_core::{
         Connection, DatabaseCategory, DbError, DbKind, DefaultSqlDialect, DriverMetadataBuilder,
         QueryLanguage, QueryRequest, QueryResult, SchemaLoadingStrategy, SchemaSnapshot,
@@ -228,6 +268,7 @@ mod tests {
         DRIVER_RPC_V1_5, DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_8, DRIVER_RPC_V1_9,
         DRIVER_RPC_VERSION,
     };
+    use dbflux_ipc::{ObjectTransfers, TransferLimits};
     use std::{
         sync::{
             Arc, Mutex,
@@ -1290,6 +1331,37 @@ mod tests {
                 &connection,
                 version,
                 DriverRequestBody::ObjectStore(ObjectStoreRequest::ListBuckets),
+            );
+
+            assert!(
+                matches!(&response, DriverResponseBody::Error(error) if error.code == expected),
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_serves_object_content_from_v1_12_through_its_transfers() {
+        use dbflux_ipc::object_store::ObjectStoreRequest;
+
+        let directory =
+            std::env::temp_dir().join(format!("dbflux-host-test-{}", uuid::Uuid::new_v4()));
+        let transfers = ObjectTransfers::new(directory, TransferLimits::default());
+        let connection: Arc<dyn Connection> = Arc::new(UnsupportedSemanticPlanConnection::new());
+
+        for (version, expected) in [
+            (
+                dbflux_ipc::DRIVER_RPC_V1_11,
+                DriverRpcErrorCode::VersionMismatch,
+            ),
+            (DRIVER_RPC_VERSION, DriverRpcErrorCode::UnsupportedMethod),
+        ] {
+            let response = serve(
+                &transfers,
+                uuid::Uuid::nil(),
+                &connection,
+                version,
+                DriverRequestBody::ObjectStore(ObjectStoreRequest::RangeReads),
             );
 
             assert!(

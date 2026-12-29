@@ -86,7 +86,7 @@ DBFlux는 `interprocess`를 통해 로컬 소켓을 사용합니다:
 
 DBFlux가 먼저 연결한 뒤 `Hello`를 보냅니다.
 
-현재 활성 드라이버 RPC API 패밀리는 `driver_rpc`입니다. 현재의 전용 드라이버 RPC 전송에서는 이 패밀리가 `Hello` 동안 와이어로 전송되는 대신 프로토콜 자체에 암묵적으로 포함됩니다. 호환성은 드라이버 RPC 엔드포인트와 선택된 프로토콜 메이저 버전으로 강제되며, 마이너 버전은 해당 메이저 라인 안에서 결정적으로 협상됩니다. v1.7까지의 마이너 버전은 추가 확장(additive)입니다. v1.8은 일부 기존 페이로드의 인코딩 방식을 바꾸는 와이어 형식 수정이며, 이전에 디코딩되던 모든 형태는 바이트 단위로 동일합니다(아래 **와이어 형식 수정** 참고). v1.9는 다시 추가 확장입니다. v1.10도 추가 확장입니다. 요청 변형 두 개를 덧붙이고 v1.9의 모든 페이로드는 바이트 단위로 그대로 둡니다(아래 **셀 SQL 표현식** 참고). v1.11은 추가 확장입니다. 객체 스토리지용 요청 변형 하나와 응답 변형 하나를 덧붙입니다(아래 **객체 스토리지** 참고).
+현재 활성 드라이버 RPC API 패밀리는 `driver_rpc`입니다. 현재의 전용 드라이버 RPC 전송에서는 이 패밀리가 `Hello` 동안 와이어로 전송되는 대신 프로토콜 자체에 암묵적으로 포함됩니다. 호환성은 드라이버 RPC 엔드포인트와 선택된 프로토콜 메이저 버전으로 강제되며, 마이너 버전은 해당 메이저 라인 안에서 결정적으로 협상됩니다. v1.7까지의 마이너 버전은 추가 확장(additive)입니다. v1.8은 일부 기존 페이로드의 인코딩 방식을 바꾸는 와이어 형식 수정이며, 이전에 디코딩되던 모든 형태는 바이트 단위로 동일합니다(아래 **와이어 형식 수정** 참고). v1.9는 다시 추가 확장입니다. v1.10도 추가 확장입니다. 요청 변형 두 개를 덧붙이고 v1.9의 모든 페이로드는 바이트 단위로 그대로 둡니다(아래 **셀 SQL 표현식** 참고). v1.11은 추가 확장입니다. 객체 스토리지용 요청 변형 하나와 응답 변형 하나를 덧붙입니다(아래 **객체 스토리지** 참고). v1.12는 추가 확장입니다. 객체 내용을 위해 그 두 열거형에 변형을 덧붙입니다(아래 **객체 내용** 참고).
 
 클라이언트 요청:
 
@@ -267,11 +267,37 @@ v1.10은 요청 변형 두 개, `InsertRowV2 { insert }`와 `UpdateRowV2 { patch
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-어떤 요청도 파일을 지정하거나 객체의 내용을 담지 않습니다. `download_object`, `upload_object`, `get_object`, `get_object_range`, 그리고 내용이 있는 `put_object`는 프레임을 보내지 않고 `NotSupported`를 반환합니다. 단, 빈 범위는 빈 결과를 반환합니다. 폴더 생성이 보내는, 내용이 없는 `put_object`는 `CreateEmpty`로 전달됩니다.
+어떤 요청도 파일을 지정하지 않습니다. 내용은 아래의 v1.12 요청으로만 전달됩니다. 폴더 생성이 보내는, 내용이 없는 `put_object`는 `CreateEmpty`로 전달되며 v1.11도 이를 처리합니다.
 
 응답에는 상한이 있습니다. `List`는 한 페이지와 연속 토큰을 반환합니다. `Buckets`와 `Versions`는 최대 10,000개 항목을 담으며, 이를 넘으면 잘라내지 않고 실패합니다. 크기 추정은 최대 100,000개 객체를 순회하고 잘렸으면 그렇게 알립니다. `DeletePrefix`는 접두사 아래의 모든 객체를 삭제하지만 버전 관리 버킷의 이전 버전은 남기며, 개수를 반환합니다. 삭제하지 못한 객체가 있으면 오류가 됩니다. 미리 서명된 URL은 가진 사람에게 접근 권한을 주므로 로그에 남기면 안 됩니다.
 
 `object_store_api`가 없는 드라이버는 `UnsupportedMethod`(`Driver does not support object storage`)로 응답합니다. 호스트는 더 낮은 마이너 버전을 협상한 세션의 요청을 `VersionMismatch`(`object storage requests require driver RPC protocol 1.11 or newer`)로 거부합니다. 클라이언트는 v1.11 이상에서 `OBJECT_STORAGE`를 선언한 드라이버에만 객체 저장소를 제공하며, 그렇지 않으면 `IpcConnection`이 해당 기능을 지웁니다.
+
+### 객체 내용 (v1.12+)
+
+v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` 내부 열거형의 끝에 추가됩니다.
+
+| 요청 | 응답 |
+| --- | --- |
+| `ReadBegin { bucket, key, range }` | `ReadStarted { transfer_id, size, data }`, `Preparing { transfer_id, size }` |
+| `ReadChunk { transfer_id, offset }` | `ReadData { data }`, `Preparing { transfer_id, size }` |
+| `WriteBegin { bucket, key, content_type, size }` | `WriteStarted { transfer_id }` |
+| `WriteChunk { transfer_id, offset, data }` | `Done` |
+| `WriteCommit { transfer_id }` | `Done`, `Committing` |
+| `EndTransfer { transfer_id }` | `Done` |
+| `RangeReads` | `RangeReads { supported }` |
+
+내용은 드라이버 소켓에서는 원시 바이트이고, 메시지가 JSON인 곳에서는 base64입니다. 요청이나 응답 하나는 최대 2 MiB를 전달합니다.
+
+**읽기.** `range`는 반개구간 바이트 범위이며, 객체 전체를 읽을 때는 없고, 객체 크기에 맞게 잘립니다. `size`는 읽는 대상의 길이이고 `data`는 첫 번째 청크입니다. `transfer_id`가 없으면 그것이 전부입니다. `size`바이트가 모두 도착할 때까지 받은 오프셋부터 `ReadChunk`를 요청합니다. 모든 청크는 객체의 한 버전에 속합니다. 읽는 도중 객체가 바뀌면 읽기가 실패하며 아무것도 섞이지 않습니다. 범위를 읽을 수 없는 저장소를 가진 서버는 먼저 객체 전체를 임시 파일로 복사하고, 복사가 끝날 때까지 `Preparing`으로 응답합니다.
+
+**쓰기.** `WriteBegin`이 크기를 알립니다. 청크는 순서대로 도착해 서비스하는 쪽의 임시 파일에서 대기합니다. `WriteCommit` 전에는 아무것도 저장소에 도달하지 않으며, `WriteCommit`은 파일 전체를 `upload_object`에 넘깁니다. 응답이 `Committing`인 동안 `WriteCommit`을 다시 보냅니다. 진행 중인 커밋은 포기할 수 없습니다.
+
+**정리.** 실패한 단계는 전송을 종료합니다. `EndTransfer`, 세션 닫기, 연결 끊김, 서버 중지, 10분 동안 요청 없음도 마찬가지입니다. 종료된 쓰기는 아무것도 저장하지 않으며 임시 파일은 삭제됩니다.
+
+**제한.** 쓰거나 읽기 위해 복사하는 객체는 최대 5 GiB이며, 이는 S3 `PutObject` 한 번이 받는 크기입니다. 세션 하나는 전송 8개와 임시 파일 5 GiB까지, 서버는 64개와 10 GiB까지 동시에 가질 수 있습니다. 범위 읽기는 파일을 두지 않으며 크기 제한이 없습니다.
+
+더 낮은 마이너 버전을 협상한 세션에서 호스트는 이 요청을 `VersionMismatch`(`object content requests require driver RPC protocol 1.12 or newer`)로 거부합니다. 그런 세션에서 `IpcConnection`은 프레임을 보내지 않고 내용에 대해 `NotSupported`를 반환합니다. `IpcConnection`은 세션을 열 때 `RangeReads`를 한 번 보내며, 로컬 파일은 직접 읽고 씁니다. 경로는 전송되지 않습니다.
 
 ## 인증 프로바이더 RPC 계약
 

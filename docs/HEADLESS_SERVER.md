@@ -1757,6 +1757,8 @@ desktop's own delete dialogs are the same as for a local connection.
 | `CreateEmpty`, `CreateBucket`, `Presign` for `Put` | Write | the bucket and key |
 | `Copy`, `Delete`, `DeletePrefix` | Destructive | the keys or prefix |
 | `DeleteBucket` | AdminDestructive, as the S3 driver rates its bucket action | the bucket |
+| `ReadBegin` and its chunks | Read | the key and size, one row when the read ends |
+| `WriteBegin`, its chunks and `WriteCommit` | Write | the key and size, one row when the write ends |
 
 A presigned URL gives whoever holds it access with the server's credentials until it
 expires, whatever the profile allows afterwards. A download URL is therefore a read
@@ -1775,8 +1777,31 @@ older versions stay. If it takes longer than the desktop waits for a reply
 (5 minutes), the desktop reports a timeout while the server goes on, and the audit row
 is written when it ends. A server that stops before that leaves no row.
 
-Object content does not travel yet: downloading, uploading, previewing and editing
-objects are not available on a remote connection. No request takes a file path.
+**Content.** Downloading, uploading, previewing, editing and opening an object as a
+table or spreadsheet work as on a local connection. Content travels in chunks of 2 MiB
+(see `docs/DRIVER_RPC_PROTOCOL.md`, § Object content). No request takes a file path:
+the desktop reads and writes its own files. An upload or an edit is rated once, as a
+write, when it begins, so a typed confirmation is asked once and names the object.
+Each object has one audit row, written when its transfer ends, with the bucket, key,
+size and outcome, never the content. The many ranges read from one version of an open
+table are one row. A successful `DeletePrefix` row also holds the number of objects
+deleted.
+
+What waits on the server:
+
+- A read of an S3 object holds nothing but the chunk being sent, so it has no size
+  limit. Each chunk is a `GetObject` of its own, conditional on the object's `ETag`.
+- A write waits in a file under `object-transfers/` in the server's data directory,
+  readable by the server's user only, and is sent to the store with one `PutObject`
+  when it is complete. That needs as much free disk as the object.
+- A store that cannot read ranges is copied there first.
+
+An object written, or copied for reading, is at most 5 GiB, the largest a local upload
+takes too; a larger one is refused before anything is sent. A connection may have 8
+transfers and 5 GiB of temporary files under way, and the server 64 and 10 GiB. A
+transfer that fails, is given up, loses its link or goes 10 minutes without a request
+stores nothing and its file is removed; so is every file when the server stops or
+starts. A commit already under way runs to its end.
 
 ### Granular schema calls
 
@@ -2635,9 +2660,7 @@ for every driver the machine has: the connections tree opens as a local one does
 (databases, tables and views with their columns, indexes and foreign keys, types
 and routines, collections, keys, buckets and other root sections), and the data
 grid, the document and key editors and the object browsers read, edit and run
-actions through the machine. The exception is object content: a remote S3
-connection lists, copies, renames and deletes objects and buckets, but cannot yet
-download, upload, preview or edit them (§ Buckets and objects). Nothing runs on this computer. What a profile's driver
+actions through the machine (§ Buckets and objects for what an S3 connection does). Nothing runs on this computer. What a profile's driver
 is and can do comes from `driver_metadata` in its summary; a machine that sends none
 falls back to the driver this desktop has registered under the same id, and a
 profile with neither says that the machine did not describe the driver when you

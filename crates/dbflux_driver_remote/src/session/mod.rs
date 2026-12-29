@@ -20,7 +20,7 @@ use dbflux_core::{
 };
 use dbflux_driver_ipc::{DriverWire, ResultNotes, RpcError, WireAnswer};
 use dbflux_ipc::daemon_socket::{
-    OperatorOp, OperatorReply, PageInfo, StatementConfirmation, TruncatedBy,
+    OperatorOp, OperatorReply, PageInfo, StatementConfirmation, TruncatedBy, error_code,
 };
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope, JsonText,
@@ -53,6 +53,12 @@ pub const MACHINE_KEY: &str = "remote_machine";
 /// How many times one request is put to the operator: the first challenge and
 /// the fresh ones a refused confirmation brings.
 const MAX_CHALLENGES: usize = 3;
+
+/// How long to wait before sending a step of an object transfer again when the
+/// machine is being asked too fast, and how many times: a large object is many
+/// requests, and one the machine did not run must not fail the whole transfer.
+const RATE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+const MAX_RATE_WAITS: usize = 300;
 
 pub(crate) struct Tunnel {
     transport: Arc<dyn RemoteTransport>,
@@ -167,14 +173,12 @@ impl Tunnel {
         let mut confirmation = None;
 
         for _ in 0..MAX_CHALLENGES {
-            let reply = self.ask(
-                OperatorOp::DriverRequest {
-                    session_id: self.session_id.clone(),
-                    body: Box::new(body.clone()),
-                    confirmation: confirmation.take(),
-                },
-                notices,
-            )?;
+            let op = OperatorOp::DriverRequest {
+                session_id: self.session_id.clone(),
+                body: Box::new(body.clone()),
+                confirmation: confirmation.take(),
+            };
+            let reply = self.ask_paced(&body, op, notices)?;
 
             match reply {
                 OperatorReply::DriverResponse {
@@ -206,6 +210,30 @@ impl Tunnel {
                 self.machine
             )),
         ))))
+    }
+
+    /// [`Self::ask`], sending a step of an object transfer again while the
+    /// machine refuses it for the rate of requests.
+    fn ask_paced(
+        &self,
+        body: &DriverRequestBody,
+        op: OperatorOp,
+        notices: &mut Vec<String>,
+    ) -> Result<OperatorReply, RpcError> {
+        let paced = matches!(body, DriverRequestBody::ObjectStore(request) if request.is_content());
+        let mut waits = 0;
+        loop {
+            let reply = self.ask(op.clone(), notices)?;
+            let limited = matches!(
+                &reply,
+                OperatorReply::Error { code, .. } if code == error_code::RATE_LIMITED
+            );
+            if !(paced && limited && waits < MAX_RATE_WAITS) {
+                return Ok(reply);
+            }
+            waits += 1;
+            std::thread::sleep(RATE_WAIT);
+        }
     }
 
     /// Puts the machine's challenge to the operator and returns the answer to

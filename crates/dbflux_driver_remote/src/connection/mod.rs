@@ -67,7 +67,8 @@ pub(crate) fn connect(
         code_gen_capabilities,
     )
     .with_sql_services(Box::new(dialect), Box::new(language))
-    .with_snapshot_authority(snapshot_authority(schema_loading_strategy)))
+    .with_snapshot_authority(snapshot_authority(schema_loading_strategy))
+    .probe_object_content())
 }
 
 #[cfg(test)]

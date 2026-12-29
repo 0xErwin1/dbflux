@@ -86,7 +86,7 @@ Notes:
 
 DBFlux connects and sends `Hello` first.
 
-The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below).
+The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below). v1.12 is additive: it appends variants to those two enums for object content (see **Object content** below).
 
 Client request:
 
@@ -267,11 +267,37 @@ v1.10 adds two request variants, `InsertRowV2 { insert }` and `UpdateRowV2 { pat
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-No request names a file or carries an object's content. `download_object`, `upload_object`, `get_object`, `get_object_range` and a `put_object` with content return `NotSupported` without sending a frame, except an empty range, which returns an empty result; a `put_object` with no content, what creating a folder sends, travels as `CreateEmpty`.
+No request names a file. Content travels only in the v1.12 requests below; a `put_object` with no content, what creating a folder sends, travels as `CreateEmpty`, which v1.11 serves too.
 
 Replies are bounded: `List` answers one page and its continuation token; `Buckets` and `Versions` hold at most 10,000 entries and fail beyond that instead of being cut; a size estimate walks at most 100,000 objects and says when it was truncated; `DeletePrefix` removes every object under the prefix, but not their older versions in a versioned bucket, and answers a count; an object that could not be removed makes it an error. A presigned URL grants access to whoever holds it and must not be logged.
 
 A driver without `object_store_api` answers `UnsupportedMethod` (`Driver does not support object storage`). A host refuses the request on a session that negotiated an older minor with `VersionMismatch` (`object storage requests require driver RPC protocol 1.11 or newer`). The client offers the object store only on v1.11 or newer to a driver that declares `OBJECT_STORAGE`; otherwise `IpcConnection` clears that capability.
+
+### Object content (v1.12+)
+
+v1.12 reads and writes objects in chunks, appended to the inner `ObjectStore` enums.
+
+| Request | Response |
+| --- | --- |
+| `ReadBegin { bucket, key, range }` | `ReadStarted { transfer_id, size, data }`, `Preparing { transfer_id, size }` |
+| `ReadChunk { transfer_id, offset }` | `ReadData { data }`, `Preparing { transfer_id, size }` |
+| `WriteBegin { bucket, key, content_type, size }` | `WriteStarted { transfer_id }` |
+| `WriteChunk { transfer_id, offset, data }` | `Done` |
+| `WriteCommit { transfer_id }` | `Done`, `Committing` |
+| `EndTransfer { transfer_id }` | `Done` |
+| `RangeReads` | `RangeReads { supported }` |
+
+Content is raw bytes on the driver socket and base64 where the messages are JSON. A request or response carries at most 2 MiB of it.
+
+**Reading.** `range` is a half-open byte range, or none for the whole object, and is clamped to the object. `size` is the length of what is being read and `data` its first chunk; with no `transfer_id` that is all of it. Ask `ReadChunk` from the offset received until `size` bytes arrived. All chunks belong to one version of the object: when it changes in the middle, the read fails and nothing is mixed. A server whose store cannot read ranges copies the whole object to a temporary file first and answers `Preparing` until the copy is ready.
+
+**Writing.** `WriteBegin` announces the size. Chunks arrive in order and wait in a temporary file on the serving side; nothing reaches the store before `WriteCommit`, which hands the whole file to `upload_object`. Send `WriteCommit` again while the answer is `Committing`. A commit under way cannot be given up.
+
+**Cleanup.** A failed step ends the transfer. So do `EndTransfer`, closing the session, losing the connection, stopping the server and 10 minutes without a request. An ended write stores nothing and its temporary file is removed.
+
+**Limits.** An object written, or copied for reading, is at most 5 GiB, what one S3 `PutObject` accepts. A session may have 8 transfers and 5 GiB of temporary files under way, and the server 64 and 10 GiB. A ranged read holds no file and has no size limit.
+
+A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`object content requests require driver RPC protocol 1.12 or newer`). On such a session `IpcConnection` returns `NotSupported` for content without sending a frame. `IpcConnection` sends `RangeReads` once when the session opens, and reads and writes local files itself: no path is sent.
 
 ## Auth-provider RPC contract
 

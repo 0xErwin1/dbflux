@@ -288,6 +288,7 @@ impl OperatorServer {
         session_id: &str,
     ) -> Result<(), ChannelError> {
         let session = self.remove_session(connection_id, session_id)?;
+        self.end_transfers(session_id).await;
         close_session_connection(session).await;
         Ok(())
     }
@@ -333,6 +334,7 @@ impl OperatorServer {
             .collect();
         for (session_id, session) in owned {
             lock_or_recover(&self.sessions).remove(&session_id);
+            self.end_transfers(&session_id).await;
             close_session_connection(session).await;
         }
     }
@@ -348,6 +350,12 @@ impl OperatorServer {
 
         let mut errors = Vec::new();
         let deadline = std::time::Instant::now() + timeout;
+        if tokio::time::timeout(timeout, self.end_all_transfers())
+            .await
+            .is_err()
+        {
+            errors.push("the object transfers did not end in time".to_string());
+        }
         for (session_id, session) in sessions {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(remaining, close_session_connection(session)).await {

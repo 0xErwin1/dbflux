@@ -797,16 +797,19 @@ impl dbflux_core::DbDriver for IpcDriver {
 
         let capabilities = metadata.capabilities;
 
-        Ok(Box::new(IpcConnection::new(
-            Arc::new(client),
-            session_id,
-            kind,
-            metadata,
-            capabilities,
-            schema_loading_strategy,
-            schema_features,
-            code_gen_capabilities,
-        )))
+        Ok(Box::new(
+            IpcConnection::new(
+                Arc::new(client),
+                session_id,
+                kind,
+                metadata,
+                capabilities,
+                schema_loading_strategy,
+                schema_features,
+                code_gen_capabilities,
+            )
+            .probe_object_content(),
+        ))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {

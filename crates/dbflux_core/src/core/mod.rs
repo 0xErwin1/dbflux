@@ -36,6 +36,6 @@ pub use traits::{
     ObjectListingPage, ObjectMetadata, ObjectStoreConnection, ObjectSummary, ObjectVersionSummary,
     PresignMethod, PublicAccessStatus, QueryCancelHandle, RelationalConnection, SchemaDropTarget,
     SchemaFeatures, SchemaLoadingStrategy, SchemaObjectKind, SchemaSnapshotAuthority,
-    SourceContextSpec, SourceQueryMode, VersioningStatus,
+    SourceContextSpec, SourceQueryMode, VersioningStatus, object_changed_while_read,
 };
 pub use value::Value;

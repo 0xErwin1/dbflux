@@ -3,13 +3,16 @@
 //! under `.invalid` is only ever named to the fake proxy, so nothing resolves
 //! it and nothing leaves the machine.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbflux_core::{AccessKind, ConnectionProfile, DbConfig, ProxyKind, ProxyProfile};
+use dbflux_ipc::{CONTENT_CHUNK_BYTES, Content};
 use serde_json::{Value, json};
 
 use super::support::DaemonProcess;
@@ -644,4 +647,231 @@ fn a_daemon_serves_the_objects_of_an_s3_connection() {
             "{start}: {seen:?}"
         );
     }
+}
+
+/// What the stateful S3 fake holds: each key's bytes and revision.
+type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, u32)>>>;
+
+/// The body of an `aws-chunked` upload: each chunk is its hex size, then its
+/// bytes.
+fn dechunked(body: &[u8]) -> Vec<u8> {
+    let mut rest = body;
+    let mut bytes = Vec::new();
+    while let Some(end) = rest.windows(2).position(|pair| pair == b"\r\n") {
+        let header = String::from_utf8_lossy(&rest[..end]);
+        let size = header.split(';').next().unwrap_or_default();
+        let Ok(size) = usize::from_str_radix(size, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let from = end + 2;
+        bytes.extend_from_slice(&rest[from..from + size]);
+        rest = &rest[from + size + 2..];
+    }
+    bytes
+}
+
+/// Reads one request, answers it from `objects` and returns its head.
+fn serve_object(stream: &mut TcpStream, objects: &Objects) -> Option<String> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let head = loop {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if let Some(end) = request.windows(4).position(|end| end == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let text = String::from_utf8_lossy(&request[..head]).into_owned();
+    let header = |wanted: &str| {
+        text.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted)
+                .then(|| value.trim().to_string())
+        })
+    };
+    if header("expect").is_some() {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
+    }
+    let length = header("content-length").and_then(|value| value.parse::<usize>().ok());
+    while request.len() < head + length.unwrap_or(0) {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..read]);
+    }
+
+    let mut line = text.split(' ');
+    let method = line.next().unwrap_or_default();
+    let key = line
+        .next()
+        .and_then(|target| target.split('?').next())
+        .and_then(|path| path.strip_prefix("/reports/"))
+        .unwrap_or_default()
+        .to_string();
+    let mut objects = objects.lock().expect("objects");
+    let mut answer = |status: &str, extra: String, body: &[u8], length: usize| {
+        let _answered = write!(
+            stream,
+            "HTTP/1.1 {status}\r\n{extra}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+        .and_then(|()| stream.write_all(body));
+    };
+    match method {
+        "PUT" => {
+            let body = &request[head..];
+            let chunked = header("content-encoding").is_some_and(|it| it.contains("aws-chunked"));
+            let body = if chunked {
+                dechunked(body)
+            } else {
+                body.to_vec()
+            };
+            let revision = objects.get(&key).map_or(1, |(_, revision)| revision + 1);
+            objects.insert(key, (body, revision));
+            answer("200 OK", format!("ETag: \"{revision}\"\r\n"), b"", 0);
+        }
+        // The list of buckets a connect asks for.
+        "GET" if key.is_empty() => {
+            let buckets = b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>";
+            answer("200 OK", String::new(), buckets, buckets.len());
+        }
+        "HEAD" | "GET" => match objects.get(&key) {
+            None => answer("404 Not Found", String::new(), b"", 0),
+            Some((body, revision)) => {
+                let etag = format!("\"{revision}\"");
+                let range = header("range").and_then(|range| {
+                    let (from, to) = range.strip_prefix("bytes=")?.split_once('-')?;
+                    Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
+                });
+                if header("if-match").is_some_and(|wanted| wanted != etag) {
+                    let error = b"<Error><Code>PreconditionFailed</Code></Error>";
+                    answer("412 Precondition Failed", String::new(), error, error.len());
+                } else if method == "HEAD" {
+                    answer("200 OK", format!("ETag: {etag}\r\n"), b"", body.len());
+                } else if let Some((from, to)) = range {
+                    let part = &body[from..body.len().min(to + 1)];
+                    let ranged = format!(
+                        "ETag: {etag}\r\nContent-Range: bytes {from}-{}/{}\r\n",
+                        from + part.len() - 1,
+                        body.len()
+                    );
+                    answer("206 Partial Content", ranged, part, part.len());
+                } else {
+                    answer("200 OK", format!("ETag: {etag}\r\n"), body, body.len());
+                }
+            }
+        },
+        _ => answer("200 OK", String::new(), b"", 0),
+    }
+    Some(text)
+}
+
+/// An S3 endpoint on this machine that stores what is put into it.
+fn s3_object_store(objects: Objects) -> Endpoint {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake endpoint");
+    let port = listener.local_addr().expect("its address").port();
+    let (sender, requests) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _bounded = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            if let Some(head) = serve_object(&mut stream, &objects)
+                && sender.send(head).is_err()
+            {
+                return;
+            }
+        }
+    });
+    Endpoint { port, requests }
+}
+
+#[test]
+fn a_daemon_stores_and_reads_the_content_of_an_s3_object_in_chunks() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (_daemon, mut client) = start("relaxed", scratch.path());
+    let objects = Objects::default();
+    let endpoint = s3_object_store(Arc::clone(&objects));
+    let id = copy_profile(
+        &mut client,
+        "s3",
+        &profile("s3", "http", "127.0.0.1", endpoint.port),
+    );
+    let session = client.open_session(&id);
+    let mut ask = |request: Value| {
+        let (answer, raw) = client.request(json!({
+            "op": "driver_request",
+            "session_id": session,
+            "body": {"ObjectStore": request},
+        }));
+        assert_eq!(answer["type"], "driver_response", "{raw}");
+        answer["body"].clone()
+    };
+    let chunk = CONTENT_CHUNK_BYTES as usize;
+    let written: Vec<u8> = (0..2 * chunk + 17).map(|at| (at % 251) as u8).collect();
+
+    let started = ask(json!({"WriteBegin": {
+        "bucket": "reports", "key": "big.bin", "content_type": null, "size": written.len(),
+    }}));
+    let transfer = started["ObjectStore"]["WriteStarted"]["transfer_id"].clone();
+    for (index, part) in written.chunks(chunk).enumerate() {
+        ask(json!({"WriteChunk": {
+            "transfer_id": transfer, "offset": index * chunk,
+            "data": serde_json::to_value(Content(part.to_vec())).expect("content"),
+        }}));
+    }
+    assert!(objects.lock().expect("objects").is_empty());
+    loop {
+        let answer = ask(json!({"WriteCommit": {"transfer_id": transfer}}));
+        if answer["ObjectStore"] != "Committing" {
+            assert_eq!(answer["ObjectStore"], "Done", "{answer}");
+            break;
+        }
+    }
+    assert!(objects.lock().expect("objects")["big.bin"].0 == written);
+
+    let content_of = |value: &Value| {
+        serde_json::from_value::<Content>(value.clone())
+            .expect("content")
+            .0
+    };
+    let begin = json!({"ReadBegin": {"bucket": "reports", "key": "big.bin", "range": null}});
+    let first = ask(begin.clone())["ObjectStore"]["ReadStarted"].clone();
+    let mut read = content_of(&first["data"]);
+    while read.len() < written.len() {
+        let next = ask(json!({"ReadChunk": {
+            "transfer_id": first["transfer_id"], "offset": read.len(),
+        }}));
+        read.extend(content_of(&next["ObjectStore"]["ReadData"]["data"]));
+    }
+    assert!(read == written, "{} bytes", read.len());
+
+    let second = ask(begin)["ObjectStore"]["ReadStarted"].clone();
+    objects
+        .lock()
+        .expect("objects")
+        .insert("big.bin".to_string(), (vec![0; written.len()], 9));
+    let changed = ask(json!({"ReadChunk": {
+        "transfer_id": second["transfer_id"], "offset": chunk,
+    }}));
+    assert!(
+        changed["Error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("changed")),
+        "{changed}"
+    );
+
+    let seen: Vec<String> = endpoint.requests.try_iter().collect();
+    let conditional = seen
+        .iter()
+        .filter(|head| head.to_ascii_lowercase().contains("if-match: \"1\""))
+        .count();
+    assert!(conditional >= 4, "{seen:#?}");
+    let puts = seen.iter().filter(|head| head.starts_with("PUT ")).count();
+    assert_eq!(puts, 1, "one upload of the whole object");
 }

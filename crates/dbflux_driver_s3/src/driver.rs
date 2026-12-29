@@ -735,6 +735,19 @@ where
         .is_some_and(|response| response.status().as_u16() == 416)
 }
 
+/// Whether a conditional ranged `GetObject` failed because the object is no
+/// longer the version asked for: another `ETag`, or too short for the range.
+fn is_changed_version<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    error.code() == Some("PreconditionFailed")
+        || error
+            .raw_response()
+            .is_some_and(|response| response.status().as_u16() == 412)
+        || is_range_not_satisfiable(error)
+}
+
 /// Encryption to report when `GetBucketEncryption` fails: a bucket without a
 /// configuration has no default encryption, and any other failure
 /// (`AccessDenied`, `NotImplemented`, network) leaves it unknown.
@@ -1004,6 +1017,59 @@ impl ObjectStoreConnection for S3Connection {
 
     fn supports_range_reads(&self) -> bool {
         true
+    }
+
+    /// `GetObject` conditional on the `ETag`: S3 refuses the range of any
+    /// other version, without a second request.
+    fn get_object_range_of_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+        version: &ObjectMetadata,
+    ) -> Result<Vec<u8>, DbError> {
+        let Some(etag) = version.etag.as_deref() else {
+            let bytes = self.get_object_range(bucket, key, range)?;
+            let now = self.head_object(bucket, key)?;
+            if now.size_bytes != version.size_bytes || now.last_modified != version.last_modified {
+                return Err(dbflux_core::object_changed_while_read());
+            }
+            return Ok(bytes);
+        };
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+
+        let runtime = runtime();
+        let request = self
+            .client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .if_match(etag)
+            .range(format!("bytes={}-{}", range.start, range.end - 1));
+
+        let output = match runtime.block_on(request.send()) {
+            Ok(output) => output,
+            Err(error) if is_changed_version(&error) => {
+                return Err(dbflux_core::object_changed_while_read());
+            }
+            Err(error) => {
+                return Err(classify_query_error(
+                    S3_ERROR_FORMATTER.format_service_error(
+                        &error,
+                        &self.config,
+                        ErrorTarget::Object { bucket, key },
+                    ),
+                ));
+            }
+        };
+
+        let aggregated = runtime.block_on(output.body.collect()).map_err(|error| {
+            DbError::query_failed(format!("Failed to read S3 object body: {error}"))
+        })?;
+
+        Ok(aggregated.into_bytes().to_vec())
     }
 
     fn download_object(

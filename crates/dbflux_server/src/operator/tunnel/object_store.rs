@@ -43,7 +43,7 @@ fn prefix_target(bucket: &str, prefix: &str) -> AuditTarget {
 /// Rates one request. No catch-all arm: a request added to the protocol does
 /// not compile until it is rated here.
 pub(super) fn rate(request: &ObjectStoreRequest) -> ObjectRating {
-    use ExecutionClassification::{AdminDestructive, Destructive, Read, Write};
+    use ExecutionClassification::{AdminDestructive, Destructive, Metadata, Read, Write};
     use ObjectStoreRequest as Request;
 
     let (class, kind, target) = match request {
@@ -112,6 +112,25 @@ pub(super) fn rate(request: &ObjectStoreRequest) -> ObjectRating {
             "object_delete_bucket",
             bucket_target(bucket),
         ),
+        // Content is rated where its transfer begins, once per object.
+        Request::ReadBegin { bucket, key, .. } => (Read, "object_read", key_target(bucket, key)),
+        Request::WriteBegin {
+            bucket, key, size, ..
+        } => (
+            Write,
+            "object_write",
+            target(
+                bucket,
+                Some(key),
+                json!({"bucket": bucket, "key": key, "size": size}),
+            ),
+        ),
+        // These act only on a transfer a rated request of this session began.
+        Request::ReadChunk { .. }
+        | Request::WriteChunk { .. }
+        | Request::WriteCommit { .. }
+        | Request::EndTransfer { .. }
+        | Request::RangeReads => (Metadata, "object_transfer", target("", None, json!({}))),
     };
 
     ObjectRating {

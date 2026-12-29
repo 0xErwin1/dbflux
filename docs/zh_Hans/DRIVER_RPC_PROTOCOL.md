@@ -86,7 +86,7 @@ Socket 名称是可预测的，并且在 Linux 上没有文件权限，因此其
 
 DBFlux 先建立连接并发送 `Hello`。
 
-当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。
+当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。v1.12 是追加式的：它为对象内容向这两个枚举追加变体（见下文的**对象内容**）。
 
 客户端请求：
 
@@ -267,11 +267,37 @@ v1.10 新增两个请求变体 `InsertRowV2 { insert }` 和 `UpdateRowV2 { patch
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-任何请求都不指定文件，也不携带对象内容。`download_object`、`upload_object`、`get_object`、`get_object_range` 以及带内容的 `put_object` 会直接返回 `NotSupported`，不发送任何帧（空范围除外，它返回空结果）；不带内容的 `put_object`（创建文件夹时发送的调用）以 `CreateEmpty` 传输。
+任何请求都不指定文件。内容只通过下文的 v1.12 请求传输；不带内容的 `put_object`（即创建文件夹所发送的请求）以 `CreateEmpty` 传输，v1.11 也支持它。
 
 响应是有界的：`List` 返回一页及其续页令牌；`Buckets` 和 `Versions` 最多包含 10,000 条，超过时报错而不是截断；大小估算最多遍历 100,000 个对象，并在截断时注明；`DeletePrefix` 删除该前缀下的所有对象，但不删除启用版本控制的存储桶中的旧版本，并返回数量；如有对象未能删除，则返回错误。预签名 URL 会把访问权交给持有者，不得写入日志。
 
 没有 `object_store_api` 的驱动返回 `UnsupportedMethod`（`Driver does not support object storage`）。宿主会以 `VersionMismatch`（`object storage requests require driver RPC protocol 1.11 or newer`）拒绝协商了更旧次版本号的会话中的请求。客户端仅在 v1.11 或更高版本、且驱动声明了 `OBJECT_STORAGE` 时提供对象存储；否则 `IpcConnection` 会清除该能力。
+
+### 对象内容（v1.12+）
+
+v1.12 分块读写对象，变体追加在 `ObjectStore` 内部枚举的末尾。
+
+| 请求 | 响应 |
+| --- | --- |
+| `ReadBegin { bucket, key, range }` | `ReadStarted { transfer_id, size, data }`, `Preparing { transfer_id, size }` |
+| `ReadChunk { transfer_id, offset }` | `ReadData { data }`, `Preparing { transfer_id, size }` |
+| `WriteBegin { bucket, key, content_type, size }` | `WriteStarted { transfer_id }` |
+| `WriteChunk { transfer_id, offset, data }` | `Done` |
+| `WriteCommit { transfer_id }` | `Done`, `Committing` |
+| `EndTransfer { transfer_id }` | `Done` |
+| `RangeReads` | `RangeReads { supported }` |
+
+内容在驱动套接字上是原始字节，在 JSON 消息中是 base64。一个请求或响应最多携带 2 MiB 内容。
+
+**读取。** `range` 是左闭右开的字节范围，读取整个对象时为空，超出对象的部分会被截断。`size` 是正在读取内容的长度，`data` 是第一个分块；没有 `transfer_id` 时，这就是全部内容。从已接收的偏移量继续发送 `ReadChunk`，直到收到 `size` 个字节。所有分块都属于对象的同一个版本：如果对象在读取中途发生变化，读取失败，不会混合内容。存储不支持范围读取的服务端会先把整个对象复制到临时文件，在副本就绪之前返回 `Preparing`。
+
+**写入。** `WriteBegin` 声明大小。分块按顺序到达，并在服务端的临时文件中等待；`WriteCommit` 之前没有任何内容进入存储，`WriteCommit` 会把整个文件交给 `upload_object`。只要响应是 `Committing`，就再次发送 `WriteCommit`。正在进行的提交无法放弃。
+
+**清理。** 任一步骤失败都会结束传输。`EndTransfer`、关闭会话、连接丢失、停止服务以及 10 分钟没有请求同样如此。被结束的写入不会存储任何内容，其临时文件会被删除。
+
+**限制。** 写入的对象，或为读取而复制的对象，最大 5 GiB，即一次 S3 `PutObject` 所能接受的大小。一个会话最多同时进行 8 个传输、占用 5 GiB 临时文件，服务端最多 64 个和 10 GiB。范围读取不保留任何文件，也没有大小限制。
+
+对于协商了更旧次版本号的会话，宿主以 `VersionMismatch`（`object content requests require driver RPC protocol 1.12 or newer`）拒绝这些请求。在这样的会话中，`IpcConnection` 对内容操作返回 `NotSupported`，且不发送任何帧。`IpcConnection` 在会话打开时发送一次 `RangeReads`，本地文件由它自己读写：不会发送任何路径。
 
 ## 认证提供程序 RPC 契约
 

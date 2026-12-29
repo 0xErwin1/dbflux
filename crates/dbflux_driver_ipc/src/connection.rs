@@ -18,8 +18,8 @@ use dbflux_core::{
 };
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, protocol_carries_cell_expressions,
-    protocol_carries_object_store, protocol_carries_request_row_limit,
-    protocol_carries_root_sections,
+    protocol_carries_object_content, protocol_carries_object_store,
+    protocol_carries_request_row_limit, protocol_carries_root_sections,
 };
 use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_ipc::{DRIVER_RPC_VERSION, ProtocolVersion};
@@ -45,6 +45,7 @@ pub struct IpcConnection {
     /// Whether the remote driver declares object storage on a session that
     /// carries the v1.11 object requests.
     exposes_object_store: bool,
+    pub(crate) range_reads: bool,
     /// The remote declaration, fetched on first use. A driver declares its
     /// sections once per connection, and the sidebar reads them on every
     /// rebuild, so a round trip per read would block it on the socket.
@@ -123,6 +124,7 @@ impl IpcConnection {
             forwards_row_limit,
             exposes_root_sections,
             exposes_object_store,
+            range_reads: false,
             root_sections: OnceLock::new(),
             sql_services: SqlServices::default(),
             snapshot_authority: dbflux_core::SchemaSnapshotAuthority::Unknown,
@@ -151,6 +153,11 @@ impl IpcConnection {
     ) -> Self {
         self.sql_services = SqlServices { dialect, language };
         self
+    }
+
+    /// Whether the session carries object content.
+    pub(crate) fn carries_object_content(&self) -> bool {
+        self.exposes_object_store && protocol_carries_object_content(self.client.selected_version())
     }
 
     #[allow(clippy::result_large_err)]

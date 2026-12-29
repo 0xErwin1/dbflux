@@ -1,0 +1,82 @@
+//! The temporary files of transfers: private to this user, named here and
+//! removed with the transfer that made them.
+
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use dbflux_core::DbError;
+
+const PREFIX: &str = "transfer-";
+
+pub(super) struct SpoolFile {
+    path: PathBuf,
+}
+
+impl SpoolFile {
+    /// A new empty file in `directory`, and its handle for writing.
+    #[allow(clippy::result_large_err)]
+    pub(super) fn create(directory: &Path) -> Result<(Self, File), DbError> {
+        let path = directory.join(format!("{PREFIX}{}", uuid::Uuid::new_v4()));
+        let created = make_private(directory).and_then(|()| {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(&path)
+        });
+
+        match created {
+            Ok(file) => Ok((Self { path }, file)),
+            Err(error) => Err(DbError::query_failed(format!(
+                "the server could not create a temporary file for the transfer: {error}"
+            ))),
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn remove(&self) {
+        remove(&self.path);
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+fn make_private(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        directory,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    Ok(())
+}
+
+/// Removes what a process that stopped without cleaning left in `directory`.
+pub(super) fn remove_left_over(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(PREFIX) {
+            remove(&entry.path());
+        }
+    }
+}
+
+fn remove(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!(
+            "Failed to remove the temporary file {}: {error}",
+            path.display()
+        );
+    }
+}

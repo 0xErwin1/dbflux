@@ -154,7 +154,7 @@ pub use core::{
     SourceContextSpec, SourceQueryMode, StatementLocator, TaskBusy, TaskHandle, TaskId, TaskKind,
     TaskManager, TaskRequest, TaskSlot, TaskSnapshot, TaskStatus, TaskTarget, TransactionStateNote,
     Value, VersioningStatus, byte_offset_to_line_column, char_position_to_byte_offset,
-    redact_uri_credentials, sanitize_uri,
+    object_changed_while_read, redact_uri_credentials, sanitize_uri,
 };
 pub use core::{is_windows_device, safe_file_name, safe_launch_file_name};
 

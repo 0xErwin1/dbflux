@@ -1,7 +1,7 @@
 use crate::audit::AuditEventEmitDto;
 use crate::envelope::{
     DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_V1_11,
-    ProtocolVersion,
+    DRIVER_RPC_V1_12, ProtocolVersion,
 };
 use crate::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_core::{
@@ -980,6 +980,14 @@ pub fn protocol_carries_cell_expressions(version: ProtocolVersion) -> bool {
 pub fn protocol_carries_object_store(version: ProtocolVersion) -> bool {
     version.major > DRIVER_RPC_V1_11.major
         || (version.major == DRIVER_RPC_V1_11.major && version.minor >= DRIVER_RPC_V1_11.minor)
+}
+
+/// Whether the object content requests of `ObjectStore` (reading and writing an
+/// object in chunks) are available on a session that negotiated `version`.
+/// Introduced in v1.12; a v1.11 peer cannot decode them.
+pub fn protocol_carries_object_content(version: ProtocolVersion) -> bool {
+    version.major > DRIVER_RPC_V1_12.major
+        || (version.major == DRIVER_RPC_V1_12.major && version.minor >= DRIVER_RPC_V1_12.minor)
 }
 
 /// Request envelope for driver RPC operations.

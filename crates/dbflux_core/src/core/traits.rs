@@ -1092,6 +1092,14 @@ pub struct BucketCreateOutcome {
     pub warnings: Vec<String>,
 }
 
+/// The failure of a read whose object was replaced while it was being read.
+pub fn object_changed_while_read() -> DbError {
+    DbError::query_failed(
+        "The object changed while it was being read, so what was read was discarded. Read it \
+         again.",
+    )
+}
+
 /// Object-storage capability exposed by drivers in
 /// `DatabaseCategory::ObjectStorage` (e.g. AWS S3, Cloudflare R2, MinIO).
 ///
@@ -1153,6 +1161,32 @@ pub trait ObjectStoreConnection: Send + Sync {
         let end = usize::try_from(range.end).map_or(length, |end| end.min(length));
 
         Ok(body.get(start..end).map(<[u8]>::to_vec).unwrap_or_default())
+    }
+
+    /// [`Self::get_object_range`] of the one version of the object that
+    /// `version` describes, for a read made of several ranges: it fails when
+    /// the object is no longer that version, so two are never mixed.
+    ///
+    /// The default reads the range and then asks for the metadata again. A
+    /// store with conditional reads overrides it.
+    fn get_object_range_of_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+        version: &ObjectMetadata,
+    ) -> Result<Vec<u8>, DbError> {
+        let bytes = self.get_object_range(bucket, key, range)?;
+        let now = self.head_object(bucket, key)?;
+
+        if now.etag != version.etag
+            || now.size_bytes != version.size_bytes
+            || now.last_modified != version.last_modified
+        {
+            return Err(object_changed_while_read());
+        }
+
+        Ok(bytes)
     }
 
     /// Whether `get_object_range` fetches only the requested bytes.

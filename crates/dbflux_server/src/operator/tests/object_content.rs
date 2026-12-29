@@ -1,0 +1,604 @@
+//! The content of S3 objects over the tunnel: chunked reads and writes, their
+//! limits, their cleanup and their one audit row, through the wire protocol.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use dbflux_core::EnvironmentRule;
+use dbflux_ipc::{Content, TransferLimits};
+use serde_json::{Value as Json, json};
+
+use super::harness::{FakeDatabase, Harness, Peer, ProfileSetup};
+
+/// Four bytes a chunk, so a few bytes are already many chunks.
+fn limits() -> TransferLimits {
+    TransferLimits {
+        chunk_bytes: 4,
+        max_object_bytes: 64,
+        max_per_owner: 2,
+        max_total: 3,
+        max_owner_spool_bytes: 80,
+        max_total_spool_bytes: 100,
+        commit_wait: Duration::from_millis(50),
+        ..TransferLimits::default()
+    }
+}
+
+struct Machine {
+    harness: Harness,
+    peer: Peer,
+    session: String,
+}
+
+impl Machine {
+    async fn start() -> Self {
+        Self::start_with(ProfileSetup::default()).await
+    }
+
+    async fn start_with(mut setup: ProfileSetup) -> Self {
+        setup.transfer_limits.get_or_insert_with(limits);
+        let harness = Harness::start_with(FakeDatabase::new(), setup).await;
+        let mut peer = harness.full_peer().await;
+        let session = peer.open_session(&harness.profile_id).await;
+        Self {
+            harness,
+            peer,
+            session,
+        }
+    }
+
+    async fn send(&mut self, request: Json) -> Json {
+        self.peer
+            .call(json!({"op": "driver_request", "session_id": self.session,
+                "body": {"ObjectStore": request}}))
+            .await
+    }
+
+    /// The answer's object storage body, or the failure text of the driver.
+    async fn ask(&mut self, request: Json) -> Result<Json, String> {
+        let answer = self.send(request).await;
+        if let Some(message) = answer["body"]["Error"]["message"].as_str() {
+            return Err(message.to_string());
+        }
+        match &answer["body"]["ObjectStore"] {
+            Json::Null => Err(answer.to_string()),
+            body => Ok(body.clone()),
+        }
+    }
+
+    async fn begin_write(&mut self, key: &str, size: usize) -> Result<String, String> {
+        let started = self.ask(write_begin(key, size)).await?;
+        Ok(started["WriteStarted"]["transfer_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a transfer id: {started}"))
+            .to_string())
+    }
+
+    async fn chunk(&mut self, id: &str, offset: usize, data: &[u8]) -> Result<Json, String> {
+        self.ask(json!({"WriteChunk": {
+            "transfer_id": id, "offset": offset, "data": content(data),
+        }}))
+        .await
+    }
+
+    async fn commit(&mut self, id: &str) -> Result<Json, String> {
+        loop {
+            let answer = self
+                .ask(json!({"WriteCommit": {"transfer_id": id}}))
+                .await?;
+            if answer != "Committing" {
+                return Ok(answer);
+            }
+        }
+    }
+
+    async fn write(&mut self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let id = self.begin_write(key, bytes.len()).await?;
+        for (index, data) in bytes.chunks(4).enumerate() {
+            self.chunk(&id, index * 4, data).await?;
+        }
+        assert_eq!(self.commit(&id).await?, "Done");
+        Ok(())
+    }
+
+    async fn read(&mut self, key: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+        let started = self.ask(read_begin(key, range)).await?;
+        let (id, size, mut bytes) = match (&started["ReadStarted"], &started["Preparing"]) {
+            (Json::Null, preparing) => (
+                preparing["transfer_id"].clone(),
+                preparing["size"].as_u64().expect("a size"),
+                Vec::new(),
+            ),
+            (first, _) => (
+                first["transfer_id"].clone(),
+                first["size"].as_u64().expect("a size"),
+                bytes_of(&first["data"]),
+            ),
+        };
+        while (bytes.len() as u64) < size {
+            let next = self
+                .ask(json!({"ReadChunk": {"transfer_id": id, "offset": bytes.len()}}))
+                .await?;
+            if next["Preparing"] != Json::Null {
+                continue;
+            }
+            let data = bytes_of(&next["ReadData"]["data"]);
+            assert!(!data.is_empty() && data.len() <= 4, "{next}");
+            bytes.extend(data);
+        }
+        Ok(bytes)
+    }
+
+    fn stored(&self, key: &str) -> Option<Vec<u8>> {
+        self.harness.database.bucket.read(key)
+    }
+
+    fn put(&self, key: &str, bytes: &[u8]) {
+        self.harness.database.bucket.put(key, bytes);
+    }
+
+    fn spooled(&self) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(self.harness.server.transfers.directory())
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The audit rows that name `key`, one text each.
+    async fn rows(&self, key: &str) -> Vec<String> {
+        let resource = format!("s3://reports/{key}");
+        self.harness
+            .audit_rows()
+            .await
+            .into_iter()
+            .filter(|row| row.action.as_deref() == Some("operator_driver_request"))
+            .map(|row| format!("{row:?}"))
+            .filter(|row| row.contains(&resource))
+            .collect()
+    }
+}
+
+fn content(bytes: &[u8]) -> Json {
+    serde_json::to_value(Content(bytes.to_vec())).expect("content serializes")
+}
+
+fn bytes_of(value: &Json) -> Vec<u8> {
+    serde_json::from_value::<Content>(value.clone())
+        .unwrap_or_else(|_| panic!("content: {value}"))
+        .0
+}
+
+fn write_begin(key: &str, size: usize) -> Json {
+    json!({"WriteBegin": {"bucket": "reports", "key": key, "content_type": "text/plain",
+        "size": size}})
+}
+
+fn read_begin(key: &str, range: Option<(u64, u64)>) -> Json {
+    json!({"ReadBegin": {"bucket": "reports", "key": key, "range": range}})
+}
+
+/// Waits for what another task of the daemon does.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{what} did not happen");
+}
+
+#[tokio::test]
+async fn an_empty_a_small_and_a_many_chunk_object_round_trip() {
+    let mut machine = Machine::start().await;
+
+    for (key, bytes) in [
+        ("empty", &b""[..]),
+        ("small", b"abc"),
+        ("many", b"0123456789abcdefg"),
+    ] {
+        machine.write(key, bytes).await.expect("write");
+
+        assert_eq!(machine.stored(key).as_deref(), Some(bytes), "{key}");
+        assert_eq!(machine.read(key, None).await.expect("read"), bytes, "{key}");
+    }
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+}
+
+#[tokio::test]
+async fn a_range_is_clamped_to_the_object() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"0123456789");
+
+    for (range, expected) in [
+        ((2, 9), &b"2345678"[..]),
+        ((8, 100), b"89"),
+        ((10, 20), b""),
+    ] {
+        assert_eq!(
+            machine.read("k", Some(range)).await.expect("read"),
+            expected,
+            "{range:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_object_has_one_audit_row_with_its_size_and_no_content() {
+    let mut machine = Machine::start().await;
+
+    machine
+        .write("w", b"topsecretcontent")
+        .await
+        .expect("write");
+    machine.put("r", b"othersecretbytes");
+    machine.read("r", None).await.expect("read");
+
+    for (key, class) in [("w", "Write"), ("r", "Read")] {
+        let rows = machine.rows(key).await;
+        assert_eq!(rows.len(), 1, "{key}: {rows:?}");
+        let row = &rows[0];
+        assert!(row.contains(class) && row.contains("success"), "{row}");
+        assert!(row.contains("\\\"size\\\":16"), "{row}");
+        assert!(
+            !row.contains("secret")
+                && !row.contains(content(b"topsecretcontent").as_str().unwrap()),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_ranges_read_of_one_open_object_are_one_audit_row() {
+    let mut machine = Machine::start().await;
+    machine.put("table.csv", b"0123456789abcdef");
+
+    for range in [(0, 3), (4, 16), (2, 4)] {
+        machine.read("table.csv", Some(range)).await.expect("read");
+    }
+
+    assert_eq!(machine.rows("table.csv").await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_object_that_changes_in_the_middle_of_a_read_fails_and_is_not_mixed() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"0123456789");
+    machine
+        .harness
+        .database
+        .bucket
+        .replace_after_reads(2, b"ABCDEFGHIJ");
+
+    let failure = machine.read("k", None).await.expect_err("the read fails");
+
+    assert!(failure.contains("changed"), "{failure}");
+    let rows = machine.rows("k").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("failure"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_store_that_cannot_read_ranges_is_read_from_one_copy() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"0123456789");
+    machine
+        .harness
+        .database
+        .bucket
+        .no_ranges
+        .store(true, Ordering::SeqCst);
+    machine
+        .harness
+        .database
+        .bucket
+        .replace_after_reads(1, b"ABCDEFGHIJ");
+
+    let supported = machine.ask(json!("RangeReads")).await.expect("answered");
+    let bytes = machine.read("k", None).await.expect("read");
+
+    assert_eq!(supported["RangeReads"]["supported"], false);
+    assert_eq!(bytes, b"0123456789");
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+    assert_eq!(machine.rows("k").await.len(), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_stored_before_the_commit() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"old");
+
+    let id = machine.begin_write("k", 6).await.expect("begin");
+    machine.chunk(&id, 0, b"new ").await.expect("chunk");
+    machine.chunk(&id, 4, b"ab").await.expect("chunk");
+
+    assert_eq!(machine.stored("k").as_deref(), Some(&b"old"[..]));
+    assert_eq!(machine.spooled().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&machine.spooled()[0]), 0o600);
+        assert_eq!(mode(machine.harness.server.transfers.directory()), 0o700);
+    }
+    assert_eq!(machine.commit(&id).await.expect("commit"), "Done");
+    assert_eq!(machine.stored("k").as_deref(), Some(&b"new ab"[..]));
+}
+
+#[tokio::test]
+async fn a_write_that_fails_half_way_keeps_the_old_object_and_no_file() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"old");
+
+    // A chunk out of place, one past the size, an early commit, a store that
+    // refuses, and a client that gives up.
+    for (offset, data) in [(4, &b"abcd"[..]), (0, b"abcdefgh")] {
+        let id = machine.begin_write("k", 6).await.expect("begin");
+        machine.chunk(&id, offset, data).await.expect_err("refused");
+        machine.commit(&id).await.expect_err("the transfer ended");
+    }
+    let short = machine.begin_write("k", 6).await.expect("begin");
+    machine.chunk(&short, 0, b"abcd").await.expect("chunk");
+    machine.commit(&short).await.expect_err("incomplete");
+
+    machine
+        .harness
+        .database
+        .bucket
+        .refuse_upload
+        .store(true, Ordering::SeqCst);
+    let failure = machine.write("k", b"new").await.expect_err("refused");
+    assert!(failure.contains("the store refused"), "{failure}");
+
+    let abandoned = machine.begin_write("k", 6).await.expect("begin");
+    machine
+        .ask(json!({"EndTransfer": {"transfer_id": abandoned}}))
+        .await
+        .expect("ended");
+
+    assert_eq!(machine.stored("k").as_deref(), Some(&b"old"[..]));
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+    let rows = machine.rows("k").await;
+    assert_eq!(rows.len(), 5, "one a write: {rows:?}");
+    assert!(rows.iter().all(|row| row.contains("failure")), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_lost_link_in_the_middle_of_a_write_keeps_the_old_object_and_no_file() {
+    let mut machine = Machine::start().await;
+    machine.put("k", b"old");
+    let id = machine.begin_write("k", 6).await.expect("begin");
+    machine.chunk(&id, 0, b"new ").await.expect("chunk");
+    let other = machine.harness.full_peer().await;
+    let Machine {
+        harness,
+        peer,
+        session: _,
+    } = machine;
+
+    drop(peer);
+    let directory = harness.server.transfers.directory().to_path_buf();
+    eventually("the spooled file's removal", || {
+        std::fs::read_dir(&directory).is_ok_and(|mut entries| entries.next().is_none())
+    })
+    .await;
+
+    assert_eq!(
+        harness.database.bucket.read("k").as_deref(),
+        Some(&b"old"[..])
+    );
+    drop(other);
+}
+
+#[tokio::test]
+async fn closing_the_session_or_stopping_the_daemon_cleans_every_transfer() {
+    let mut machine = Machine::start().await;
+    let id = machine.begin_write("k", 6).await.expect("begin");
+    machine.chunk(&id, 0, b"new ").await.expect("chunk");
+    let session = machine.session.clone();
+    machine
+        .peer
+        .call(json!({"op": "close_session", "session_id": session}))
+        .await;
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+
+    let mut machine = Machine::start().await;
+    machine.begin_write("k", 6).await.expect("begin");
+    let errors = machine
+        .harness
+        .server
+        .close_sessions(Duration::from_secs(5))
+        .await;
+
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+    assert_eq!(machine.rows("k").await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_idle_transfer_is_ended_and_its_file_removed() {
+    let mut machine = Machine::start_with(ProfileSetup {
+        transfer_limits: Some(TransferLimits {
+            idle_timeout: Duration::from_millis(100),
+            ..limits()
+        }),
+        ..ProfileSetup::default()
+    })
+    .await;
+    let id = machine.begin_write("k", 6).await.expect("begin");
+
+    eventually("the idle transfer's removal", || {
+        machine.spooled().is_empty()
+    })
+    .await;
+
+    machine.chunk(&id, 0, b"new ").await.expect_err("it ended");
+}
+
+#[tokio::test]
+async fn the_limits_refuse_a_transfer_before_any_content() {
+    let mut machine = Machine::start().await;
+
+    let large = machine.begin_write("k", 65).await.expect_err("too large");
+    assert!(large.contains("64"), "{large}");
+    machine.begin_write("a", 30).await.expect("first");
+    machine.begin_write("b", 30).await.expect("second");
+    let third = machine
+        .begin_write("c", 1)
+        .await
+        .expect_err("per connection");
+    assert!(third.contains("2"), "{third}");
+
+    let other = machine.harness.full_peer().await;
+    let mut other = other;
+    let session = other.open_session(&machine.harness.profile_id).await;
+    let answer = other
+        .call(json!({"op": "driver_request", "session_id": session,
+            "body": {"ObjectStore": write_begin("d", 50)}}))
+        .await;
+    assert!(
+        answer["body"]["Error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("100")),
+        "in total: {answer}"
+    );
+    assert_eq!(machine.spooled().len(), 2);
+}
+
+#[tokio::test]
+async fn a_read_only_connection_reads_content_and_writes_none() {
+    let mut machine = Machine::start_with(ProfileSetup {
+        read_only: true,
+        ..ProfileSetup::default()
+    })
+    .await;
+    machine.put("k", b"old");
+
+    assert_eq!(machine.read("k", None).await.expect("read"), b"old");
+    let refused = machine.send(write_begin("k", 3)).await;
+
+    assert_eq!(refused["code"], "read_only", "{refused}");
+    assert_eq!(machine.spooled(), Vec::<std::path::PathBuf>::new());
+    let rows = machine.rows("k").await;
+    assert_eq!(rows.len(), 2, "the read and the refusal: {rows:?}");
+}
+
+#[tokio::test]
+async fn a_typed_confirmation_is_asked_once_and_names_the_object() {
+    let mut machine = Machine::start_with(ProfileSetup {
+        name: Some("prod-files"),
+        environment_rule: Some(EnvironmentRule::TypedConfirmation),
+        ..ProfileSetup::default()
+    })
+    .await;
+
+    let challenged = machine.send(write_begin("q1.csv", 6)).await;
+    assert_eq!(challenged["code"], "confirmation_required", "{challenged}");
+    let confirmed = machine
+        .peer
+        .call(
+            json!({"op": "driver_request", "session_id": machine.session,
+            "body": {"ObjectStore": write_begin("q1.csv", 6)},
+            "confirmation": {"token": challenged["confirmation"]["token"],
+                "phrase": "prod-files"}}),
+        )
+        .await;
+    let id = confirmed["body"]["ObjectStore"]["WriteStarted"]["transfer_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("started: {confirmed}"))
+        .to_string();
+    machine.chunk(&id, 0, b"abcd").await.expect("no second ask");
+    machine.chunk(&id, 4, b"ef").await.expect("no second ask");
+
+    assert_eq!(machine.commit(&id).await.expect("commit"), "Done");
+    let rows = machine.rows("q1.csv").await;
+    assert_eq!(rows.len(), 2, "the challenge and the write: {rows:?}");
+    assert!(rows.iter().any(|row| row.contains("confirmed")), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_slow_store_does_not_hold_up_the_session() {
+    let mut machine = Machine::start().await;
+    let release = machine.harness.database.bucket.hold_uploads();
+    let id = machine.begin_write("k", 3).await.expect("begin");
+    machine.chunk(&id, 0, b"new").await.expect("chunk");
+
+    let waiting = machine
+        .ask(json!({"WriteCommit": {"transfer_id": id}}))
+        .await
+        .expect("answered");
+    let listed = machine.ask(json!("ListBuckets")).await.expect("answered");
+    release.send(()).expect("release the upload");
+
+    assert_eq!(waiting, "Committing");
+    assert!(listed["Buckets"] != Json::Null, "{listed}");
+    assert_eq!(machine.commit(&id).await.expect("commit"), "Done");
+    assert_eq!(machine.stored("k").as_deref(), Some(&b"new"[..]));
+    assert_eq!(machine.rows("k").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_commit_under_way_when_the_link_drops_still_ends_in_its_audit_row() {
+    let mut machine = Machine::start().await;
+    let release = machine.harness.database.bucket.hold_uploads();
+    let id = machine.begin_write("k", 3).await.expect("begin");
+    machine.chunk(&id, 0, b"new").await.expect("chunk");
+    machine
+        .ask(json!({"WriteCommit": {"transfer_id": id}}))
+        .await
+        .expect("answered");
+    let session = machine.session.clone();
+    machine
+        .peer
+        .call(json!({"op": "close_session", "session_id": session}))
+        .await;
+
+    release.send(()).expect("release the upload");
+
+    eventually("the upload", || machine.stored("k").is_some()).await;
+    eventually("the spooled file's removal", || {
+        machine.spooled().is_empty()
+    })
+    .await;
+    for _ in 0..500 {
+        if !machine.rows("k").await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rows = machine.rows("k").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("success"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_deleted_prefix_names_how_many_objects_went() {
+    let mut machine = Machine::start().await;
+
+    machine
+        .ask(json!({"DeletePrefix": {"bucket": "reports", "prefix": "2026/"}}))
+        .await
+        .expect("deleted");
+
+    let rows = machine.rows("2026/").await;
+    assert!(rows[0].contains("\\\"deleted_count\\\":3"), "{rows:?}");
+}
+
+#[test]
+fn a_debug_of_a_message_shows_neither_content_nor_a_signed_url() {
+    let content = format!("{:?}", Content(b"topsecret".to_vec()));
+    let url = format!(
+        "{:?}",
+        dbflux_ipc::ObjectStoreResponse::Presigned {
+            url: dbflux_ipc::SignedUrl("https://x.invalid/?sig=topsecret".to_string())
+        }
+    );
+
+    assert!(!content.contains("116"), "{content}");
+    assert!(!url.contains("topsecret"), "{url}");
+}

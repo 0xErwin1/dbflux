@@ -8,7 +8,7 @@ use dbflux_core::{
 };
 use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
 
-use crate::test_support::replies::driver_response;
+use crate::test_support::replies::{driver_response, error};
 use crate::test_support::{FakeMachine, driver, metadata, remote_profile};
 
 fn connect_as(
@@ -499,6 +499,12 @@ fn an_object_store_profile_serves_the_object_store_through_the_machine() {
         declared,
         SchemaLoadingStrategy::SingleDatabase,
         |body, _| match body {
+            DriverRequestBody::ObjectStore(ObjectStoreRequest::RangeReads) => driver_response(
+                DriverResponseBody::ObjectStore(ObjectStoreResponse::RangeReads {
+                    supported: true,
+                }),
+                None,
+            ),
             DriverRequestBody::ObjectStore(ObjectStoreRequest::Delete { .. }) => driver_response(
                 DriverResponseBody::ObjectStore(ObjectStoreResponse::Done),
                 None,
@@ -516,5 +522,57 @@ fn an_object_store_profile_serves_the_object_store_through_the_machine() {
         .delete_object("reports", "q1.csv")
         .expect("delete");
 
-    assert_eq!(machine.tunnelled().len(), 1);
+    assert_eq!(machine.tunnelled().len(), 2);
+}
+
+/// A machine limits how fast it is asked. A large transfer is many requests, so
+/// a step of one that was not run is sent again; any other request is not.
+#[test]
+fn a_rate_limited_step_of_a_transfer_is_sent_again() {
+    use dbflux_ipc::daemon_socket::error_code;
+    use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
+
+    let mut declared = metadata();
+    declared.category = DatabaseCategory::ObjectStorage;
+    declared.capabilities = DriverCapabilities::OBJECT_STORAGE;
+    let mut refused_steps = 2;
+    let machine = FakeMachine::describing(
+        declared,
+        SchemaLoadingStrategy::SingleDatabase,
+        move |body, _| {
+            let answer =
+                |response| driver_response(DriverResponseBody::ObjectStore(response), None);
+            match body {
+                DriverRequestBody::ObjectStore(ObjectStoreRequest::RangeReads) => {
+                    answer(ObjectStoreResponse::RangeReads { supported: true })
+                }
+                DriverRequestBody::ObjectStore(ObjectStoreRequest::ReadBegin { .. })
+                    if refused_steps > 0 =>
+                {
+                    refused_steps -= 1;
+                    error(error_code::RATE_LIMITED, "too fast")
+                }
+                DriverRequestBody::ObjectStore(ObjectStoreRequest::ReadBegin { .. }) => {
+                    answer(ObjectStoreResponse::ReadStarted {
+                        transfer_id: None,
+                        size: 2,
+                        data: dbflux_ipc::Content(b"ok".to_vec()),
+                    })
+                }
+                _ => error(error_code::RATE_LIMITED, "too fast"),
+            }
+        },
+    );
+    let connection = driver(&machine, None)
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("the connection opens");
+    let store = connection.object_store_api().expect("the object store");
+
+    let bytes = store.get_object("reports", "q1.csv").expect("read");
+    let asked_before = machine.tunnelled().len();
+    let listed = store.list_buckets();
+
+    assert_eq!(bytes, b"ok");
+    assert!(listed.is_err());
+    assert_eq!(machine.tunnelled().len(), asked_before + 1);
 }

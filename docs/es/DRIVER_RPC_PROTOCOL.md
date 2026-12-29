@@ -113,7 +113,7 @@ las versiones menores se negocian de forma determinista dentro de esa línea
 mayor. Hasta v1.7 las versiones menores son aditivas; v1.8 es una corrección
 del formato de wire que cambia cómo se codifican algunos payloads existentes, y
 toda forma que se decodificaba antes es idéntica byte a byte (ver **Corrección
-del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo).
+del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo). v1.12 es aditiva: añade variantes a esos dos enums para el contenido de los objetos (ver **Contenido de objetos** más abajo).
 
 Solicitud del cliente:
 
@@ -409,11 +409,37 @@ v1.10 añade dos variantes de solicitud, `InsertRowV2 { insert }` y `UpdateRowV2
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-Ninguna solicitud nombra un archivo ni lleva el contenido de un objeto. `download_object`, `upload_object`, `get_object`, `get_object_range` y un `put_object` con contenido devuelven `NotSupported` sin enviar ningún frame, salvo un rango vacío, que devuelve un resultado vacío; un `put_object` sin contenido, lo que envía la creación de una carpeta, viaja como `CreateEmpty`.
+Ninguna solicitud nombra un archivo. El contenido viaja solo en las solicitudes v1.12 de más abajo; un `put_object` sin contenido, lo que envía la creación de una carpeta, viaja como `CreateEmpty`, que v1.11 también atiende.
 
 Las respuestas están acotadas: `List` responde una página y su token de continuación; `Buckets` y `Versions` contienen como máximo 10.000 entradas y fallan por encima de ese número en lugar de recortarse; una estimación de tamaño recorre como máximo 100.000 objetos e indica cuándo quedó truncada; `DeletePrefix` elimina todos los objetos bajo el prefijo, pero no sus versiones anteriores en un bucket con versiones, y responde un recuento; un objeto que no se pudo eliminar lo convierte en un error. Una URL prefirmada da acceso a quien la tenga y no debe registrarse en logs.
 
 Un driver sin `object_store_api` responde `UnsupportedMethod` (`Driver does not support object storage`). Un host rechaza la solicitud en una sesión que negoció una versión menor anterior con `VersionMismatch` (`object storage requests require driver RPC protocol 1.11 or newer`). El cliente ofrece el almacén de objetos solo en v1.11 o posterior y a un driver que declara `OBJECT_STORAGE`; en caso contrario `IpcConnection` borra esa capacidad.
+
+### Contenido de objetos (v1.12+)
+
+v1.12 lee y escribe objetos por fragmentos, con variantes añadidas al final de los enums internos de `ObjectStore`.
+
+| Solicitud | Respuesta |
+| --- | --- |
+| `ReadBegin { bucket, key, range }` | `ReadStarted { transfer_id, size, data }`, `Preparing { transfer_id, size }` |
+| `ReadChunk { transfer_id, offset }` | `ReadData { data }`, `Preparing { transfer_id, size }` |
+| `WriteBegin { bucket, key, content_type, size }` | `WriteStarted { transfer_id }` |
+| `WriteChunk { transfer_id, offset, data }` | `Done` |
+| `WriteCommit { transfer_id }` | `Done`, `Committing` |
+| `EndTransfer { transfer_id }` | `Done` |
+| `RangeReads` | `RangeReads { supported }` |
+
+El contenido son bytes crudos en el socket del driver y base64 donde los mensajes son JSON. Una solicitud o respuesta lleva como máximo 2 MiB de contenido.
+
+**Lectura.** `range` es un rango de bytes semiabierto, o ninguno para el objeto entero, y se recorta al objeto. `size` es la longitud de lo que se está leyendo y `data` su primer fragmento; sin `transfer_id`, eso es todo. Pide `ReadChunk` desde el offset recibido hasta que lleguen `size` bytes. Todos los fragmentos pertenecen a una misma versión del objeto: si cambia a mitad de camino, la lectura falla y no se mezcla nada. Un servidor cuyo almacén no puede leer rangos copia antes el objeto entero a un archivo temporal y responde `Preparing` hasta que la copia está lista.
+
+**Escritura.** `WriteBegin` anuncia el tamaño. Los fragmentos llegan en orden y esperan en un archivo temporal del lado que sirve; nada llega al almacén antes de `WriteCommit`, que entrega el archivo entero a `upload_object`. Envía `WriteCommit` de nuevo mientras la respuesta sea `Committing`. Un commit en curso no se puede abandonar.
+
+**Limpieza.** Un paso fallido termina la transferencia. También `EndTransfer`, cerrar la sesión, perder la conexión, detener el servidor y 10 minutos sin solicitudes. Una escritura terminada así no almacena nada y su archivo temporal se borra.
+
+**Límites.** Un objeto que se escribe, o que se copia para leerlo, ocupa como máximo 5 GiB, lo que acepta un `PutObject` de S3. Una sesión puede tener 8 transferencias y 5 GiB de archivos temporales en curso, y el servidor 64 y 10 GiB. Una lectura por rangos no guarda ningún archivo y no tiene límite de tamaño.
+
+Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`object content requests require driver RPC protocol 1.12 or newer`). En una sesión así `IpcConnection` devuelve `NotSupported` para el contenido sin enviar ningún frame. `IpcConnection` envía `RangeReads` una vez al abrir la sesión, y lee y escribe él mismo los archivos locales: no se envía ninguna ruta.
 
 ## Contrato RPC de auth-provider
 

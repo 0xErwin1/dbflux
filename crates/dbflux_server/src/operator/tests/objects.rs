@@ -2,6 +2,11 @@
 //! `ObjectStoreConnection` meets on the machine, through the wire protocol.
 //! Requests are written as the JSON a desktop sends.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
 use dbflux_core::{
     BucketCreateOptions, BucketCreateOutcome, BucketDetails, BucketInfo, BucketSizeEstimate,
     DbError, DeletePrefixOutcome, EnvironmentRule, ObjectListingPage, ObjectMetadata,
@@ -15,7 +20,78 @@ use super::harness::{FakeConnection, FakeDatabase, Harness, Peer, ProfileSetup};
 /// The URL the fake signs: it must reach the operator and nothing else.
 const SIGNED_URL: &str = "https://store.invalid/reports/q1.csv?X-Amz-Signature=topsecret";
 
+/// The objects the fake holds. A key it does not hold answers the fixed stubs
+/// of the rating tests.
+#[derive(Default)]
+pub(super) struct Bucket {
+    objects: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
+    replacement: Mutex<Option<(usize, Vec<u8>)>>,
+    pub(super) no_ranges: AtomicBool,
+    pub(super) refuse_upload: AtomicBool,
+    upload_gate: Mutex<Option<Receiver<()>>>,
+}
+
+impl Bucket {
+    pub(super) fn put(&self, key: &str, bytes: &[u8]) {
+        let mut objects = self.objects.lock().expect("objects");
+        let revision = objects.get(key).map_or(1, |(_, revision)| revision + 1);
+        objects.insert(key.to_string(), (bytes.to_vec(), revision));
+    }
+
+    pub(super) fn read(&self, key: &str) -> Option<Vec<u8>> {
+        let objects = self.objects.lock().expect("objects");
+        objects.get(key).map(|(bytes, _)| bytes.clone())
+    }
+
+    fn revision(&self, key: &str) -> Option<(u64, u64)> {
+        let objects = self.objects.lock().expect("objects");
+        objects
+            .get(key)
+            .map(|(bytes, revision)| (bytes.len() as u64, *revision))
+    }
+
+    /// Replaces the object read right after its `reads`th read.
+    pub(super) fn replace_after_reads(&self, reads: usize, bytes: &[u8]) {
+        *self.replacement.lock().expect("replacement") = Some((reads, bytes.to_vec()));
+    }
+
+    fn count_read(&self, key: &str) {
+        let mut replacement = self.replacement.lock().expect("replacement");
+        let due = replacement.as_mut().is_some_and(|(left, _)| {
+            *left -= 1;
+            *left == 0
+        });
+        if due && let Some((_, bytes)) = replacement.take() {
+            self.put(key, &bytes);
+        }
+    }
+
+    /// Holds the next upload until the returned sender says so.
+    pub(super) fn hold_uploads(&self) -> Sender<()> {
+        let (release, gate) = channel();
+        *self.upload_gate.lock().expect("gate") = Some(gate);
+        release
+    }
+}
+
 impl ObjectStoreConnection for FakeConnection {
+    fn supports_range_reads(&self) -> bool {
+        !self.database.bucket.no_ranges.load(Ordering::SeqCst)
+    }
+
+    fn get_object_range(
+        &self,
+        _bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, DbError> {
+        let bytes = self.database.bucket.read(key).unwrap_or_default();
+        self.database.bucket.count_read(key);
+        let end = (range.end as usize).min(bytes.len());
+        let start = (range.start as usize).min(end);
+        Ok(bytes[start..end].to_vec())
+    }
+
     fn list_buckets(&self) -> Result<Vec<BucketInfo>, DbError> {
         self.database.record("list_buckets");
         Ok(vec![BucketInfo {
@@ -40,12 +116,13 @@ impl ObjectStoreConnection for FakeConnection {
 
     fn head_object(&self, _bucket: &str, key: &str) -> Result<ObjectMetadata, DbError> {
         self.database.record("head_object");
+        let stored = self.database.bucket.revision(key);
         Ok(ObjectMetadata {
             key: key.to_string(),
-            size_bytes: 7,
+            size_bytes: stored.map_or(7, |(size, _)| size),
             content_type: None,
             last_modified: None,
-            etag: None,
+            etag: stored.map(|(_, revision)| revision.to_string()),
             storage_class: None,
             encryption: None,
             version_count: None,
@@ -60,11 +137,14 @@ impl ObjectStoreConnection for FakeConnection {
     fn download_object(
         &self,
         _bucket: &str,
-        _key: &str,
-        _dest: &std::path::Path,
+        key: &str,
+        dest: &std::path::Path,
     ) -> Result<u64, DbError> {
         self.database.record("download_object");
-        Ok(0)
+        let bytes = self.database.bucket.read(key).unwrap_or_default();
+        self.database.bucket.count_read(key);
+        std::fs::write(dest, &bytes).map_err(|error| DbError::query_failed(error.to_string()))?;
+        Ok(bytes.len() as u64)
     }
 
     fn put_object(
@@ -81,11 +161,28 @@ impl ObjectStoreConnection for FakeConnection {
     fn upload_object(
         &self,
         _bucket: &str,
-        _key: &str,
-        _source_path: &std::path::Path,
+        key: &str,
+        source_path: &std::path::Path,
         _content_type: Option<&str>,
     ) -> Result<(), DbError> {
         self.database.record("upload_object");
+        let gate = self
+            .database
+            .bucket
+            .upload_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(std::time::Duration::from_secs(20))
+                .map_err(|error| DbError::query_failed(error.to_string()))?;
+        }
+        if self.database.bucket.refuse_upload.load(Ordering::SeqCst) {
+            return Err(DbError::query_failed("the store refused the upload"));
+        }
+        let bytes =
+            std::fs::read(source_path).map_err(|error| DbError::query_failed(error.to_string()))?;
+        self.database.bucket.put(key, &bytes);
         Ok(())
     }
 
@@ -566,7 +663,7 @@ async fn the_tunnel_speaks_the_highest_protocol_both_sides_know() {
         }})
     };
 
-    for (offered, selected) in [(9, 9), (10, 10), (11, 11), (40, 11)] {
+    for (offered, selected) in [(9, 9), (10, 10), (11, 11), (12, 12), (40, 12)] {
         let answer = send(&mut peer, &session, hello(offered)).await;
         assert_eq!(
             answer["body"]["Hello"]["selected_version"]["minor"], selected,
