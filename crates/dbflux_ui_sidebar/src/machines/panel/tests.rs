@@ -301,7 +301,7 @@ fn connected_panel(cx: &mut TestAppContext) -> (Entity<MachinesPanel>, &mut Visu
 }
 
 #[gpui::test]
-fn a_machine_that_cannot_list_its_profiles_keeps_what_it_answered_and_loses_its_profiles(
+fn a_machine_that_cannot_list_its_profiles_keeps_what_it_answered_and_what_it_listed(
     cx: &mut TestAppContext,
 ) {
     let (panel, window) = connected_panel(cx);
@@ -320,11 +320,27 @@ fn a_machine_that_cannot_list_its_profiles_keeps_what_it_answered_and_loses_its_
         rows[0].listing_failure.as_deref(),
         Some("internal: profile file /etc/dbflux/profiles.toml, line 14: expected a string")
     );
-    assert!(rows[0].profiles.is_empty(), "no profile rows appear");
+    assert_eq!(rows[0].profiles.len(), 1, "what it listed before stays");
     assert!(
         panel.update(window, |panel, _| panel.listed_for_link.contains("m1")),
         "nothing asks again by itself"
     );
+}
+
+#[gpui::test]
+fn a_machine_whose_first_listing_fails_shows_no_profiles(cx: &mut TestAppContext) {
+    let (panel, window) = cx.add_window_view(|_, _| gpui::Empty);
+    let panel = panel.update(window, |_, cx| {
+        cx.new(|cx| MachinesPanel::with_host(Err("no host in this test".to_string()), cx))
+    });
+    panel.update(window, |panel, cx| {
+        panel.records = vec![record("m1", "vps-agents")];
+        panel.fail_listing("m1", "internal: x".to_string(), cx);
+    });
+
+    let rows = panel.update(window, |panel, _| panel.rows());
+    assert_eq!(rows[0].listing_failure.as_deref(), Some("internal: x"));
+    assert!(rows[0].profiles.is_empty());
 }
 
 #[gpui::test]
@@ -388,13 +404,14 @@ mod sessions {
     use dbflux_core::Connection;
     use dbflux_ipc::daemon_socket::{OperatorOp, OperatorReply, ProfileSummary, error_code};
     use dbflux_ipc::driver_protocol::{DriverHelloResponse, DriverRequestBody, DriverResponseBody};
-    use dbflux_machine_link::scripted::{ScriptedMachine, unscripted};
+    use dbflux_machine_link::scripted::{ScriptedMachine, fleet, unscripted};
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::app_state_entity::AppStateEntity;
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use uuid::Uuid;
 
     use super::super::MachinesPanel;
+    use crate::machines::model::MachineAction;
     use crate::machines::test_support::{
         KEY_FINGERPRINT, enrolled_machine, test_host_with_connector, wait_until,
     };
@@ -451,7 +468,11 @@ mod sessions {
     }
 
     fn machine(session_lost: Arc<AtomicBool>) -> ScriptedMachine {
-        ScriptedMachine::new(move |op| match op {
+        ScriptedMachine::new(move |op| answer(op, session_lost.load(Ordering::SeqCst)))
+    }
+
+    fn answer(op: &OperatorOp, session_lost: bool) -> OperatorReply {
+        match op {
             OperatorOp::ListProfiles => OperatorReply::Profiles {
                 profiles: vec![ProfileSummary {
                     id: "remote-1".to_string(),
@@ -469,11 +490,9 @@ mod sessions {
             OperatorOp::CloseSession { session_id } => OperatorReply::SessionClosed {
                 session_id: session_id.clone(),
             },
-            OperatorOp::DriverRequest { body, .. } => {
-                answer_driver(body, session_lost.load(Ordering::SeqCst))
-            }
+            OperatorOp::DriverRequest { body, .. } => answer_driver(body, session_lost),
             other => unscripted(other),
-        })
+        }
     }
 
     struct Linked {
@@ -766,5 +785,205 @@ mod sessions {
             .expect("the fingerprint matches");
         host.connect(record.id()).expect("the link starts");
         record
+    }
+
+    fn refuses_to_list(machine: &ScriptedMachine) {
+        machine.answer_with(|op| match op {
+            OperatorOp::ListProfiles => OperatorReply::Error {
+                code: error_code::INTERNAL.to_string(),
+                message: "no profile file".to_string(),
+                confirmation: None,
+                file_kind: None,
+            },
+            other => answer(other, false),
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_listing_keeps_the_open_connection_and_what_was_listed(cx: &mut TestAppContext) {
+        let (linked, window) = open(cx, Arc::new(AtomicBool::new(false)));
+        connect(&linked, window);
+        window.run_until_parked();
+
+        refuses_to_list(&linked.machine);
+        let panel = linked._panel.clone();
+        panel.update(window, |panel, cx| {
+            let id = panel.records[0].id().to_string();
+            panel.reload_listing(&id, cx);
+        });
+        wait_until(window, |window| {
+            panel.read_with(window, |panel, _| !panel.listing_failures.is_empty())
+        });
+        window.run_until_parked();
+
+        assert!(is_connected(&linked, window));
+        let row = panel.update(window, |panel, _| panel.rows().remove(0));
+        assert!(row.listing_failure.is_some());
+        assert_eq!(row.visible_profiles().len(), 1);
+        assert_eq!(row.inline_actions(), [MachineAction::CheckAgain]);
+        linked.app_state.read_with(window, |state, _| {
+            assert!(state.remote_profiles().get(linked.profile_id).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn unlinking_disconnects_a_machine_that_could_not_list(cx: &mut TestAppContext) {
+        let (linked, window) = open(cx, Arc::new(AtomicBool::new(false)));
+        connect(&linked, window);
+        window.run_until_parked();
+        refuses_to_list(&linked.machine);
+        let panel = linked._panel.clone();
+        let (id, host) = panel.read_with(window, |panel, _| {
+            (
+                panel.records[0].id().to_string(),
+                panel.host().expect("a host"),
+            )
+        });
+        panel.update(window, |panel, cx| panel.reload_listing(&id, cx));
+        wait_until(window, |window| {
+            panel.read_with(window, |panel, _| !panel.listing_failures.is_empty())
+        });
+
+        host.unlink(&id).expect("unlinks");
+        panel.update(window, |panel, cx| panel.refresh(cx));
+
+        wait_until(window, |window| !is_connected(&linked, window));
+    }
+
+    struct Pair {
+        machines: [ScriptedMachine; 2],
+        ids: [String; 2],
+        host: Arc<dbflux_app::machine_links::MachinesHost>,
+        app_state: Entity<AppStateEntity>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Pair {
+        fn new(cx: &mut TestAppContext) -> Self {
+            cx.executor().allow_parking();
+            cx.update(|cx| {
+                let host = cx.new(|_| dbflux_ui_base::toast::ToastHost::new());
+                cx.set_global(dbflux_ui_base::toast::ToastGlobal { host });
+            });
+            let machines = [
+                machine(Arc::new(AtomicBool::new(false))),
+                machine(Arc::new(AtomicBool::new(false))),
+            ];
+            let directory = tempfile::tempdir().expect("temp dir");
+            let fleet = fleet(
+                directory.path(),
+                &[("vps-agents", &machines[0]), ("staging", &machines[1])],
+            );
+            let host = Arc::new(
+                dbflux_app::machine_links::MachinesHost::new(fleet.links.clone()).expect("host"),
+            );
+            let ids = [0, 1].map(|index: usize| fleet.records[index].id().to_string());
+            let app_state = cx.update(|cx| {
+                cx.new(|_| {
+                    let runtime = StorageRuntime::in_memory().expect("storage");
+                    let mut state =
+                        AppStateEntity::new_with_storage_runtime(runtime).expect("app state");
+                    state.use_machines_host(host.clone());
+                    state
+                })
+            });
+            Self {
+                machines,
+                ids,
+                host,
+                app_state,
+                _directory: directory,
+            }
+        }
+
+        fn panel(&self, window: &mut VisualTestContext) -> Entity<MachinesPanel> {
+            let (host, state) = (self.host.clone(), self.app_state.clone());
+            window.update(|_, cx| {
+                cx.new(|cx| MachinesPanel::with_host_and_state(Ok(host), Some(state), cx))
+            })
+        }
+
+        fn pumps(&self) -> [usize; 2] {
+            [0, 1].map(|index: usize| {
+                count(&self.machines[index], |op| {
+                    matches!(op, OperatorOp::StoreStatus)
+                })
+            })
+        }
+
+        fn both_connected(&self) -> bool {
+            self.ids.iter().all(|id| {
+                matches!(
+                    self.host.link_state(id),
+                    Some(dbflux_machine_link::LinkState::Connected { .. })
+                )
+            })
+        }
+
+        fn lists(&self, index: usize, name: &str, window: &mut VisualTestContext) -> bool {
+            self.app_state.read_with(window, |state, _| {
+                state
+                    .remote_profiles()
+                    .for_machine(&self.ids[index])
+                    .iter()
+                    .any(|entry| entry.summary.name == name)
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn two_machines_connected_before_their_records_are_both_listed(cx: &mut TestAppContext) {
+        let pair = Pair::new(cx);
+        let (_, window) = cx.add_window_view(|_, _| gpui::Empty);
+        for id in &pair.ids {
+            pair.host.connect(id).expect("the link starts");
+        }
+        wait_unseen(|| pair.both_connected() && pair.pumps().iter().all(|count| *count > 0));
+
+        let _panel = pair.panel(window);
+
+        wait_until(window, |window| {
+            pair.lists(0, "shop-eu", window) && pair.lists(1, "shop-eu", window)
+        });
+    }
+
+    #[gpui::test]
+    fn two_machines_that_reconnect_at_once_are_both_listed_again(cx: &mut TestAppContext) {
+        let pair = Pair::new(cx);
+        let (_, window) = cx.add_window_view(|_, _| gpui::Empty);
+        let panel = pair.panel(window);
+        wait_until(window, |_| pair.both_connected());
+        for (index, id) in pair.ids.iter().enumerate() {
+            panel.update(window, |panel, cx| panel.reload_listing(id, cx));
+            wait_until(window, |window| pair.lists(index, "shop-eu", window));
+        }
+        let pumps = pair.pumps();
+
+        for scripted in &pair.machines {
+            scripted.answer_with(|op| match op {
+                OperatorOp::ListProfiles => OperatorReply::Profiles {
+                    profiles: vec![ProfileSummary {
+                        id: "remote-1".to_string(),
+                        name: "shop-us".to_string(),
+                        driver: "postgres".to_string(),
+                        environment: None,
+                        read_only: false,
+                        secret_source: "store".to_string(),
+                        driver_metadata: Some(metadata()),
+                    }],
+                },
+                other => answer(other, false),
+            });
+            scripted.drop_connections();
+        }
+        wait_unseen(|| {
+            let now = pair.pumps();
+            now[0] > pumps[0] && now[1] > pumps[1] && pair.both_connected()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        wait_until(window, |window| {
+            pair.lists(0, "shop-us", window) && pair.lists(1, "shop-us", window)
+        });
     }
 }

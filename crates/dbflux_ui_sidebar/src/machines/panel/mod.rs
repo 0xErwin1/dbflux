@@ -65,9 +65,10 @@ pub struct MachinesPanel {
     /// lists them or its link leaves the connected state. Nothing asks again
     /// by itself: the machine's row offers Check again.
     listing_failures: HashMap<String, String>,
-    /// Bumped by every listing request, so a slow answer cannot replace a
-    /// newer one.
+    /// Numbers the listing requests.
     listing_generation: u64,
+    /// Each machine's latest listing request: only its answer is taken.
+    latest_listings: HashMap<String, u64>,
     watchers: HashMap<String, Task<()>>,
     /// The connections a machine is removing or replacing a credential of.
     remote_busy: HashMap<uuid::Uuid, RemoteBusy>,
@@ -118,6 +119,7 @@ impl MachinesPanel {
             listed_for_link: HashSet::new(),
             listing_failures: HashMap::new(),
             listing_generation: 0,
+            latest_listings: HashMap::new(),
             watchers: HashMap::new(),
             remote_busy: HashMap::new(),
             event_followers: HashMap::new(),
@@ -272,6 +274,8 @@ impl MachinesPanel {
         self.retry_deadlines
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         self.event_followers
+            .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
+        self.latest_listings
             .retain(|id, _| machines.iter().any(|machine| machine.id() == id));
         let ids: Vec<String> = machines
             .iter()
@@ -460,6 +464,7 @@ impl MachinesPanel {
         };
         self.listing_generation += 1;
         let generation = self.listing_generation;
+        self.latest_listings.insert(machine_id.clone(), generation);
         let request = host.request(&machine_id, OperatorOp::ListProfiles);
 
         cx.spawn(async move |this, cx| {
@@ -474,7 +479,7 @@ impl MachinesPanel {
                 Err(error) => Err(error.to_string()),
             };
             this.update(cx, |this, cx| {
-                if this.listing_generation != generation {
+                if this.latest_listings.get(&machine_id) != Some(&generation) {
                     return;
                 }
                 match summaries {
@@ -493,10 +498,10 @@ impl MachinesPanel {
     }
 
     /// The machine could not list its profiles: the row says so, with what
-    /// the machine answered, and the profiles it listed before are gone.
+    /// the machine answered. What it listed before stays, and with it the open
+    /// connections, which a failed request says nothing about.
     fn fail_listing(&mut self, machine_id: &str, cause: String, cx: &mut Context<Self>) {
         self.listing_failures.insert(machine_id.to_string(), cause);
-        self.drop_listing(machine_id, cx);
         cx.notify();
     }
 
@@ -539,11 +544,6 @@ impl MachinesPanel {
     fn forget_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         self.listed_for_link.remove(machine_id);
         self.listing_failures.remove(machine_id);
-        self.drop_listing(machine_id, cx);
-    }
-
-    /// Forgets the profiles a machine listed, here and in the app state.
-    fn drop_listing(&mut self, machine_id: &str, cx: &mut Context<Self>) {
         self.listings.remove(machine_id);
         if let Some(app_state) = &self.app_state {
             let id = machine_id.to_string();

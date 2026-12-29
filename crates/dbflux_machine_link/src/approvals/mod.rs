@@ -79,10 +79,13 @@ impl ApprovalBook {
         }
         let since = self.since_read.take().unwrap_or_default();
         if let Some(items) = items {
+            // Replaying a call the user has opened must not mark it new again.
+            let fresh = self.fresh.clone();
             self.replace(items);
             for event in &since {
                 self.apply(event);
             }
+            self.fresh.retain(|id| fresh.contains(id));
         }
         true
     }

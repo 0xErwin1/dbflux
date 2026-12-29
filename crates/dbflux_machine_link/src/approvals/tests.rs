@@ -277,3 +277,18 @@ fn a_failed_read_keeps_the_list_and_stops_recording() {
     assert_eq!(ids(&book), ["a"]);
     assert!(book.since_read.is_none());
 }
+
+#[test]
+fn a_call_opened_during_a_read_is_not_marked_new_again() {
+    let mut book = ApprovalBook::new();
+    let read = book.begin_read();
+    book.apply(&OperatorEvent::ApprovalPending {
+        approval: approval("b", 20),
+    });
+    book.seen("b");
+
+    assert!(book.finish_read(read, Some(Vec::new())));
+
+    assert_eq!(ids(&book), ["b"]);
+    assert!(!book.is_fresh("b"));
+}

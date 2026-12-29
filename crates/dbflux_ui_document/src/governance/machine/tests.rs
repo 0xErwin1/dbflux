@@ -1095,3 +1095,49 @@ fn a_list_requested_before_a_push_does_not_undo_it(cx: &mut TestAppContext) {
 
     assert_eq!(row_ids(&opened, window), ["b", "c"]);
 }
+
+#[gpui::test]
+fn a_replaced_link_is_followed_again_and_decisions_come_back(cx: &mut TestAppContext) {
+    let (opened, window) = open_view(cx, vec![summary("a", "update_records", 100)]);
+    select(&opened, window, "a");
+    opened.host.disconnect(&opened.machine_id);
+    wait_for(window, &opened, |view| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| !source.reachable())
+    });
+
+    opened
+        .host
+        .reconnect(&opened.machine_id)
+        .expect("the link restarts");
+    let reachable = |view: &McpApprovalsView| {
+        view.machines
+            .source(&opened.machine_id)
+            .is_some_and(|source| source.reachable())
+    };
+    for _ in 0..300 {
+        // The view looks for the new link on a timer.
+        window
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        window.run_until_parked();
+        if window.update(|_, cx| reachable(opened.view.read(cx))) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(window.update(|_, cx| reachable(opened.view.read(cx))));
+
+    select(&opened, window, "a");
+    window.update(|window, cx| {
+        opened
+            .view
+            .update(cx, |view, cx| view.approve_selected(window, cx));
+    });
+    wait_for(window, &opened, |_| {
+        requests(&opened)
+            .iter()
+            .any(|op| matches!(op, OperatorOp::ApproveExecution { .. }))
+    });
+}

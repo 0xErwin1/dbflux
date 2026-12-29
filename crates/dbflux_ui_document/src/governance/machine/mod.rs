@@ -414,16 +414,29 @@ impl McpApprovalsView {
         });
 
         let id = machine_id.to_string();
-        let watcher = host.subscribe(machine_id);
+        let watched = host.clone();
         let link_task = cx.spawn(async move |this, cx| {
-            let Some(mut receiver) = watcher else {
-                return;
-            };
-            while receiver.changed().await.is_ok() {
-                let alive = this.update(cx, |view, cx| view.machine_link_changed(&id, cx));
-                if alive.is_err() {
+            // A reconnect replaces the link and with it the channel that
+            // reports its state, so a closed channel is followed by looking
+            // for the new one.
+            loop {
+                if let Some(mut receiver) = watched.subscribe(&id) {
+                    while receiver.changed().await.is_ok() {
+                        let alive = this.update(cx, |view, cx| view.machine_link_changed(&id, cx));
+                        if alive.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if this
+                    .update(cx, |view, cx| view.machine_link_changed(&id, cx))
+                    .is_err()
+                {
                     return;
                 }
+                cx.background_executor()
+                    .timer(follower::LINK_RESUBSCRIBE)
+                    .await;
             }
         });
         vec![event_task, link_task]

@@ -21,7 +21,7 @@ use super::tracker::ApprovalTracker;
 
 /// How long to wait before looking for the state channel of a link that was
 /// replaced or ended.
-const LINK_RESUBSCRIBE: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const LINK_RESUBSCRIBE: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(in crate::governance) struct MachineApprovalFollower {
     app_state: Entity<AppStateEntity>,
