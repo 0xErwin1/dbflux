@@ -1888,9 +1888,19 @@ impl CodeDocument {
                 // A statement that returned no result set has nothing to read:
                 // it opens no tab and leaves the result the user is reading the
                 // way it is, rather than replacing a visible SELECT with an
-                // empty grid. `CodeDocument::status_segments` reports its
-                // outcome in the status bar instead.
+                // empty grid. A toast and `CodeDocument::status_segments`
+                // report its outcome instead.
                 let shows_result = Self::shows_a_result(&arc_result, is_script);
+
+                let script_failed = metadata_extra
+                    .as_ref()
+                    .is_some_and(|extra| extra.contains_key("script_failure"));
+
+                // Only auto-refresh requires read-only enforcement, and it
+                // must not toast on every tick.
+                if !shows_result && !script_failed && !pending.read_only.is_required() {
+                    Self::confirm_statement_outcome(&arc_result, cx);
+                }
 
                 if shows_result {
                     self.setup_data_grid(
@@ -2259,6 +2269,19 @@ impl CodeDocument {
             || result
                 .iter_result_sets()
                 .any(|set| !Self::statement_has_no_surface(set))
+    }
+
+    /// Confirms a run that opened no result tab with one success toast, worded
+    /// like the status bar: the outcome of the run's last statement.
+    fn confirm_statement_outcome(result: &QueryResult, cx: &mut App) {
+        let affected_rows = result
+            .iter_result_sets()
+            .last()
+            .and_then(|set| set.affected_rows);
+
+        Toast::success(crate::labels::statement_outcome_label(affected_rows))
+            .meta_right(dbflux_ui_base::toast::now_hms())
+            .push(cx);
     }
 
     /// Creates one result tab per result set of a multi-statement batch.
@@ -4963,17 +4986,18 @@ mod auto_refresh_tests {
     use dbflux_components::theme;
     use dbflux_core::{
         ConnectionEnvironment, ConnectionProfile, DbConfig, DbKind, EnvironmentCatalog,
-        EnvironmentRef, EnvironmentRule, QueryLanguage, ReadOnlyEnforcement, RefreshPolicy,
-        WritePrivilege,
+        EnvironmentRef, EnvironmentRule, QueryLanguage, QueryResult, ReadOnlyEnforcement,
+        RefreshPolicy, WritePrivilege,
     };
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_test_support::FakeDriver;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::environment_gate::TypedConfirmation;
     use dbflux_ui_base::modals::test_host::host_modal;
-    use dbflux_ui_base::toast::{ToastGlobal, ToastHost};
+    use dbflux_ui_base::toast::{ToastGlobal, ToastHost, ToastKind};
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::ops::Range;
+    use std::time::Duration;
 
     /// Opens a code document connected through `driver` and holding `content`.
     fn open_connected<'a>(
@@ -5170,6 +5194,123 @@ mod auto_refresh_tests {
             document.update(cx, |document, cx| document.run_query(window, cx));
         });
         settle(window);
+    }
+
+    fn toast_summary(
+        window: &mut VisualTestContext,
+        toasts: &Entity<ToastHost>,
+    ) -> (usize, Option<ToastKind>, Option<String>) {
+        window.update(|_, cx| {
+            let toasts = toasts.read(cx);
+            (
+                toasts.toast_count(),
+                toasts.last_toast_kind(),
+                toasts.last_toast_title(),
+            )
+        })
+    }
+
+    fn statement_result(affected_rows: Option<u64>) -> QueryResult {
+        QueryResult::table(Vec::new(), Vec::new(), affected_rows, Duration::ZERO)
+    }
+
+    /// A statement that opens no result tab confirms it ran with one success
+    /// toast, and leaves the count out when the driver reports none.
+    #[gpui::test]
+    fn a_statement_without_a_result_set_confirms_with_a_success_toast(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite)
+            .with_query_result(UPDATE_USERS, statement_result(Some(3)))
+            .with_query_result("CREATE TABLE t (a INT)", statement_result(None));
+        let (document, toasts, window) = open_connected(cx, &driver, "CREATE TABLE t (a INT)");
+
+        run_query(window, &document);
+
+        assert_eq!(
+            toast_summary(window, &toasts),
+            (
+                1,
+                Some(ToastKind::Success),
+                Some("Statement executed".to_string())
+            )
+        );
+
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.set_content(UPDATE_USERS, window, cx);
+            });
+        });
+        run_query(window, &document);
+
+        assert_eq!(
+            toast_summary(window, &toasts),
+            (
+                2,
+                Some(ToastKind::Success),
+                Some("Statement executed \u{b7} 3 rows affected".to_string())
+            )
+        );
+        assert!(window.update(|_, cx| document.read(cx).result_tabs.result_tabs.is_empty()));
+    }
+
+    /// A result set opens a tab even with no rows, so it needs no toast.
+    #[gpui::test]
+    fn an_empty_result_set_opens_a_tab_without_a_toast(cx: &mut TestAppContext) {
+        let column = dbflux_core::ColumnMeta {
+            name: "id".to_string(),
+            type_name: "INTEGER".to_string(),
+            kind: dbflux_core::ColumnKind::Integer,
+            nullable: false,
+            is_primary_key: true,
+        };
+        let driver = FakeDriver::new(DbKind::SQLite).with_default_result(QueryResult::table(
+            vec![column],
+            Vec::new(),
+            None,
+            Duration::ZERO,
+        ));
+        let (document, toasts, window) = open_connected(cx, &driver, "SELECT 1");
+
+        run_query(window, &document);
+
+        assert_eq!(toast_summary(window, &toasts), (0, None, None));
+        assert_eq!(
+            window.update(|_, cx| document.read(cx).result_tabs.result_tabs.len()),
+            1
+        );
+    }
+
+    /// An auto-refresh repeats unattended, so it must not toast on every tick.
+    #[gpui::test]
+    fn an_auto_refresh_without_a_result_set_stays_silent(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite)
+            .with_read_only_enforcement()
+            .with_default_result(statement_result(None));
+        let (document, toasts, window) = open_connected(cx, &driver, "SELECT 1");
+
+        auto_refresh_tick(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1);
+        assert_eq!(toast_summary(window, &toasts), (0, None, None));
+    }
+
+    /// A script that failed midway reports its error, not a success.
+    #[gpui::test]
+    fn a_failed_script_ledger_shows_no_success_toast(cx: &mut TestAppContext) {
+        let mut result = statement_result(None);
+        result.metadata_extra = Some(
+            [(
+                "script_failure".to_string(),
+                serde_json::json!({ "message": "boom" }),
+            )]
+            .into(),
+        );
+        let driver = FakeDriver::new(DbKind::SQLite).with_default_result(result);
+        let (document, toasts, window) = open_connected(cx, &driver, "SELECT 1");
+
+        run_query(window, &document);
+
+        let (count, kind, _) = toast_summary(window, &toasts);
+        assert_eq!((count, kind), (1, Some(ToastKind::Error)));
     }
 
     fn showed_read_only_profile_toast(
@@ -5456,7 +5597,7 @@ mod auto_refresh_tests {
         key: &str,
     ) -> bool {
         let expected = environment_toast_title(key);
-        window.update(|_, cx| toasts.read(cx).last_toast_title()) == Some(expected)
+        window.update(|_, cx| toasts.read(cx).has_toast_titled(&expected))
     }
 
     /// The title of the toast an `environment_safety` message is shown under.
@@ -7052,13 +7193,7 @@ mod auto_refresh_tests {
                 "Production connection. Dangerous statements ask for confirmation before they run."
             )
         );
-        assert_eq!(
-            segment.as_deref(),
-            Some(
-                "Runs on vps-agents. Queries, schema and results travel over SSH from \
-                 vps-agents. Nothing runs on this computer."
-            )
-        );
+        assert_eq!(segment.as_deref(), Some("Runs on vps-agents."));
     }
 
     #[gpui::test]

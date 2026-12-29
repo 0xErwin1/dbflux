@@ -1,7 +1,7 @@
 use super::rds_iam_profile::{RdsIamEndpoint, rds_iam_endpoint};
 use super::{
-    NoticeBuffer, PgSslMode, PgTlsFiles, PostgresConnection, SelectedSchemaSession,
-    build_tls_connector, format_pg_error, server_notice,
+    NoticeBuffer, PgSslMode, PgTlsFiles, PostgresConnection, build_tls_connector, connect_limit,
+    format_pg_error, server_notice,
 };
 use dbflux_core::{
     AccessKind, Connection, ConnectionProfile, DbError, OffRuntimeDrop, secrecy::ExposeSecret,
@@ -11,7 +11,6 @@ use postgres_native_tls::MakeTlsConnector;
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
 };
 
 fn socket_config(endpoint: &RdsIamEndpoint, local_port: Option<u16>) -> postgres::Config {
@@ -22,12 +21,12 @@ fn socket_config(endpoint: &RdsIamEndpoint, local_port: Option<u16>) -> postgres
         .user(&endpoint.user)
         .dbname(&endpoint.database)
         .application_name(dbflux_core::client_identity())
-        .connect_timeout(Duration::from_secs(30))
         .ssl_mode(SslMode::Require);
     if local_port.is_some() {
         // libpq hostaddr selects the socket address; host supplies TLS SNI and certificate identity.
         config.hostaddr(Ipv4Addr::LOCALHOST.into());
     }
+    connect_limit::apply_connect_defaults(&mut config, "");
     config
 }
 
@@ -52,13 +51,17 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
     })?;
     let notices = NoticeBuffer::default();
     let sink = notices.clone();
-    let mut client = socket_config(&endpoint, local_port)
+    let mut config = socket_config(&endpoint, local_port);
+    config
         .password(token.expose_secret())
-        .notice_callback(move |notice| sink.push(server_notice(&notice)))
-        .connect(tls.clone())
+        .notice_callback(move |notice| sink.push(server_notice(&notice)));
+    let limit = connect_limit::connect_limit(&config);
+    let step_limit = config.get_connect_timeout().copied();
+    let connector = tls.clone();
+    let client = connect_limit::within(limit, move || config.connect(connector))?
         .map_err(|e| format_pg_error(&e, &endpoint.host, endpoint.port))?;
     let cancel_token = client.cancel_token();
-    let selected_schema = SelectedSchemaSession::capture(&mut client);
+    let (client, selected_schema) = connect_limit::capture_selected_schema(client, step_limit)?;
     Ok(Box::new(PostgresConnection {
         client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
         notices,

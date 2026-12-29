@@ -44,6 +44,8 @@ pub use parts::{
 pub use schema_drift::{ModalSchemaDrift, SchemaDriftDismissed, SchemaDriftRefresh};
 pub use tunnel_auth::{
     ConnectionPasswordRequest, ModalTunnelAuth, TunnelAuthOutcome, TunnelAuthRequest,
+    secret_prompt_body, secret_prompt_confirm, secret_prompt_field, secret_prompt_footer,
+    secret_prompt_modal, secret_reveal_button,
 };
 pub use unsaved_changes::{
     CloseAction, DirtySummaryEntry, ModalUnsavedChanges, UnsavedChangesOutcome,

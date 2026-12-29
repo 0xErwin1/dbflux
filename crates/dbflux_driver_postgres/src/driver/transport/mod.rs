@@ -26,9 +26,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
     NoticeBuffer, OffRuntimeDrop, PgSslMode, PostgresConnectParams, PostgresConnection,
-    SelectedSchemaSession, extract_postgres_config, final_keyword_conn_string, format_pg_error,
-    format_pg_uri_error, inject_password_into_pg_uri, is_tls_negotiation_failure, parse_pg_sslmode,
-    server_notice, with_client_identity, with_protocol_sslmode,
+    client_config, connect_limit, extract_postgres_config, final_keyword_conn_string,
+    format_pg_error, format_pg_uri_error, inject_password_into_pg_uri, is_tls_negotiation_failure,
+    parse_pg_sslmode, with_client_identity, with_protocol_sslmode,
 };
 use crate::tls::egress::{
     EgressTlsPolicy, enforce_postgres_uri_form, enforce_stack_ssl_mode, enforce_verified_tls,
@@ -258,9 +258,14 @@ pub(super) fn connect(
         )?
     };
 
-    let mut client = client;
+    let limit = match config.uri.as_deref() {
+        Some(uri) if config.use_uri => {
+            connect_limit::step_limit(&take_uri_tls_files(&with_protocol_sslmode(uri)).0)
+        }
+        _ => connect_limit::step_limit(""),
+    };
     let cancel_token = client.cancel_token();
-    let selected_schema = SelectedSchemaSession::capture(&mut client);
+    let (client, selected_schema) = connect_limit::capture_selected_schema(client, limit)?;
     log::info!(
         "[CONNECT] PostgreSQL connection established through {}",
         route.dialer.route().via
@@ -386,18 +391,13 @@ fn connect_over_route(
     route: &StreamRoute,
     map_error: impl Fn(&postgres::Error) -> DbError,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
-    let config = || -> Result<postgres::Config, DbError> {
-        let notices = notices.clone();
-        let mut config: postgres::Config = conn_string
-            .parse()
-            .map_err(|error: postgres::Error| map_error(&error))?;
-        config.notice_callback(move |notice| notices.push(server_notice(&notice)));
-        Ok(config)
-    };
+    let config = client_config(conn_string, notices).map_err(|error| map_error(&error))?;
+    // One provided stream is one attempt, and its host may not resolve here.
+    let limit = config.get_connect_timeout().copied();
     let plaintext = || {
         let stream = route.open()?;
-        config()?
-            .connect_raw(stream, NoTls)
+        let config = config.clone();
+        connect_limit::within(limit, move || config.connect_raw(stream, NoTls))?
             .map(|client| (client, None))
             .map_err(|error| map_error(&error))
     };
@@ -410,7 +410,8 @@ fn connect_over_route(
     let connector =
         MakeTlsConnect::<RegisteredStream>::make_tls_connect(&mut tls.clone(), &route.host)
             .map_err(|error| DbError::connection_failed(format!("TLS setup failed: {error}")))?;
-    match config()?.connect_raw(stream, connector) {
+    let config = config.clone();
+    match connect_limit::within(limit, move || config.connect_raw(stream, connector))? {
         Ok(client) => Ok((client, Some(tls))),
         Err(error) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&error) => {
             log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");

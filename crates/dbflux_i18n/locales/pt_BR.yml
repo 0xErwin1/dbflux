@@ -2675,6 +2675,55 @@ document:
       no_columns_selected: "Nenhuma coluna foi escolhida para leitura."
       column_out_of_range: "A coluna %{index} não existe. O arquivo tem %{count} colunas."
   governance:
+    machine:
+      status_pending: "%{count} pendentes"
+      live_one: "Ao vivo deste computador e de 1 máquina"
+      live_other: "Ao vivo deste computador e de %{count} máquinas"
+      this_computer: "Este computador"
+      filter_local: "Mostrar somente este computador"
+      filter_machine: "Mostrar somente %{machine}"
+      chip_unreachable: "%{machine} · inacessível"
+      pending_one_down: "Pendentes · %{count} · %{machine} inacessível"
+      pending_many_down: "Pendentes · %{count} · %{machines} máquinas inacessíveis"
+      new: "Nova"
+      arrived: "chegou há %{ago}"
+      last_seen: "vista pela última vez há %{ago}"
+      approve: "Aprovar"
+      client: "Cliente"
+      policy: "Política"
+      rows_affected: "Linhas afetadas"
+      rows_estimated: "%{rows} (estimado)"
+      rows_unavailable: "não disponível"
+      runs_as: "Executa como"
+      runs_as_value: "%{user} em %{connection}"
+      runs_as_unknown: "desconhecido"
+      transaction: "Transação"
+      tx_single: "transação única"
+      tx_unknown: "desconhecida"
+      plan_arguments_hint: "%{machine} não conseguiu escrever a instrução. Estes são os argumentos dela."
+      sample_title: "Amostra das linhas afetadas"
+      sample_hint: "%{shown} de %{total}"
+      sample_hint_all: "%{shown} linhas"
+      sample_unavailable: "sem amostra: %{reason}"
+      status_approved: "Aprovada"
+      status_rejected: "Rejeitada"
+      status_elsewhere: "Decidida em outro lugar"
+      not_audited_title: "Decisão aplicada, auditoria não gravada"
+      not_audited_approve: "%{machine} aprovou %{tool}, mas a decisão não está no log de auditoria dela (audit_unavailable). Não aprove de novo."
+      not_audited_reject: "%{machine} rejeitou %{tool}, mas a decisão não está no log de auditoria dela (audit_unavailable). Não rejeite de novo."
+      not_audited_note: "Se %{machine} não respondeu a tempo, o item é atualizado quando ela informar o que aplicou."
+      gone_title: "Já decidida"
+      gone_body: "%{tool} não está mais pendente em %{machine}: foi decidida em outro lugar ou expirou (pending_not_found). Seu clique não mudou nada."
+      unreachable_title: "%{machine} está inacessível"
+      detail_loading: "Lendo a chamada de %{machine}…"
+      detail_failed: "Não foi possível ler a chamada de %{machine}"
+      decision_failed: "A decisão não foi aplicada em %{machine}"
+      arrival_title: "Nova aprovação de %{machine}"
+      arrival_body: "%{tool} em %{connection}, solicitada por %{actor}."
+      rejected_title: "%{tool} rejeitada"
+      rejected_body: "%{machine} rejeitou a chamada de %{actor}."
+      approved_title: "%{tool} aprovada"
+      approved_body: "A chamada de %{actor} é executada uma vez em %{machine} quando ele tentar de novo."
     refresh: "Atualizar"
     no_pending: Nenhuma execução pendente
     execution_plan: "O que será executado"
@@ -4724,6 +4773,24 @@ login:
     link_lost: 'O link com %{machine} foi perdido durante o login.'
     untrusted_url: '%{machine} enviou um endereço de login que não é da AWS.'
 machines:
+  editor:
+    runs_on: "Executa em %{machine}."
+  audit_unavailable:
+    summary: "%{machine}: a ação foi executada, mas não está no log de auditoria dela"
+    footer: "%{machine} executou isto, mas não está no log de auditoria dela."
+    summary_many: "%{machine}: %{count} ações foram executadas, mas não estão no log de auditoria dela"
+  confirm:
+    expired_title: "A confirmação expirou"
+    expired_body: "%{machine} não recebeu a frase a tempo e não executou a instrução. Execute-a de novo para que a pergunta volte."
+  age:
+    seconds: "%{count} s"
+    minutes: "%{count} min"
+    hours: "%{count} h"
+    days: "%{count} d"
+  row:
+    retry_in: "nova tentativa em %{seconds} s"
+  profiles:
+    listing_failed: "Não foi possível listar os perfis"
   copy:
     travel:
       connection: "Conexão"
@@ -4775,6 +4842,42 @@ machines:
       done_body_none: "A conexão e seus segredos armazenados foram excluídos. A remoção está no log de auditoria da máquina."
       durability_title: "Removida, mas pode não sobreviver a uma falha"
       durability_body: "%{machine} aplicou a remoção, mas não conseguiu sincronizar o diretório do cofre com o disco. Verifique o disco da máquina."
+  link:
+    title: "Vincular uma máquina"
+    step_machine: "Máquina"
+    step_host_key: "Chave de host"
+    name: "Nome"
+    port: "Porta"
+    host: "Host"
+    user: "Usuário"
+    identity: "Arquivo de identidade (opcional)"
+    socket: "Socket do operador no servidor"
+    cancel: "Cancelar"
+    read_key: "Ler a chave de host"
+  host_key:
+    title: "Chave de host de %{host}"
+    console_label: "No console do servidor"
+    copy_command: "Copiar comando"
+    presented: "Apresentada por %{address}"
+    warning_title: "Obtenha a impressão digital do próprio servidor"
+    warning_body: "Use o console dele ou outro canal confiável, não uma conexão a este endereço: quem responder ali passaria na comparação."
+    typed_label: "Impressão digital que você leu no console"
+    typed_placeholder: "SHA256:…"
+    fetching_title: "Consultando %{address}…"
+    back: "Voltar"
+    pin: "Fixar chave de host e vincular"
+    nothing_written_title: "Nada foi gravado"
+  changed:
+    title: "Chave de host alterada: %{name}"
+    body: "O DBFlux parou antes de enviar credenciais, consultas ou perfis."
+    pinned_label: "Impressão digital fixada"
+    hard_stop_title: "O vínculo continua parado até você desvinculá-lo"
+    advice: "Se você reconstruiu ou moveu este host, desvincule a máquina e registre-a novamente, comparando a nova impressão digital no console dele. Se não, trate o VPS como comprometido: o usuário do DBFlux, o log de auditoria e os segredos que ele guarda."
+    altered_title: "Fixação alterada: %{name}"
+    altered_advice: "Alguém alterou a fixação fora do registro. Desvincule a máquina e registre-a novamente, comparando a impressão digital no console."
+    copy: "Copiar detalhes"
+    close: "Fechar"
+    unlink: "Desvincular máquina"
   unlink:
     title: "Desvincular máquina"
     warning: "Você está prestes a desvincular a seguinte máquina."
@@ -4782,6 +4885,60 @@ machines:
     failed_banner: "Não foi possível desvincular. A máquina continua vinculada."
     close: "Fechar"
     retry: "Tentar novamente"
+  failure:
+    unavailable:
+      title: "As máquinas vinculadas não estão disponíveis"
+    scan_failed:
+      title: "Não foi possível ler a chave de host"
+      guidance: "Verifique o host e a porta e tente novamente. Nada foi salvo."
+    no_ed25519:
+      title: "Sem chave de host Ed25519"
+      guidance: "Ative uma HostKey Ed25519 no sshd do servidor e tente novamente."
+    keyscan_missing:
+      title: "Não foi possível executar o ssh-keyscan"
+      guidance: "Instale o cliente OpenSSH e tente novamente."
+    not_confirmed:
+      title: "A impressão digital não foi confirmada"
+      differs: "Leia a impressão digital no console novamente; se ainda for diferente da de cima, algo que não é o servidor está respondendo."
+      format: "Cole a linha SHA256: completa que o ssh-keygen imprimiu."
+    stale:
+      title: "Comece o registro novamente"
+      guidance: "A impressão digital mostrada pode pertencer a outro destino."
+    already_enrolled:
+      title: "Já registrada"
+    unknown_machine:
+      title: "A máquina não existe mais"
+    not_enrolled:
+      title: "A máquina não está registrada"
+    already_connected:
+      title: "A máquina já tem um vínculo"
+    invalid:
+      title: "Um campo foi recusado"
+    pin_not_saved:
+      title: "Não foi possível salvar a fixação"
+      keyring: "Nada foi gravado: desbloqueie o chaveiro e tente novamente."
+      other: "Nada foi gravado. Tente novamente."
+    store:
+      title: "Não foi possível salvar a máquina"
+      guidance: "Nada foi gravado. Tente novamente."
+  unlock:
+    title: "Desbloquear %{machine}"
+    wrong_none: "Senha incorreta. Não restam tentativas: começa uma espera. O cofre continua bloqueado."
+    wrong_one: "Senha incorreta. Resta %{count} tentativa antes de começar uma espera. O cofre continua bloqueado."
+    wrong_other: "Senha incorreta. Restam %{count} tentativas antes de começar uma espera. O cofre continua bloqueado."
+    throttled: "Muitas senhas incorretas da sua conta em %{machine}. Essa tentativa não foi verificada. Tente novamente em %{seconds} s."
+    audit_title: "Não desbloqueado: não foi possível gravar a linha de auditoria"
+    failed_title: "Não foi possível desbloquear %{machine}"
+    names_and: "%{head} e %{last}"
+    no_store_banner: "Ainda não há cofre de segredos"
+    run_on: "Execute em %{machine}"
+    copy_command: "Copiar comando"
+    confirm: "Desbloquear"
+    confirm_wait: "Desbloquear em %{seconds} s"
+    done_title: "Segredos desbloqueados em %{machine}"
+    done_body: "%{count} conexões estão disponíveis novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_one: "1 conexão está disponível novamente. Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
+    done_body_none: "Os agentes recusados voltam na próxima chamada, sob sua própria política e aprovações."
 modals:
   close: Fechar
   confirm:
@@ -5352,12 +5509,16 @@ settings:
       group: "Notificações"
     toast_timeout:
       label: "Tempo dos avisos"
-      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Erros, e avisos com uma ação ou progresso, permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
+      hint: "Avisos de sucesso, informação e alerta fecham sozinhos depois deste tempo. Os que têm uma ação ou progresso permanecem até serem dispensados. Passar o ponteiro sobre um aviso pausa o tempo."
       option:
         "4s": "4 segundos"
         "8s": "8 segundos"
         "15s": "15 segundos"
+        "30s": "30 segundos"
         never: "Manter até dispensar"
+    error_toast_timeout:
+      label: "Tempo dos avisos de erro"
+      hint: "Avisos de erro fecham sozinhos depois deste tempo, mesmo com botões como Copiar. Passar o ponteiro sobre um aviso pausa o tempo."
     mcp_approval_notifications:
       label: "Notificar quando um agente MCP solicitar aprovação"
       hint: "Mostra uma notificação da área de trabalho, ou um aviso no app quando o DBFlux está em foco."

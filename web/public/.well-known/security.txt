@@ -2,6 +2,7 @@
 # https://www.rfc-editor.org/rfc/rfc9116
 
 Contact: https://github.com/0xErwin1/dbflux/security/advisories/new
+Contact: mailto:security@dbflux.dev
 Expires: 2027-08-19T00:00:00.000Z
 Preferred-Languages: en, es
 Canonical: https://dbflux.dev/.well-known/security.txt

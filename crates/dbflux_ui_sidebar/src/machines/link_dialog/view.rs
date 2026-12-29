@@ -3,7 +3,7 @@
 use dbflux_components::composites::{RailItem, render_wizard_stepper};
 use dbflux_components::controls::{Button, Input};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_lead, modal_value_field};
+use dbflux_components::modals::{Modal, ModalVariant, modal_field, modal_value_field};
 use dbflux_components::primitives::{BannerBlock, BannerVariant, Icon, Spinner, Text};
 use dbflux_components::tokens::{ModalMetrics, Spacing};
 use gpui::prelude::*;
@@ -87,21 +87,6 @@ pub(super) fn banner_icon(icon: FailureIcon) -> AppIcon {
     }
 }
 
-/// A 12 px muted note under a form with its glyph in front (02).
-fn hint_line(icon: AppIcon, text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-
-    div()
-        .flex()
-        .items_start()
-        .gap(Spacing::SM)
-        .text_size(ModalMetrics::FIELD_LABEL_FONT)
-        .text_color(muted)
-        .child(Icon::new(icon).small().color(muted))
-        .child(div().flex_1().min_w_0().child(text.into()))
-        .into_any_element()
-}
-
 impl LinkMachineDialog {
     fn address(&self, cx: &Context<Self>) -> String {
         match &self.machine {
@@ -155,20 +140,6 @@ impl LinkMachineDialog {
     }
 
     fn machine_form(&self, cx: &mut Context<Self>) -> Div {
-        let identity = self
-            .field(
-                FormField::IdentityFile,
-                "link-machine-identity",
-                dbflux_i18n::t!("machines.link.identity"),
-                &self.identity,
-                cx,
-            )
-            .child(hint_line(
-                AppIcon::Info,
-                dbflux_i18n::t!("machines.link.identity_hint"),
-                cx,
-            ));
-
         div()
             .flex()
             .flex_col()
@@ -212,7 +183,13 @@ impl LinkMachineDialog {
                 &self.user,
                 cx,
             ))
-            .child(identity)
+            .child(self.field(
+                FormField::IdentityFile,
+                "link-machine-identity",
+                dbflux_i18n::t!("machines.link.identity"),
+                &self.identity,
+                cx,
+            ))
             .child(self.field(
                 FormField::Socket,
                 "link-machine-socket",
@@ -220,47 +197,21 @@ impl LinkMachineDialog {
                 &self.socket,
                 cx,
             ))
-            .child(hint_line(
-                AppIcon::Lock,
-                dbflux_i18n::t!("machines.link.bridge_note"),
-                cx,
-            ))
     }
 
     fn fetching(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
-            .flex_col()
-            .gap(ModalMetrics::BODY_GAP)
+            .items_center()
+            .gap(Spacing::SM)
+            .child(Spinner::live())
             .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(Spacing::SM)
-                    .child(Spinner::live())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(Spacing::XS)
-                            .child(
-                                Text::body(dbflux_i18n::t!(
-                                    "machines.host_key.fetching_title",
-                                    address = self.address(cx)
-                                ))
-                                .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                Text::body(dbflux_i18n::t!("machines.host_key.fetching_body"))
-                                    .muted_foreground(),
-                            ),
-                    ),
+                Text::body(dbflux_i18n::t!(
+                    "machines.host_key.fetching_title",
+                    address = self.address(cx)
+                ))
+                .font_weight(FontWeight::SEMIBOLD),
             )
-            .child(hint_line(
-                AppIcon::Lock,
-                dbflux_i18n::t!("machines.host_key.fetching_note"),
-                cx,
-            ))
     }
 
     fn copy_button(id: &'static str, label: String, text: &'static str) -> impl IntoElement {
@@ -299,7 +250,6 @@ impl LinkMachineDialog {
             .flex()
             .flex_col()
             .gap(ModalMetrics::BODY_GAP)
-            .child(modal_lead(dbflux_i18n::t!("machines.host_key.intro"), cx))
             .child(modal_field(
                 dbflux_i18n::t!("machines.host_key.console_label"),
                 modal_value_field(Some(FINGERPRINT_COMMAND.into()), "", Some(copy), cx),
@@ -325,11 +275,6 @@ impl LinkMachineDialog {
             .child(modal_field(
                 dbflux_i18n::t!("machines.host_key.typed_label"),
                 typed,
-                cx,
-            ))
-            .child(hint_line(
-                AppIcon::Lock,
-                dbflux_i18n::t!("machines.host_key.note"),
                 cx,
             ))
     }

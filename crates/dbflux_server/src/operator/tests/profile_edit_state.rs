@@ -392,7 +392,7 @@ async fn removing_a_connection_removes_the_proxy_row_only_its_access_names() {
 }
 
 #[tokio::test]
-async fn an_external_driver_connection_whose_row_cannot_be_loaded_is_left_alone() {
+async fn an_external_driver_connection_is_left_alone() {
     let harness = machine().await;
     let mut peer = harness.full_peer().await;
     let id = copy(&mut peer, &postgres(), Vec::new()).await;

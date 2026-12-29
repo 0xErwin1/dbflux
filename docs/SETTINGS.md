@@ -82,13 +82,20 @@ the changes stay applied until DBFlux quits; save again to keep them.
 | Setting | Options | Default |
 |---------|---------|---------|
 | **Toast timeout** | 4 seconds, 8 seconds, 15 seconds, Keep until dismissed | 8 seconds |
+| **Error toast timeout** | 8 seconds, 15 seconds, 30 seconds, Keep until dismissed | Keep until dismissed |
 
 **Toast timeout** sets how long a toast stays before it closes on its own.
-Success and Info toasts close after it, and Warning toasts after twice it. An
-Error toast, and a toast with an action button or a progress bar, stays until
-you dismiss it. **Keep until dismissed** turns automatic closing off for every
-toast. Pointing at a toast holds its timer, which resumes when the pointer
-leaves.
+Success and Info toasts close after it, and Warning toasts after twice it. One
+with an action button or a progress bar stays until you dismiss it. **Keep until
+dismissed** turns automatic closing off for these three kinds. Pointing at a
+toast holds its timer, which resumes when the pointer leaves.
+
+Error toasts do not follow **Toast timeout**. They stay until you dismiss them
+unless **Error toast timeout** sets a delay, which also closes those with
+buttons such as **Copy**; one with a progress bar stays. Most
+errors stay in the audit log or in the notifications center, which keeps the
+latest 200 of the session and shows only the summary and the first line of the
+cause; one that is in neither cannot be read again once its toast closes.
 
 Toasts stack in the top-right corner of the document area. At most four are
 shown at once; older ones fold into an *N more* entry that expands them or

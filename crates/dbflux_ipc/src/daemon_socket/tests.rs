@@ -2020,6 +2020,55 @@ async fn a_failed_peer_credential_read_drops_that_connection_and_accepting_conti
     drop((unlucky, lucky));
 }
 
+/// A forwarder drops the connections it queued while the daemon was starting.
+/// The daemon passes over them and serves the one that is still open.
+#[tokio::test]
+async fn a_connection_dropped_before_it_was_accepted_is_passed_over() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let scratch = ScratchDirectory::create();
+    let uid = scratch.current_uid();
+    let directory = verified_directory(&scratch);
+    let listener = bind_daemon_listener(&directory, &DaemonSocketOptions::new("agents", uid))
+        .await
+        .expect("bind the agent socket");
+    for _ in 0..3 {
+        drop(
+            connect_daemon_socket(listener.socket_path(), uid)
+                .await
+                .expect("connect a peer that gives up"),
+        );
+    }
+    let mut spoke_and_left = connect_daemon_socket(listener.socket_path(), uid)
+        .await
+        .expect("connect a peer that writes and leaves");
+    spoke_and_left.write_all(b"a").await.expect("write");
+    drop(spoke_and_left);
+    let mut waiting = connect_daemon_socket(listener.socket_path(), uid)
+        .await
+        .expect("connect the peer that waits");
+    let policy = peer_policy_for(uid);
+
+    let first = listener.accept_authorized(&policy).await.expect("accept");
+    let second = listener.accept_authorized(&policy).await.expect("accept");
+
+    let mut read = Vec::new();
+    authorized_peer(first)
+        .into_stream()
+        .read_to_end(&mut read)
+        .await
+        .expect("read");
+    assert_eq!(read, b"a", "what a peer wrote is still served");
+    waiting.write_all(b"b").await.expect("write");
+    let mut byte = [0u8; 1];
+    authorized_peer(second)
+        .into_stream()
+        .read_exact(&mut byte)
+        .await
+        .expect("read");
+    assert_eq!(&byte, b"b", "the open connection is the next one");
+}
+
 #[test]
 fn inherited_sockets_refuse_a_padded_or_signed_descriptor_count() {
     for descriptors in [" 2", "2 ", "+2", "99999999999999999999999"] {

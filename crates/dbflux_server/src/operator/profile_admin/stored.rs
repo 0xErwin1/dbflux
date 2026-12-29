@@ -3,7 +3,7 @@
 //! settings, and replaces hook bindings with the hooks they resolved to. Saving
 //! from the registry would erase what was left out.
 
-use dbflux_core::{ConnectionProfile, HookPhase};
+use dbflux_core::{ConnectionProfile, DbConfig, HookPhase};
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_storage::StorageRuntime;
 use uuid::Uuid;
@@ -15,9 +15,8 @@ pub(super) struct StoredProfile {
     /// False when a hook row could not be read into `profile`, so saving it
     /// would drop that hook.
     pub hooks_complete: bool,
-    /// False for a row the storage cannot turn back into its settings, which
-    /// `profile` then holds defaults for.
-    settings_loadable: bool,
+    /// Whether it belongs to an external driver, which the daemon never serves.
+    external: bool,
 }
 
 impl OperatorServer {
@@ -37,11 +36,11 @@ impl OperatorServer {
             .await
             .map_err(|error| unreadable(error.to_string()))?
             .map_err(unreadable)?;
-        if !stored.settings_loadable {
+        if stored.external {
             return Err(ChannelError::new(
                 error_code::INVALID_PROFILE,
-                "this server cannot load the settings of an external driver's connection back \
-                 from its database, so it neither reads nor changes them",
+                "this server does not serve external drivers, so it neither reads nor changes \
+                 the settings of this connection",
             ));
         }
         Ok(stored)
@@ -88,13 +87,8 @@ fn load(path: std::path::PathBuf, id: Uuid) -> Result<StoredProfile, String> {
             .map(|phase| bindings.phase_bindings(*phase).len())
             .sum()
     });
-    let external = repository
-        .driver_configs()
-        .get_for_profile(&id)
-        .map_err(|error| error.to_string())?
-        .is_some_and(|config| config.external_kind.is_some());
     Ok(StoredProfile {
-        settings_loadable: !external,
+        external: matches!(profile.config, DbConfig::External { .. }),
         hooks_complete: hooks == hook_rows && bindings == binding_rows,
         profile,
     })

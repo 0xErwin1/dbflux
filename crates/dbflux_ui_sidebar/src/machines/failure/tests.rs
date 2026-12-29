@@ -204,7 +204,7 @@ fn a_different_fingerprint_says_nothing_was_written_and_keeps_the_cores_message_
     assert_eq!(
         differs.body().as_deref(),
         Some(
-            "No pin, no keyring copy and no machine record changed. Read the fingerprint on the console again; if it still differs from the one above, something other than the server is answering."
+            "Read the fingerprint on the console again; if it still differs from the one above, something other than the server is answering."
         )
     );
     assert_eq!(

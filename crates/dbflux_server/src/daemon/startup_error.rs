@@ -20,7 +20,6 @@ pub enum DaemonStartupError {
         path: PathBuf,
         message: String,
     },
-    EmptyIdentityMap,
     AgentUidIsOperatorUid {
         uid: u32,
     },
@@ -122,7 +121,6 @@ impl fmt::Display for DaemonStartupError {
         match self {
             Self::ConfigUnreadable { .. }
             | Self::ConfigInvalid { .. }
-            | Self::EmptyIdentityMap
             | Self::AgentUidIsOperatorUid { .. }
             | Self::AgentUidIsDaemonUid { .. }
             | Self::IdentityMap { .. }
@@ -170,11 +168,6 @@ impl DaemonStartupError {
                 formatter,
                 "the daemon configuration {} is not valid: {message}",
                 path.display()
-            ),
-            Self::EmptyIdentityMap => write!(
-                formatter,
-                "the daemon configuration maps no agent uid to a client id, so no agent could ever \
-                 connect; refusing to start"
             ),
             Self::AgentUidIsOperatorUid { uid } => write!(
                 formatter,

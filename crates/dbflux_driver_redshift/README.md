@@ -13,6 +13,7 @@ Amazon Redshift driver for DBFlux (read-only v1), built directly on the [`postgr
 
 ## Features
 
+- Connect time limit: a connect (TCP, TLS and login) fails after 30 s, or the URI's `connect_timeout` (`0` removes the limit), multiplied by the number of host addresses. The addresses share that total, so a server that accepts TCP and then stays silent can use it up. Opening an SSH tunnel and dialing a provided stream are not covered. On a direct connection TCP keepalive then detects a vanished server in about 2 minutes unless the URI sets its own values; it cannot do so through an SSH tunnel or a provided stream.
 - Relational driver (`DatabaseCategory::Relational`, `QueryLanguage::Sql`) that speaks the PostgreSQL wire protocol against a Redshift cluster or Redshift Serverless endpoint.
 - Native console (`NATIVE_CONSOLE`): tables dock a console, and a database's sidebar menu opens one in its own tab, that runs one SQL line at a time through `Connection::execute` with the editor's validation, dangerous-query confirmation, audit rows and query history. The driver enforces `QueryRequest::limit` (`REQUEST_ROW_LIMIT`), so console commands carry the editor row limit.
 - Connection form with host, port (default `5439`), database, user, password, SSL/`sslmode` (`disable`/`allow`/`prefer`/`require`/`verify-ca`/`verify-full`), a connection-URI mode (`redshift://...`, normalized internally to `postgresql://...`), and SSH tunneling. As in libpq, `verify-ca` validates the certificate chain only and `verify-full` also checks the hostname.

@@ -51,6 +51,7 @@ use postgres::{
 };
 use postgres_native_tls::MakeTlsConnector;
 
+mod connect_limit;
 #[cfg(feature = "aws")]
 mod rds_iam;
 mod rds_iam_profile;
@@ -1444,24 +1445,17 @@ fn server_notice(notice: &postgres::error::DbError) -> ServerNotice {
     }
 }
 
-/// Connects with a notice callback that records every server notice into
-/// `notices`; `Client::connect` would only log them.
-fn connect_client<T>(
+/// The client config for `conn_string`, with a notice callback that records
+/// every server notice into `notices`; the client would only log them.
+fn client_config(
     conn_string: &str,
-    tls: T,
     notices: &NoticeBuffer,
-) -> Result<Client, postgres::Error>
-where
-    T: postgres::tls::MakeTlsConnect<postgres::Socket> + 'static + Send,
-    T::TlsConnect: Send,
-    T::Stream: Send,
-    <T::TlsConnect as postgres::tls::TlsConnect<postgres::Socket>>::Future: Send,
-{
+) -> Result<postgres::Config, postgres::Error> {
     let notices = notices.clone();
-    conn_string
-        .parse::<postgres::Config>()?
-        .notice_callback(move |notice| notices.push(server_notice(&notice)))
-        .connect(tls)
+    let mut config = conn_string.parse::<postgres::Config>()?;
+    connect_limit::apply_connect_defaults(&mut config, conn_string);
+    config.notice_callback(move |notice| notices.push(server_notice(&notice)));
+    Ok(config)
 }
 
 /// The keyword connection string a form or tunnel connection is made with.
@@ -1541,8 +1535,11 @@ fn connect_with_tls_policy(
     notices: &NoticeBuffer,
     map_error: impl Fn(&postgres::Error) -> DbError,
 ) -> Result<(Client, Option<MakeTlsConnector>), DbError> {
+    let config = client_config(uri, notices).map_err(|error| map_error(&error))?;
+    let limit = connect_limit::connect_limit(&config);
     let plaintext = || {
-        connect_client(uri, NoTls, notices)
+        let config = config.clone();
+        connect_limit::within(limit, move || config.connect(NoTls))?
             .map(|client| (client, None))
             .map_err(|error| map_error(&error))
     };
@@ -1550,7 +1547,11 @@ fn connect_with_tls_policy(
         return plaintext();
     }
     let tls = MakeTlsConnector::new(build_tls_connector(ssl_mode.tls_verification(), files)?);
-    match connect_client(uri, tls.clone(), notices) {
+    let attempt = {
+        let (config, tls) = (config.clone(), tls.clone());
+        connect_limit::within(limit, move || config.connect(tls))?
+    };
+    match attempt {
         Ok(client) => Ok((client, Some(tls))),
         Err(error) if ssl_mode == PgSslMode::Prefer && is_tls_negotiation_failure(&error) => {
             log::info!("[SSL] TLS negotiation failed ({error}), retrying without TLS (prefer)");
@@ -1613,14 +1614,15 @@ impl PostgresDriver {
             .map_err(DbError::from)?;
         let notices = NoticeBuffer::default();
 
-        let (mut client, cancel_tls) =
+        let (client, cancel_tls) =
             connect_with_tls_policy(&uri, ssl_mode, &tls_files, &notices, |error| {
                 format_pg_uri_error(error, base_uri)
             })?;
         let cancel_token = client.cancel_token();
         log::info!("[CONNECT] PostgreSQL connection established via URI");
 
-        let selected_schema = SelectedSchemaSession::capture(&mut client);
+        let (client, selected_schema) =
+            connect_limit::capture_selected_schema(client, connect_limit::step_limit(&uri))?;
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1653,12 +1655,13 @@ impl PostgresDriver {
         );
 
         let notices = NoticeBuffer::default();
-        let (mut client, cancel_tls) = connect_postgres(params, egress_policy, &notices)?;
+        let (client, cancel_tls) = connect_postgres(params, egress_policy, &notices)?;
 
         let cancel_token = client.cancel_token();
         log::info!("Successfully connected to {}:{}", params.host, params.port);
 
-        let selected_schema = SelectedSchemaSession::capture(&mut client);
+        let (client, selected_schema) =
+            connect_limit::capture_selected_schema(client, connect_limit::step_limit(""))?;
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
@@ -1722,7 +1725,7 @@ impl PostgresDriver {
         let phase_start = Instant::now();
 
         let notices = NoticeBuffer::default();
-        let (mut client, cancel_tls) = connect_postgres(
+        let (client, cancel_tls) = connect_postgres(
             &PostgresConnectParams {
                 host: db_host,
                 port: db_port,
@@ -1752,7 +1755,8 @@ impl PostgresDriver {
             ssh_host
         );
 
-        let selected_schema = SelectedSchemaSession::capture(&mut client);
+        let (client, selected_schema) =
+            connect_limit::capture_selected_schema(client, connect_limit::step_limit(""))?;
 
         Ok(Box::new(PostgresConnection {
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),

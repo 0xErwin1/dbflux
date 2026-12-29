@@ -167,6 +167,7 @@ export interface Dictionary {
     source: string;
     trademark: string;
     privacy: string;
+    contact: string;
     tagline: string;
     license: string;
   };

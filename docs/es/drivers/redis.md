@@ -215,6 +215,7 @@ evitar exponer direcciones IP y hostnames de clientes.
 
 ## Limitaciones
 
+- Al conectar directamente, por URI o a través de un túnel SSH, el intento se abandona si la sesión no queda lista en 30 segundos; abrir el túnel no cuenta, y los comandos de una conexión ya establecida no tienen límite de tiempo. DBFlux no ajusta el keepalive TCP: una conexión directa conserva los tiempos del sistema operativo, el keepalive no ve más allá del socket local de un túnel SSH y no se aplica a los streams provistos.
 - `execute()` rechaza un tiempo máximo de ejecución solicitado, y un límite de filas en queries de métricas o inspectores de instancia, con `NotSupported` antes de enviar el comando.
 - El límite de filas del editor solo acota las respuestas que se muestran como tabla (una respuesta array, set o push de valores escalares). Los arrays anidados y las respuestas de tipo map se muestran como texto y no se acotan; la respuesta completa se sigue leyendo del servidor antes de recortarla.
 

@@ -1558,8 +1558,8 @@ Only a password parameter by its whole name, or a password between `://` and the
 When it cannot be told (an unencoded `/`, as in `app:pa/ss@host`), the new password is
 refused too and the stored one is never dropped.
 
-The settings of an external (RPC) driver's connection cannot be loaded back from the
-daemon's database, so it is neither read nor updated (`invalid_profile`).
+The server does not serve external (RPC) drivers, so a connection of one is neither
+read nor updated (`invalid_profile`).
 
 A connection whose stored hooks this server cannot read is not updated, and a load
 error that the update does not resolve stays.
@@ -2082,8 +2082,9 @@ daemon's `PATH` has no `aws` or no `session-manager-plugin`, or one of them is r
 under `/home` or `/root`, it says so in one line and carries on.
 
 Each `--agent NAME` registers `client_id = "NAME"` for that user's uid in
-`daemon.toml`; the daemon refuses a configuration with no agent. When the user was
-deleted and created again, the entry keeps its client id and takes the new uid.
+`daemon.toml`. A server without agents serves the desktop alone and refuses every
+agent connection. When the user was deleted and created again, the entry keeps its
+client id and takes the new uid.
 The same id must also be a trusted client in the daemon's governance settings, or
 governance denies every call of the agent: the script registers it with
 `dbflux-server trust-client add` as the `dbflux` user (see [Trusted
@@ -2105,6 +2106,127 @@ all it protects:
   computed, so compute it on the machine that built it.
 - It does **not** protect against root, who can replace the binary and the digest
   file together, or against a compromised build.
+
+### NixOS
+
+The flake exports a module, `nixosModules.default` (also
+`nixosModules.dbflux-server`), that does what the setup script does, so do not
+run the script on NixOS:
+
+```nix
+{
+  imports = [ inputs.dbflux.nixosModules.default ];
+
+  services.openssh.enable = true;
+
+  services.dbflux-server = {
+    enable = true;
+    operator.authorizedKeys = [ "ssh-ed25519 AAAA..." ];
+    operator.from = "203.0.113.7";
+    store.passphraseFile = "/run/secrets/dbflux-store";
+    settings.egress = "strict";
+  };
+}
+```
+
+It creates the users and groups, writes `/etc/dbflux/daemon.toml`, gives each key
+its forced command and enables the two sockets. The units, with their sandbox and
+digest check, are the ones of the package. It does not enable `sshd`.
+
+| Option | Value |
+|---|---|
+| `enable` | turns the daemon on |
+| `package`, `agentPackage` | `dbflux-server` and `dbflux-agent`; default: built from this flake with your package set |
+| `operator.authorizedKeys` | the operator's public keys, without options; at least one |
+| `operator.from` | required: the `from=` pattern of those keys, with the rules of [`--operator-from`](#install) |
+| `agents.<name>.uid` | required per agent: the uid of `dbflux-agent-<name>`, which `daemon.toml` maps to the client id `<name>`; for example 421 |
+| `agents.<name>.authorizedKeys`, `agents.<name>.from` | required per agent: its keys and their `from=` pattern |
+| `store.passphraseFile` | optional: the file that holds the store's passphrase |
+| `settings` | keys of `daemon.toml`; `egress` is required, see [Egress mode](#egress-mode) |
+
+`agents` is empty by default. The configuration is refused at evaluation without
+an operator key, a `from=` pattern or an egress mode, with a key that has options
+of its own, with one key given to two accounts, or with a `passphraseFile` that is
+a Nix path or a store path.
+
+The operator's uid is 420. If it is taken on your host, set
+`users.users.dbflux-operator.uid`. NixOS does not change the uid of a user that
+already exists, so give a new agent a uid of its own. The service does not start
+while an account's uid on the host differs from the configured one, because the
+daemon would take one client for another.
+
+`settings.telemetry` defaults to `"basic"`; see [Telemetry](#telemetry).
+
+**The store.** With `store.passphraseFile`, the unit loads the file with
+`LoadCredential`, creates the store from it on the first start and unlocks it at
+every start. It is a path written as a string and it never enters the Nix store.
+A `settings.store_path` outside `/var/lib/dbflux` needs its directory to exist
+and to belong to `dbflux`; the module lets the unit write there.
+What this protects, what the file may contain and why the passphrase cannot be
+rotated are under [Unlock with a credential file](#unlock-with-a-credential-file-optional).
+
+Without it there is no store yet and the sockets stay off, so nothing starts a
+daemon with nothing to unlock. Create the store on a terminal, as root, then start
+the sockets; they start by themselves at later boots. The daemon then starts
+locked and is unlocked from the desktop.
+
+```bash
+runuser -u dbflux -- dbflux-server store init --store /var/lib/dbflux/store.db
+systemctl start dbflux-server-agent.socket dbflux-server-operator.socket
+```
+
+**Trusted clients.** The module does not register an agent's client id. Do it
+once per agent, then restart the daemon if it is running (see
+[Trusted clients](#trusted-clients)):
+
+```bash
+runuser -u dbflux -- env XDG_DATA_HOME=/var/lib HOME=/var/lib/dbflux \
+    dbflux-server trust-client add claude --name "Claude agent"
+systemctl restart dbflux-server.service
+```
+
+`daemon.toml` is a restart trigger of the service, so a `nixos-rebuild switch`
+that changes it is meant to restart a running daemon (the test below does not run
+a switch). Without `store.passphraseFile` the store is then locked again.
+
+`nix build .#checks.x86_64-linux.headless-module` boots the module in virtual
+machines: a host with a passphrase file, through a daemon restart and a reboot,
+and one without. CI does not run it.
+
+**With sops-nix** (an example; not run by that test), in a configuration that
+already imports its module and sets `sops.defaultSopsFile`. sops-nix decrypts the
+file on the host, and its `path` is a string outside the Nix store:
+
+```nix
+{ config, ... }:
+{
+  sops.secrets.dbflux-store = { };
+  services.dbflux-server.store.passphraseFile = config.sops.secrets.dbflux-store.path;
+}
+```
+
+With agenix, the `path` of an `age.secrets.dbflux-store` you define would take the
+same place (also an example).
+
+**With deploy-rs** (an example; not run by that test). deploy-rs activates an
+ordinary NixOS configuration, so the module needs nothing of its own:
+
+```nix
+{
+  nixosConfigurations.db = nixpkgs.lib.nixosSystem {
+    system = "x86_64-linux";
+    modules = [ dbflux.nixosModules.default ./db.nix ];
+  };
+
+  deploy.nodes.db = {
+    hostname = "db.example.com";
+    profiles.system = {
+      user = "root";
+      path = deploy-rs.lib.x86_64-linux.activate.nixos self.nixosConfigurations.db;
+    };
+  };
+}
+```
 
 ### Trusted clients
 
@@ -2198,10 +2320,10 @@ version 2) on the server. [SSM connections](#ssm-connections) need it and
   else. To use other builds, override the two inputs, for example
   `dbflux-server.override { awscli2 = myAwsCli; }`. No other command can be
   found by name there, so give an external provider's command, and the commands a
-  hook runs when hooks are enabled, as absolute paths. On NixOS, a configuration
-  that sets anything under `systemd.services.dbflux-server` adds NixOS's default
-  `PATH` to the unit, which replaces this one: set
-  `systemd.services.dbflux-server.enableDefaultPath = false;` next to it.
+  hook runs when hooks are enabled, as absolute paths. On NixOS, anything set
+  under `systemd.services.dbflux-server` would add NixOS's default `PATH` to the
+  unit, which replaces this one. The [NixOS module](#nixos) sets
+  `enableDefaultPath = false`; do the same in a configuration of your own.
 - **Other systems** (the setup script, from a release or a source build). Install
   both yourself, following AWS's instructions for the AWS CLI version 2 and the
   Session Manager plugin. The unit looks in `/usr/local/sbin`, `/usr/local/bin`,
@@ -2280,7 +2402,8 @@ systemctl restart dbflux-server.service
 The setup script leaves the sockets disabled while there is no store, and without
 them nothing starts the daemon after a reboot. `--store` must name the same file
 as `store_path`. On a system built by Nix, use the path of the package's
-`dbflux-server`.
+`dbflux-server`. The [NixOS module](#nixos) does all of this from
+`store.passphraseFile`.
 
 `store init --from-credential` reads
 `$CREDENTIALS_DIRECTORY/dbflux-store.passphrase` and refuses a missing or empty
@@ -2379,10 +2502,10 @@ asks for:
 | Row | Link state | Offers |
 |---|---|---|
 | not enrolled | no pin | Enroll, Unlink |
-| connecting, attempt N | connecting | menu: Disconnect, Unlink |
+| connecting | connecting | menu: Disconnect, Unlink |
 | connected, `vX.Y.Z` | connected | menu: Disconnect, Unlink |
 | disconnected | link closed | Connect, Unlink |
-| unreachable | unreachable, with the reason and `attempt N · retry in S s` | Unlink; menu: Connect (restarts the backoff) |
+| unreachable | unreachable, with the reason and `retry in S s` | Unlink; menu: Connect (restarts the backoff) |
 | host key changed | pin mismatch, host key refused | Details, Unlink |
 | no ed25519 key | the server offers no Ed25519 host key | Unlink |
 | keyring locked | the OS keyring is unavailable | Check again, Unlink |
@@ -2415,8 +2538,7 @@ while the machine lists it: it is never saved, and its id on the desktop is deri
 from the machine and the machine's own id together, so it cannot collide with a local
 connection or another machine's. A machine that cannot list its profiles keeps its
 version and its green dot, and a block under its row shows what it answered
-(`list_profiles failed: …`) with **Check again**, which asks once more; nothing
-retries by itself.
+with **Check again**, which asks once more; nothing retries by itself.
 
 **A remote connection has everything a local one of the same driver has.** The
 machine tunnels the driver protocol (§ The driver tunnel), so the desktop's
@@ -2436,8 +2558,7 @@ A query tab bound to such a connection says where it runs without taking any roo
 above the editor: the machine is a muted segment at the end of the connection chip
 in the context bar (`shop-prod PROD | vps-agents`), and the status bar's connection
 chip carries the same segment. Hovering the segment, or focusing the chip with the
-keyboard, shows "Runs on <machine>. Queries, schema and results travel over SSH from
-<machine>. Nothing runs on this computer." The segment stays muted while the link is
+keyboard, shows "Runs on <machine>." The segment stays muted while the link is
 healthy, turns red with "unreachable" when the machine cannot be reached, and amber
 with "locked" when the machine waits for the keyring to be unlocked, the colours the
 machine's row has in the sidebar. A screen reader announces the chip as one control
@@ -2449,8 +2570,8 @@ included, and the desktop does not apply its own environment rules a second time
 is answered with a challenge: a dangerous statement, an environment that asks for a
 typed confirmation, and every write that can change data (a row or document edit, a
 key write, a bucket action). The desktop shows one dialog for all of them, the
-dangerous-statement dialog with the machine's reasons and a line saying where the
-phrase is checked ("Confirmed on <machine>…"); typing the profile's name sends the
+dangerous-statement dialog with the machine's reasons and a line naming the machine
+("Runs on <machine>."); typing the profile's name sends the
 same request again with the machine's token, and declining sends nothing. The machine
 checks everything again; a wrong or expired confirmation runs nothing and a refused
 one asks again. A request the machine refuses outright, such as one on a read-only
@@ -2567,7 +2688,7 @@ its list when its link connects and pushes each approval and each decision after
 Chips under the count narrow it to one source (also in the pane actions menu); a
 machine out of reach says so on its chip and keeps its last known rows, with
 **Approve** and **Reject** off until the link is back. Selecting a machine's call
-reads `get_pending_approval`: the client, the machine and its link, the connection
+reads `get_pending_approval`, under a line that names the machine: the client, the connection
 and environment, the rule that queued the call, the rows it would touch as the machine
 estimated them read-only, the database user it runs as, the transaction, the plan with
 secrets redacted by the machine, and a sample of the affected rows. **Approve** sends

@@ -214,12 +214,35 @@ impl DaemonListener {
             };
             let peer = PeerConnection::from_identified(stream, uid);
             return match policy.authorize(&self.socket_path, peer.uid()) {
+                // A forwarder drops every connection it queued before the
+                // daemon listened. They must not take the slots of the uid.
+                Ok(()) if ended_without_a_byte(peer.stream()) => continue,
                 Ok(()) => Ok(AcceptOutcome::Authorized(peer)),
                 // `peer` is dropped here, before any frame is read.
                 Err(refusal) => Ok(AcceptOutcome::Refused(refusal)),
             };
         }
     }
+}
+
+/// Whether the peer already closed the connection and left nothing to read.
+#[expect(
+    unsafe_code,
+    reason = "libc FFI: `recv` with `MSG_PEEK`, which tokio's `UnixStream` does not offer"
+)]
+fn ended_without_a_byte(stream: &tokio::net::UnixStream) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: the descriptor stays open while `stream` is borrowed, and the
+    // kernel writes at most the one byte `byte` holds.
+    let read = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            std::ptr::from_mut(&mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    read == 0
 }
 
 /// Binds a filesystem socket for a daemon channel.

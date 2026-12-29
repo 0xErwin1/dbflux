@@ -482,7 +482,8 @@ encrypted copy but not the key.
 
 A report contains nothing that identifies a person, so there is no record to
 look up for a given visitor. If you believe a report carried something it
-should not have, report it privately through
+should not have, report it privately to
+[privacy@dbflux.dev](mailto:privacy@dbflux.dev) or through
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)
 rather than in a public issue. The affected data is removed from storage and
 from the backups that contain it.
@@ -497,6 +498,7 @@ behalf. None is used to identify individual visitors.
 | Cloudflare | Hosts the website, the documentation, and the documentation MCP endpoint at `mcp.dbflux.dev`. Runs the Worker that forwards usage reports, and stores the encrypted backups of those reports in R2. | Every HTTP request to those hosts, including the IP address and user agent, as any host does, and the contents of a usage report while forwarding it. Cloudflare exposes aggregate traffic counts to the project. It does not expose per-visitor records, and the project has enabled no feature that would. In R2 it holds only encrypted backups. |
 | OVHcloud | Hosts the server that stores website usage reports, in a data center in the European Union. | The stored reports, as the operator of the machine they live on. It never receives an IP address or User-Agent from a visitor, because reports reach the server without them. It has no role in the application. |
 | Google Search Console | Reports how the site appears in Google search results. | Only what Google's crawler and search results already know. No script from Google is loaded on any page. |
+| Fastmail | Hosts the mailboxes behind the `dbflux.dev` email addresses. | The messages you choose to send to those addresses, including your email address. It has no role in the application or the website. |
 
 Cloudflare's own handling of request data is described in the
 [Cloudflare privacy policy](https://www.cloudflare.com/privacypolicy/).
@@ -524,7 +526,8 @@ release notes of the version that introduces it.
 ## Contact
 
 Questions go to an issue in this repository with the title prefix
-`[privacy]`. To report data that should not be public, use
+`[privacy]`. For anything that should not be public, write to
+[privacy@dbflux.dev](mailto:privacy@dbflux.dev) or use
 [GitHub Security Advisories](https://github.com/0xErwin1/dbflux/security/advisories/new)
 instead.
 

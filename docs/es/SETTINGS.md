@@ -86,14 +86,23 @@ guarda de nuevo para conservarlos.
 | Ajuste | Opciones | Predeterminado |
 |---------|---------|---------|
 | **Duración de los avisos** | 4 segundos, 8 segundos, 15 segundos, Mantener hasta descartarlos | 8 segundos |
+| **Duración de los avisos de error** | 8 segundos, 15 segundos, 30 segundos, Mantener hasta descartarlos | Mantener hasta descartarlos |
 
 **Duración de los avisos** define cuánto permanece un aviso antes de cerrarse
 solo. Los avisos de éxito y de información se cierran al cabo de ese tiempo, y
-los de advertencia al doble. Un error, y un aviso con un botón de acción o una
-barra de progreso, permanece hasta que lo descartes. **Mantener hasta
-descartarlos** desactiva el cierre automático para todos los avisos. Pasar el
-puntero por encima de un aviso detiene su temporizador, que se reanuda cuando el
-puntero se va.
+los de advertencia al doble. Los que tienen un botón de acción o una barra de
+progreso permanecen hasta que los descartes. **Mantener hasta descartarlos**
+desactiva el cierre automático para estos tres tipos. Pasar el puntero por
+encima de un aviso detiene su temporizador, que se reanuda cuando el puntero se
+va.
+
+Los avisos de error no siguen **Duración de los avisos**. Permanecen hasta que
+los descartes, salvo que **Duración de los avisos de error** fije un tiempo, que
+también cierra los que tienen botones como **Copiar**; los que tienen una barra
+de progreso permanecen. La mayoría de los errores quedan en el registro
+de auditoría o en el centro de notificaciones, que conserva los últimos 200 de la
+sesión y muestra solo el resumen y la primera línea de la causa; uno que no esté
+en ninguno de los dos no se puede volver a leer una vez cerrado su aviso.
 
 Los avisos se apilan en la esquina superior derecha del área de documentos. Se
 muestran como máximo cuatro a la vez; los más antiguos se pliegan en una entrada

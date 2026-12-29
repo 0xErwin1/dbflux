@@ -30,32 +30,18 @@ pub(super) fn audit_unavailable_error_counted(
     detail: &str,
     count: u32,
 ) -> UserFacingError {
-    let (summary, cause) = if count <= 1 {
-        (
-            dbflux_i18n::t!("machines.audit_unavailable.summary", machine = machine),
-            dbflux_i18n::t!(
-                "machines.audit_unavailable.cause",
-                machine = machine,
-                detail = detail
-            ),
-        )
+    let summary = if count <= 1 {
+        dbflux_i18n::t!("machines.audit_unavailable.summary", machine = machine)
     } else {
-        (
-            dbflux_i18n::t!(
-                "machines.audit_unavailable.summary_many",
-                machine = machine,
-                count = count
-            ),
-            dbflux_i18n::t!(
-                "machines.audit_unavailable.cause_many",
-                machine = machine,
-                detail = detail
-            ),
+        dbflux_i18n::t!(
+            "machines.audit_unavailable.summary_many",
+            machine = machine,
+            count = count
         )
     };
 
     UserFacingError::new(ErrorKind::Driver, summary)
-        .with_cause(cause)
+        .with_cause(detail)
         .with_severity(EventSeverity::Warn)
 }
 

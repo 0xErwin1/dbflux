@@ -41,18 +41,12 @@ fn only_the_built_in_production_environment_is_production() {
 }
 
 #[test]
-fn a_healthy_machine_is_a_muted_segment_with_the_old_banner_text_as_tooltip() {
+fn a_healthy_machine_is_a_muted_segment_whose_tooltip_names_it() {
     let segment = machine_segment("vps-agents", MachineHealth::Normal);
 
     assert_eq!(segment.text, "vps-agents");
     assert_eq!(segment.tone, BadgeTone::Neutral);
-    assert_eq!(
-        segment.tooltip.as_deref(),
-        Some(
-            "Runs on vps-agents. Queries, schema and results travel over SSH from vps-agents. \
-             Nothing runs on this computer."
-        )
-    );
+    assert_eq!(segment.tooltip.as_deref(), Some("Runs on vps-agents."));
 }
 
 #[test]
@@ -76,7 +70,7 @@ fn the_production_tooltip_is_the_old_banner_text() {
         production_tooltip(),
         "Production connection. Dangerous statements ask for confirmation before they run."
     );
-    assert!(machine_tooltip("a").starts_with("Runs on a."));
+    assert_eq!(machine_tooltip("a"), "Runs on a.");
 }
 
 #[test]

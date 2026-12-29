@@ -240,7 +240,7 @@ is_from_pattern() {
         [[ -n "$entry" ]] || return 1
         [[ "$entry" == '!'* ]] && continue
         [[ "$entry" =~ ^[*?.:]+$ ]] && return 1
-        [[ "$entry" == */0 ]] && return 1
+        [[ "$entry" =~ /0+$ ]] && return 1
         positive=1
     done
     [[ "$positive" -eq 1 ]]
@@ -686,11 +686,11 @@ configured_agent_uid() {
     awk -v mode=uid -v name="$1" "$AGENT_TABLE_AWK" "$CONFIG_FILE"
 }
 
-# The daemon refuses a configuration with no agent, so the entries are
-# appended as agents are created, never written as a placeholder. A user that
-# was deleted and created again has a new uid, and the old entry would map a
-# uid nobody holds: it is rewritten, because the daemon refuses two entries for
-# one client id. The rewrite replaces the file atomically.
+# The entries are appended as agents are created, never written as a
+# placeholder. A user that was deleted and created again has a new uid, and the
+# old entry would map a uid nobody holds: it is rewritten, because the daemon
+# refuses two entries for one client id. The rewrite replaces the file
+# atomically.
 register_agent_in_config() {
     local name="$1" uid="$2" current temporary
     if current="$(configured_agent_uid "$name")"; then
@@ -795,7 +795,7 @@ enable_units() {
 
 check_agent_configuration() {
     if ! grep -q '^\[\[agents\]\]' "$CONFIG_FILE"; then
-        note "warning: $CONFIG_FILE has no agent yet; the daemon refuses to start until one is added (--agent NAME=FILE)"
+        note "$CONFIG_FILE has no agent; only the desktop can connect (--agent NAME=FILE adds one)"
     fi
 }
 

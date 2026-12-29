@@ -3,8 +3,8 @@
 //! The machine answers a request it will not run yet with a challenge, and
 //! the driver call waits (on a background thread) for the operator to type
 //! the phrase. This is the dangerous-statement dialog of the environment
-//! safety design, unchanged, with one line added under the field that says
-//! where the phrase is checked. It serves every write, not only statements:
+//! safety design, unchanged, with one line added under the field that names
+//! the machine. It serves every write, not only statements:
 //! a row edit, a document edit, a key write and a root-section action are
 //! asked here the same way, one at a time.
 //!
@@ -334,10 +334,7 @@ impl Render for RemoteConfirmationModal {
                     .color(cx.theme().muted_foreground),
             )
             .child(modal_emphasised(
-                dbflux_i18n::t!(
-                    "machines.confirm.confirmed_on",
-                    machine = request.machine.clone()
-                ),
+                dbflux_i18n::t!("machines.editor.runs_on", machine = request.machine.clone()),
                 &request.machine,
                 false,
                 window,

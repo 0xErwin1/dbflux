@@ -257,10 +257,6 @@ impl DaemonSettings {
         mode: &DaemonMode,
         daemon_uid: u32,
     ) -> Result<Self, DaemonStartupError> {
-        if agents.is_empty() {
-            return Err(DaemonStartupError::EmptyIdentityMap);
-        }
-
         let mut identities = UidIdentityMap::default();
         for agent in agents {
             if agent.uid == 0 {
