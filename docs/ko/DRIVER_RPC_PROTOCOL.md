@@ -106,6 +106,7 @@ DriverRequestBody::Hello(DriverHelloRequest {
         ProtocolVersion::new(1, 8),
         ProtocolVersion::new(1, 9),
         ProtocolVersion::new(1, 10),
+        ProtocolVersion::new(1, 11),
     ],
     requested_capabilities: vec![
         DriverCapability::Cancellation,
@@ -266,9 +267,9 @@ v1.10은 요청 변형 두 개, `InsertRowV2 { insert }`와 `UpdateRowV2 { patch
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-어떤 요청도 파일을 지정하거나 객체의 내용을 담지 않습니다. `download_object`, `upload_object`, `get_object`, `get_object_range`, 그리고 내용이 있는 `put_object`는 프레임을 보내지 않고 `NotSupported`를 반환합니다. 폴더 생성이 보내는, 내용이 없는 `put_object`는 `CreateEmpty`로 전달됩니다.
+어떤 요청도 파일을 지정하거나 객체의 내용을 담지 않습니다. `download_object`, `upload_object`, `get_object`, `get_object_range`, 그리고 내용이 있는 `put_object`는 프레임을 보내지 않고 `NotSupported`를 반환합니다. 단, 빈 범위는 빈 결과를 반환합니다. 폴더 생성이 보내는, 내용이 없는 `put_object`는 `CreateEmpty`로 전달됩니다.
 
-응답에는 상한이 있습니다. `List`는 한 페이지와 연속 토큰을 반환합니다. `Buckets`와 `Versions`는 최대 10,000개 항목을 담으며, 이를 넘으면 잘라내지 않고 실패합니다. 크기 추정은 최대 100,000개 객체를 순회하고 잘렸으면 그렇게 알립니다. `DeletePrefix`는 접두사 아래의 모든 것을 삭제하고 개수를 반환합니다. 미리 서명된 URL은 가진 사람에게 접근 권한을 주므로 로그에 남기면 안 됩니다.
+응답에는 상한이 있습니다. `List`는 한 페이지와 연속 토큰을 반환합니다. `Buckets`와 `Versions`는 최대 10,000개 항목을 담으며, 이를 넘으면 잘라내지 않고 실패합니다. 크기 추정은 최대 100,000개 객체를 순회하고 잘렸으면 그렇게 알립니다. `DeletePrefix`는 접두사 아래의 모든 객체를 삭제하지만 버전 관리 버킷의 이전 버전은 남기며, 개수를 반환합니다. 삭제하지 못한 객체가 있으면 오류가 됩니다. 미리 서명된 URL은 가진 사람에게 접근 권한을 주므로 로그에 남기면 안 됩니다.
 
 `object_store_api`가 없는 드라이버는 `UnsupportedMethod`(`Driver does not support object storage`)로 응답합니다. 호스트는 더 낮은 마이너 버전을 협상한 세션의 요청을 `VersionMismatch`(`object storage requests require driver RPC protocol 1.11 or newer`)로 거부합니다. 클라이언트는 v1.11 이상에서 `OBJECT_STORAGE`를 선언한 드라이버에만 객체 저장소를 제공하며, 그렇지 않으면 `IpcConnection`이 해당 기능을 지웁니다.
 

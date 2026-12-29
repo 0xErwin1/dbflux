@@ -29,6 +29,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Deleting an S3 folder reports what S3 refused** — A deletion S3 refused in part or in full ended as a success. It now fails with how many objects were deleted, how many were refused and the first reason, on the desktop and on a linked machine.
 * **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
 * **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema
 - The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them

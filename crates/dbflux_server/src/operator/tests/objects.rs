@@ -177,6 +177,7 @@ impl ObjectStoreConnection for FakeConnection {
 /// the classification it is rated at and what its audit row names.
 struct Case {
     name: &'static str,
+    kind: &'static str,
     request: Json,
     call: &'static str,
     classification: &'static str,
@@ -184,7 +185,7 @@ struct Case {
 }
 
 fn case(
-    name: &'static str,
+    (name, kind): (&'static str, &'static str),
     request: Json,
     call: &'static str,
     classification: &'static str,
@@ -192,6 +193,7 @@ fn case(
 ) -> Case {
     Case {
         name,
+        kind,
         request,
         call,
         classification,
@@ -213,49 +215,49 @@ fn reads() -> Vec<Case> {
     let key = json!({"bucket": "reports", "key": "q1.csv"});
     vec![
         case(
-            "list buckets",
+            ("list buckets", "object_list_buckets"),
             json!("ListBuckets"),
             "list_buckets",
             "Read",
             "s3://",
         ),
         case(
-            "bucket details",
+            ("bucket details", "object_bucket_details"),
             json!({"BucketDetails": {"bucket": "reports"}}),
             "get_bucket_details",
             "Read",
             "s3://reports",
         ),
         case(
-            "size estimate",
+            ("size estimate", "object_estimate_bucket_size"),
             json!({"EstimateBucketSize": {"bucket": "reports", "object_cap": 10}}),
             "estimate_bucket_size:10",
             "Read",
             "s3://reports",
         ),
         case(
-            "list objects",
+            ("list objects", "object_list"),
             json!({"List": {"bucket": "reports", "prefix": "2026/", "continuation_token": null}}),
             "list_objects",
             "Read",
             "s3://reports/2026/",
         ),
         case(
-            "head",
+            ("head", "object_head"),
             json!({"Head": key}),
             "head_object",
             "Read",
             "s3://reports/q1.csv",
         ),
         case(
-            "versions",
+            ("versions", "object_versions"),
             json!({"Versions": key}),
             "list_object_versions",
             "Read",
             "s3://reports/q1.csv",
         ),
         case(
-            "presign get",
+            ("presign get", "object_presign"),
             presign("Get"),
             "presign",
             "Read",
@@ -267,21 +269,21 @@ fn reads() -> Vec<Case> {
 fn writes() -> Vec<Case> {
     vec![
         case(
-            "create empty object",
+            ("create empty object", "object_create_empty"),
             json!({"CreateEmpty": {"bucket": "reports", "key": "new/", "content_type": null}}),
             "put_object:0",
             "Write",
             "s3://reports/new/",
         ),
         case(
-            "presign put",
+            ("presign put", "object_presign"),
             presign("Put"),
             "presign",
             "Write",
             "s3://reports/q1.csv",
         ),
         case(
-            "create bucket",
+            ("create bucket", "object_create_bucket"),
             json!({"CreateBucket": {"bucket": "fresh", "options": {
                 "region": "us-east-1", "versioning": true, "block_public_access": true,
                 "object_lock": false, "encryption": "SseS3",
@@ -296,28 +298,28 @@ fn writes() -> Vec<Case> {
 fn removals() -> Vec<Case> {
     vec![
         case(
-            "copy",
+            ("copy", "object_copy"),
             json!({"Copy": {"bucket": "reports", "source_key": "a", "target_key": "b"}}),
             "copy_object",
             "Destructive",
             "s3://reports/a",
         ),
         case(
-            "delete",
+            ("delete", "object_delete"),
             json!({"Delete": {"bucket": "reports", "key": "q1.csv"}}),
             "delete_object",
             "Destructive",
             "s3://reports/q1.csv",
         ),
         case(
-            "delete prefix",
+            ("delete prefix", "object_delete_prefix"),
             json!({"DeletePrefix": {"bucket": "reports", "prefix": "2026/"}}),
             "delete_prefix",
             "Destructive",
             "s3://reports/2026/",
         ),
         case(
-            "delete bucket",
+            ("delete bucket", "object_delete_bucket"),
             json!({"DeleteBucket": {"bucket": "reports"}}),
             "delete_bucket",
             "AdminDestructive",
@@ -366,6 +368,14 @@ async fn every_object_request_runs_at_its_rating_and_is_audited_with_its_target(
     let (harness, mut peer, session) = open(ProfileSetup::default()).await;
 
     for case in reads().into_iter().chain(writes()).chain(removals()) {
+        let calls_before = harness.database.calls().len();
+        let rows_before: Vec<_> = harness
+            .audit_rows()
+            .await
+            .iter()
+            .map(|row| row.id)
+            .collect();
+
         let answer = send(&mut peer, &session, object(&case.request)).await;
 
         assert_eq!(answer["type"], "driver_response", "{}: {answer}", case.name);
@@ -379,17 +389,30 @@ async fn every_object_request_runs_at_its_rating_and_is_audited_with_its_target(
             "{}",
             case.name
         );
-        assert!(
-            ran(&harness, case.call),
-            "{}: {:?}",
-            case.name,
-            harness.database.calls()
+        assert_eq!(
+            harness.database.calls()[calls_before..],
+            [case.call.to_string()],
+            "{}",
+            case.name
         );
-        let row = rows(&harness)
+        let added: Vec<_> = harness
+            .audit_rows()
             .await
             .into_iter()
-            .find(|row| row.contains(case.target) && row.contains(case.classification))
-            .unwrap_or_else(|| panic!("{}: no audit row names {}", case.name, case.target));
+            .filter(|row| !rows_before.contains(&row.id))
+            .collect();
+        assert_eq!(added.len(), 1, "{}: {added:?}", case.name);
+        let details: Json =
+            serde_json::from_str(added[0].details_json.as_deref().unwrap_or_default())
+                .expect("the row's details");
+        assert_eq!(details["request_kind"], case.kind, "{}", case.name);
+        assert_eq!(
+            details["classification"], case.classification,
+            "{}",
+            case.name
+        );
+        let row = format!("{:?}", added[0]);
+        assert!(row.contains(case.target), "{}: {row}", case.name);
         assert!(!row.contains("X-Amz-Signature"), "{}: {row}", case.name);
     }
 

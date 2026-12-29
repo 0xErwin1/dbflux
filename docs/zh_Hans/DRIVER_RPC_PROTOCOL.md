@@ -106,6 +106,7 @@ DriverRequestBody::Hello(DriverHelloRequest {
         ProtocolVersion::new(1, 8),
         ProtocolVersion::new(1, 9),
         ProtocolVersion::new(1, 10),
+        ProtocolVersion::new(1, 11),
     ],
     requested_capabilities: vec![
         DriverCapability::Cancellation,
@@ -266,9 +267,9 @@ v1.10 新增两个请求变体 `InsertRowV2 { insert }` 和 `UpdateRowV2 { patch
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-任何请求都不指定文件，也不携带对象内容。`download_object`、`upload_object`、`get_object`、`get_object_range` 以及带内容的 `put_object` 会直接返回 `NotSupported`，不发送任何帧；不带内容的 `put_object`（创建文件夹时发送的调用）以 `CreateEmpty` 传输。
+任何请求都不指定文件，也不携带对象内容。`download_object`、`upload_object`、`get_object`、`get_object_range` 以及带内容的 `put_object` 会直接返回 `NotSupported`，不发送任何帧（空范围除外，它返回空结果）；不带内容的 `put_object`（创建文件夹时发送的调用）以 `CreateEmpty` 传输。
 
-响应是有界的：`List` 返回一页及其续页令牌；`Buckets` 和 `Versions` 最多包含 10,000 条，超过时报错而不是截断；大小估算最多遍历 100,000 个对象，并在截断时注明；`DeletePrefix` 删除该前缀下的全部内容并返回数量。预签名 URL 会把访问权交给持有者，不得写入日志。
+响应是有界的：`List` 返回一页及其续页令牌；`Buckets` 和 `Versions` 最多包含 10,000 条，超过时报错而不是截断；大小估算最多遍历 100,000 个对象，并在截断时注明；`DeletePrefix` 删除该前缀下的所有对象，但不删除启用版本控制的存储桶中的旧版本，并返回数量；如有对象未能删除，则返回错误。预签名 URL 会把访问权交给持有者，不得写入日志。
 
 没有 `object_store_api` 的驱动返回 `UnsupportedMethod`（`Driver does not support object storage`）。宿主会以 `VersionMismatch`（`object storage requests require driver RPC protocol 1.11 or newer`）拒绝协商了更旧次版本号的会话中的请求。客户端仅在 v1.11 或更高版本、且驱动声明了 `OBJECT_STORAGE` 时提供对象存储；否则 `IpcConnection` 会清除该能力。
 

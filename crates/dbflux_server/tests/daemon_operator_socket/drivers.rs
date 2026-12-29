@@ -450,12 +450,25 @@ fn an_aws_driver_with_an_sso_profile_and_no_session_answers_login_required() {
     }
 }
 
+fn copy_source(request: &str) -> Option<&str> {
+    request.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("x-amz-copy-source")
+            .then(|| value.trim())
+    })
+}
+
 /// What the S3 fake answers to one request line, with its status.
 fn s3_answer(request: &str) -> (&'static str, &'static str) {
     let line = request.lines().next().unwrap_or_default();
     let (method, target) = line.split_once(' ').unwrap_or_default();
     let target = target.split(' ').next().unwrap_or_default();
     match method {
+        "GET" if target.contains("prefix=locked") => (
+            "200 OK",
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>locked/a</Key></Contents></ListBucketResult>",
+        ),
         "GET" if target.contains("list-type=2") => (
             "200 OK",
             "<ListBucketResult><IsTruncated>false</IsTruncated>\
@@ -472,9 +485,18 @@ fn s3_answer(request: &str) -> (&'static str, &'static str) {
             "<ListAllMyBucketsResult><Buckets><Bucket><Name>reports</Name></Bucket></Buckets>\
              </ListAllMyBucketsResult>",
         ),
-        "PUT" if request.to_ascii_lowercase().contains("x-amz-copy-source") => (
+        "PUT" if copy_source(request) == Some("reports/2026/q1.csv") => (
             "200 OK",
             "<CopyObjectResult><ETag>x</ETag></CopyObjectResult>",
+        ),
+        "PUT" => (
+            "403 Forbidden",
+            "<Error><Code>AccessDenied</Code><Message>unexpected copy source</Message></Error>",
+        ),
+        "POST" if request.contains("<Key>locked/a</Key>") => (
+            "200 OK",
+            "<DeleteResult><Error><Key>locked/a</Key><Code>AccessDenied</Code>\
+             <Message>Access Denied</Message></Error></DeleteResult>",
         ),
         "POST" => (
             "200 OK",
@@ -525,16 +547,18 @@ fn s3_endpoint() -> Endpoint {
                     Ok(read) => request.extend_from_slice(&chunk[..read]),
                 }
             }
-            let (status, body) = s3_answer(&text);
+            let (status, body) = s3_answer(&String::from_utf8_lossy(&request));
+            // Recorded before the answer, so a test that has the answer also
+            // has the request.
+            if sender.send(text).is_err() {
+                return;
+            }
             let _answered = write!(
                 stream,
                 "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            if sender.send(text).is_err() {
-                return;
-            }
         }
     });
     Endpoint { port, requests }
@@ -592,6 +616,15 @@ fn a_daemon_serves_the_objects_of_an_s3_connection() {
         deleted["PrefixDeleted"]["outcome"]["deleted_count"], 1,
         "{deleted}"
     );
+    let (refused, raw) = client.request(json!({
+        "op": "driver_request",
+        "session_id": session,
+        "body": {"ObjectStore": {"DeletePrefix": {"bucket": "reports", "prefix": "locked/"}}},
+    }));
+    let message = refused["body"]["Error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(message.contains("refused to delete 1"), "{raw}");
     let url = signed["Presigned"]["url"].as_str().expect("the signed url");
     assert!(
         url.starts_with(&format!(

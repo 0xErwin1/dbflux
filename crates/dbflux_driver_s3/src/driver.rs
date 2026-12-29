@@ -559,18 +559,49 @@ impl ConnectionExt for S3Connection {
 /// Maximum number of keys accepted by a single S3 `DeleteObjects` call.
 const DELETE_BATCH_SIZE: usize = 1000;
 
+/// What S3 did with the keys of one or more `DeleteObjects` calls. A refused
+/// key comes back inside a successful response.
+#[derive(Default)]
+struct BatchDeletion {
+    deleted: u64,
+    refused: u64,
+    first_refusal: Option<String>,
+}
+
+impl BatchDeletion {
+    fn add(&mut self, batch: BatchDeletion) {
+        self.deleted += batch.deleted;
+        self.refused += batch.refused;
+        if self.first_refusal.is_none() {
+            self.first_refusal = batch.first_refusal;
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn outcome(self) -> Result<dbflux_core::DeletePrefixOutcome, DbError> {
+        match self.first_refusal {
+            None => Ok(dbflux_core::DeletePrefixOutcome {
+                deleted_count: self.deleted,
+            }),
+            Some(reason) => Err(DbError::query_failed(format!(
+                "Deleted {} object(s), but S3 refused to delete {}. First refusal: {reason}",
+                self.deleted, self.refused
+            ))),
+        }
+    }
+}
+
 /// Deletes one batch of up to [`DELETE_BATCH_SIZE`] keys via a single
-/// `DeleteObjects` call and returns the number of keys S3 actually
-/// confirmed as deleted.
+/// `DeleteObjects` call.
 fn delete_object_batch(
     client: &Client,
     config: &S3ProfileConfig,
     runtime: &tokio::runtime::Runtime,
     bucket: &str,
     keys: &[String],
-) -> Result<u64, DbError> {
+) -> Result<BatchDeletion, DbError> {
     if keys.is_empty() {
-        return Ok(0);
+        return Ok(BatchDeletion::default());
     }
 
     let mut objects = Vec::with_capacity(keys.len());
@@ -601,7 +632,18 @@ fn delete_object_batch(
             ))
         })?;
 
-    Ok(output.deleted().len() as u64)
+    Ok(BatchDeletion {
+        deleted: output.deleted().len() as u64,
+        refused: output.errors().len() as u64,
+        first_refusal: output.errors().first().map(|error| {
+            format!(
+                "{}: {}: {}",
+                error.key().unwrap_or("unknown key"),
+                error.code().unwrap_or("no error code"),
+                error.message().unwrap_or("no message")
+            )
+        }),
+    })
 }
 
 /// Builds the `x-amz-copy-source` header value (`bucket/key`). Each `/`-
@@ -1097,7 +1139,7 @@ impl ObjectStoreConnection for S3Connection {
         prefix: &str,
     ) -> Result<dbflux_core::DeletePrefixOutcome, DbError> {
         let runtime = runtime();
-        let mut deleted_count: u64 = 0;
+        let mut deletion = BatchDeletion::default();
         let mut continuation_token: Option<String> = None;
 
         loop {
@@ -1121,8 +1163,13 @@ impl ObjectStoreConnection for S3Connection {
                 .collect();
 
             for batch in keys.chunks(DELETE_BATCH_SIZE) {
-                deleted_count +=
-                    delete_object_batch(&self.client, &self.config, runtime, bucket, batch)?;
+                deletion.add(delete_object_batch(
+                    &self.client,
+                    &self.config,
+                    runtime,
+                    bucket,
+                    batch,
+                )?);
             }
 
             match output.next_continuation_token() {
@@ -1131,7 +1178,7 @@ impl ObjectStoreConnection for S3Connection {
             }
         }
 
-        Ok(dbflux_core::DeletePrefixOutcome { deleted_count })
+        deletion.outcome()
     }
 
     fn copy_object(&self, bucket: &str, src_key: &str, dest_key: &str) -> Result<(), DbError> {
@@ -2323,5 +2370,126 @@ mod tests {
                     .expect("a desktop client builds against a local endpoint");
             }
         }
+    }
+
+    /// An endpoint that lists `p/a` and `p/b`, then `p/c` on a second page,
+    /// and refuses to delete `b` and `c`. Every key under `open/` is deleted.
+    fn deletion_endpoint() -> u16 {
+        use std::io::{Read, Write};
+
+        fn answer(request: &str) -> &'static str {
+            let line = request.lines().next().unwrap_or_default();
+            if line.starts_with("POST") {
+                return if request.contains("<Key>p/a</Key>") {
+                    "<DeleteResult><Deleted><Key>p/a</Key></Deleted><Error><Key>p/b</Key>\
+                     <Code>AccessDenied</Code><Message>Access Denied</Message></Error>\
+                     </DeleteResult>"
+                } else if request.contains("<Key>p/c</Key>") {
+                    "<DeleteResult><Error><Key>p/c</Key><Code>InternalError</Code></Error>\
+                     </DeleteResult>"
+                } else {
+                    "<DeleteResult><Deleted><Key>open/a</Key></Deleted></DeleteResult>"
+                };
+            }
+            if !line.contains("list-type=2") {
+                "<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"
+            } else if line.contains("prefix=open") {
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>open/a</Key></Contents></ListBucketResult>"
+            } else if line.contains("continuation-token") {
+                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                 <Contents><Key>p/c</Key></Contents></ListBucketResult>"
+            } else {
+                "<ListBucketResult><IsTruncated>true</IsTruncated>\
+                 <NextContinuationToken>2</NextContinuationToken>\
+                 <Contents><Key>p/a</Key></Contents><Contents><Key>p/b</Key></Contents>\
+                 </ListBucketResult>"
+            }
+        }
+
+        fn complete(request: &[u8]) -> bool {
+            let text = String::from_utf8_lossy(request);
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                return false;
+            };
+            let length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            body.len() >= length
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !complete(&request) {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let body = answer(&String::from_utf8_lossy(&request));
+                let written = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if written.is_err() {
+                    return;
+                }
+            }
+        });
+        port
+    }
+
+    fn deletion_store() -> Box<dyn ObjectStoreConnection> {
+        let profile = ConnectionProfile::new(
+            "fake",
+            DbConfig::S3 {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: Some("AKIATEST".to_string()),
+                endpoint: Some(format!("http://127.0.0.1:{}", deletion_endpoint())),
+                path_style: true,
+            },
+        );
+
+        S3Driver::new()
+            .connect_object_store(&profile, Some(&SecretString::from("secret".to_string())))
+            .expect("connect to the fake endpoint")
+    }
+
+    #[test]
+    fn a_prefix_deletion_s3_refuses_in_part_is_an_error_with_both_counts() {
+        let error = deletion_store()
+            .delete_prefix("reports", "p/")
+            .expect_err("two keys were refused")
+            .to_string();
+
+        assert!(
+            error.contains(
+                "Deleted 1 object(s), but S3 refused to delete 2. \
+                 First refusal: p/b: AccessDenied: Access Denied"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_prefix_deletion_with_no_refusal_answers_its_count() {
+        let outcome = deletion_store()
+            .delete_prefix("reports", "open/")
+            .expect("nothing was refused");
+
+        assert_eq!(outcome.deleted_count, 1);
     }
 }

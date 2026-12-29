@@ -1764,13 +1764,15 @@ operator and never written to the audit log or a log file.
 
 The desktop renames an object with a `Copy` and a `Delete`. A copy can replace the
 object at the new key, so both have the same class and a rule that refuses the
-deletion refuses the rename before anything changes.
+deletion refuses the rename before anything changes. A deletion that fails later, for
+example because S3 denies it, leaves both objects: delete the old one again.
 
 Replies are bounded: a listing comes a page at a time, buckets and versions stop with
 an error past 10,000 entries, and a size estimate walks at most 100,000 objects.
-`DeletePrefix` runs until the prefix is empty; if it takes longer than the desktop
-waits for a reply (5 minutes), the desktop reports a timeout while the server finishes
-and writes the audit row.
+`DeletePrefix` removes every object under the prefix; in a versioned bucket their
+older versions stay. If it takes longer than the desktop waits for a reply
+(5 minutes), the desktop reports a timeout while the server goes on, and the audit row
+is written when it ends. A server that stops before that leaves no row.
 
 Object content does not travel yet: downloading, uploading, previewing and editing
 objects are not available on a remote connection. No request takes a file path.

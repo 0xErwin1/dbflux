@@ -133,6 +133,7 @@ DriverRequestBody::Hello(DriverHelloRequest {
         ProtocolVersion::new(1, 8),
         ProtocolVersion::new(1, 9),
         ProtocolVersion::new(1, 10),
+        ProtocolVersion::new(1, 11),
     ],
     requested_capabilities: vec![
         DriverCapability::Cancellation,
@@ -408,9 +409,9 @@ v1.10 añade dos variantes de solicitud, `InsertRowV2 { insert }` y `UpdateRowV2
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-Ninguna solicitud nombra un archivo ni lleva el contenido de un objeto. `download_object`, `upload_object`, `get_object`, `get_object_range` y un `put_object` con contenido devuelven `NotSupported` sin enviar ningún frame; un `put_object` sin contenido, lo que envía la creación de una carpeta, viaja como `CreateEmpty`.
+Ninguna solicitud nombra un archivo ni lleva el contenido de un objeto. `download_object`, `upload_object`, `get_object`, `get_object_range` y un `put_object` con contenido devuelven `NotSupported` sin enviar ningún frame, salvo un rango vacío, que devuelve un resultado vacío; un `put_object` sin contenido, lo que envía la creación de una carpeta, viaja como `CreateEmpty`.
 
-Las respuestas están acotadas: `List` responde una página y su token de continuación; `Buckets` y `Versions` contienen como máximo 10.000 entradas y fallan por encima de ese número en lugar de recortarse; una estimación de tamaño recorre como máximo 100.000 objetos e indica cuándo quedó truncada; `DeletePrefix` elimina todo lo que hay bajo el prefijo y responde un recuento. Una URL prefirmada da acceso a quien la tenga y no debe registrarse en logs.
+Las respuestas están acotadas: `List` responde una página y su token de continuación; `Buckets` y `Versions` contienen como máximo 10.000 entradas y fallan por encima de ese número en lugar de recortarse; una estimación de tamaño recorre como máximo 100.000 objetos e indica cuándo quedó truncada; `DeletePrefix` elimina todos los objetos bajo el prefijo, pero no sus versiones anteriores en un bucket con versiones, y responde un recuento; un objeto que no se pudo eliminar lo convierte en un error. Una URL prefirmada da acceso a quien la tenga y no debe registrarse en logs.
 
 Un driver sin `object_store_api` responde `UnsupportedMethod` (`Driver does not support object storage`). Un host rechaza la solicitud en una sesión que negoció una versión menor anterior con `VersionMismatch` (`object storage requests require driver RPC protocol 1.11 or newer`). El cliente ofrece el almacén de objetos solo en v1.11 o posterior y a un driver que declara `OBJECT_STORAGE`; en caso contrario `IpcConnection` borra esa capacidad.
 

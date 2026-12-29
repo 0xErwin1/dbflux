@@ -106,6 +106,7 @@ DriverRequestBody::Hello(DriverHelloRequest {
         ProtocolVersion::new(1, 8),
         ProtocolVersion::new(1, 9),
         ProtocolVersion::new(1, 10),
+        ProtocolVersion::new(1, 11),
     ],
     requested_capabilities: vec![
         DriverCapability::Cancellation,
@@ -266,9 +267,9 @@ v1.10 adds two request variants, `InsertRowV2 { insert }` and `UpdateRowV2 { pat
 | `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
 | `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
 
-No request names a file or carries an object's content. `download_object`, `upload_object`, `get_object`, `get_object_range` and a `put_object` with content return `NotSupported` without sending a frame; a `put_object` with no content, what creating a folder sends, travels as `CreateEmpty`.
+No request names a file or carries an object's content. `download_object`, `upload_object`, `get_object`, `get_object_range` and a `put_object` with content return `NotSupported` without sending a frame, except an empty range, which returns an empty result; a `put_object` with no content, what creating a folder sends, travels as `CreateEmpty`.
 
-Replies are bounded: `List` answers one page and its continuation token; `Buckets` and `Versions` hold at most 10,000 entries and fail beyond that instead of being cut; a size estimate walks at most 100,000 objects and says when it was truncated; `DeletePrefix` removes everything under the prefix and answers a count. A presigned URL grants access to whoever holds it and must not be logged.
+Replies are bounded: `List` answers one page and its continuation token; `Buckets` and `Versions` hold at most 10,000 entries and fail beyond that instead of being cut; a size estimate walks at most 100,000 objects and says when it was truncated; `DeletePrefix` removes every object under the prefix, but not their older versions in a versioned bucket, and answers a count; an object that could not be removed makes it an error. A presigned URL grants access to whoever holds it and must not be logged.
 
 A driver without `object_store_api` answers `UnsupportedMethod` (`Driver does not support object storage`). A host refuses the request on a session that negotiated an older minor with `VersionMismatch` (`object storage requests require driver RPC protocol 1.11 or newer`). The client offers the object store only on v1.11 or newer to a driver that declares `OBJECT_STORAGE`; otherwise `IpcConnection` clears that capability.
 
