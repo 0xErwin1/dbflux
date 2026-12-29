@@ -390,6 +390,7 @@ impl OperatorServer {
         let subject = GateSubject {
             text: rated.text.as_deref(),
             structural_danger: rated.structural_danger,
+            mode: rated.mode.as_deref(),
             rated_once_connected: rated.text.is_some()
                 && !rated.raw_text
                 && self.rated_once_connected(profile),
@@ -398,7 +399,12 @@ impl OperatorServer {
             .gate_request(session, profile, &mut rating, gate, &subject)
             .await;
         let audit = audit_for(&rating);
-        let statement_read_only = self.read_enforcement(profile, rating.classification).await;
+        // Only a statement takes it, and asking costs reads of the store.
+        let statement_read_only = if matches!(rated.shape, ResultShape::Statement { .. }) {
+            self.read_enforcement(profile, rating.classification).await
+        } else {
+            ReadOnlyEnforcement::None
+        };
         let ready = gated.and_then(|connection| match (rated.shape, body) {
             (
                 ResultShape::Statement { with_handle },

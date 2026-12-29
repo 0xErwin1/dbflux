@@ -8,7 +8,7 @@
 use dbflux_core::{
     DangerousQueryKind, DatabaseCategory, DriverMetadata, ExecutionClassification, LanguageService,
     QueryLanguage, SqlLanguageService, ValidationResult, classify_influx_query,
-    classify_log_pipeline,
+    classify_influx_query_in_mode, classify_log_pipeline,
 };
 
 pub(crate) struct RemoteLanguageService {
@@ -47,6 +47,12 @@ impl LanguageService for RemoteLanguageService {
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         self.influx.then(|| classify_influx_query(query))
+    }
+
+    fn classify_in_mode(&self, query: &str, mode: &str) -> Option<ExecutionClassification> {
+        self.influx
+            .then(|| classify_influx_query_in_mode(query, mode))
+            .flatten()
     }
 
     fn classify_non_sql_text(&self, query: &str) -> Option<ExecutionClassification> {

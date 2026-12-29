@@ -57,9 +57,29 @@ fn only_text_that_starts_with_a_pipeline_command_is_a_pipeline() {
         "set @x = 1",
         "rename table a to b",
         "fieldsx",
+        "fields1",
+        "fields: DELETE FROM t",
+        "stats(); DELETE FROM t",
         "# only a comment",
         "",
     ] {
         assert_eq!(classify_log_pipeline(sql), None, "{sql:?}");
+    }
+}
+
+#[test]
+fn a_pipeline_command_ends_at_whitespace_or_the_end() {
+    for pipeline in [
+        "fields\t@timestamp",
+        "dedup",
+        "stats\ncount(*)",
+        "source=logs | head 5",
+        "source = logs",
+    ] {
+        assert_eq!(
+            classify_log_pipeline(pipeline),
+            Some(ExecutionClassification::Read),
+            "{pipeline:?}"
+        );
     }
 }

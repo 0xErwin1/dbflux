@@ -70,16 +70,25 @@ pub(crate) fn confirmed_ceiling_for_dangerous(
 /// `query` would do more than read data or metadata.
 ///
 /// The query is classified with the connection's own language service, so
-/// driver-owned dialects are rated by their driver. Only the profile setting
-/// is enforced here; a server that rejects writes reports them itself.
-fn is_refused_by_read_only_profile(connected: &dbflux_core::ConnectedProfile, query: &str) -> bool {
-    if connected.read_only_reason != Some(dbflux_core::ReadOnlyReason::ProfileSetting) {
+/// driver-owned dialects are rated by their driver, in the query mode the run
+/// uses. Only the profile setting is enforced here; a server that rejects
+/// writes reports them itself, and so does a linked machine, which can rate
+/// text this desktop cannot.
+fn is_refused_by_read_only_profile(
+    connected: &dbflux_core::ConnectedProfile,
+    query: &str,
+    mode: Option<&str>,
+) -> bool {
+    if connected.read_only_reason != Some(dbflux_core::ReadOnlyReason::ProfileSetting)
+        || connected.profile.runtime.origin.is_some()
+    {
         return false;
     }
 
-    let classification = dbflux_core::classify_user_query(
+    let classification = dbflux_core::classify_user_request(
         &connected.connection.metadata().query_language,
         query,
+        mode,
         Some(connected.connection.language_service()),
     );
 
@@ -518,12 +527,15 @@ impl CodeDocument {
 
         // Refusing before the dangerous-query check keeps a confirmation from
         // being asked for a statement that cannot run anyway.
+        let mode = self.current_source_query_mode_value(cx);
         let refused_by_read_only_profile = self.connection_id.is_some_and(|conn_id| {
             self.app_state
                 .read(cx)
                 .connections()
                 .get(&conn_id)
-                .is_some_and(|connected| is_refused_by_read_only_profile(connected, &query))
+                .is_some_and(|connected| {
+                    is_refused_by_read_only_profile(connected, &query, mode.as_deref())
+                })
         });
 
         if refused_by_read_only_profile {
@@ -747,14 +759,17 @@ impl CodeDocument {
         query: &str,
         cx: &Context<Self>,
     ) -> Option<dbflux_core::ExecutionClassification> {
+        let mode = self.current_source_query_mode_value(cx);
+
         self.app_state
             .read(cx)
             .connections()
             .get(&conn_id)
             .map(|connected| {
-                dbflux_core::classify_user_query(
+                dbflux_core::classify_user_request(
                     &connected.connection.metadata().query_language,
                     query,
+                    mode.as_deref(),
                     Some(connected.connection.language_service()),
                 )
             })
@@ -837,6 +852,7 @@ impl CodeDocument {
         };
 
         let (connection, active_database, task_target) = {
+            let mode = self.current_source_query_mode_value(cx);
             let connections = self.app_state.read(cx).connections();
             let Some(connected) = connections.get(&conn_id) else {
                 let msg = dbflux_i18n::t!("document.code.execution.toast.connection_not_found");
@@ -847,7 +863,7 @@ impl CodeDocument {
                 return;
             };
 
-            if is_refused_by_read_only_profile(connected, &query) {
+            if is_refused_by_read_only_profile(connected, &query, mode.as_deref()) {
                 show_read_only_profile_toast(cx);
                 return;
             }
@@ -1045,10 +1061,13 @@ impl CodeDocument {
             .get(&conn_id)
             .map(|c| c.profile.driver_id())
             .unwrap_or_default();
+        // The row names the decision the gate took, so it takes the class the
+        // gate rated.
+        let classification = self.environment_classification(conn_id, &query, cx);
         let fallback_environment = self
             .app_state
             .read(cx)
-            .environment_audit_for_query(conn_id, Some(&query));
+            .environment_audit(conn_id, classification);
 
         let session_binding = self.execution_session.clone();
         let session_generation = session_binding.current_generation();
@@ -4984,6 +5003,7 @@ mod auto_refresh_tests {
     // recursion.
     use crate::code::CodeDocument;
     use dbflux_components::theme;
+    use dbflux_core::{Connection, DangerousQueryKind, DbError, SchemaLoadingStrategy};
     use dbflux_core::{
         ConnectionEnvironment, ConnectionProfile, DbConfig, DbKind, EnvironmentCatalog,
         EnvironmentRef, EnvironmentRule, QueryLanguage, QueryResult, ReadOnlyEnforcement,
@@ -4997,6 +5017,7 @@ mod auto_refresh_tests {
     use dbflux_ui_base::toast::{ToastGlobal, ToastHost, ToastKind};
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::ops::Range;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// Opens a code document connected through `driver` and holding `content`.
@@ -5064,6 +5085,22 @@ mod auto_refresh_tests {
         Entity<ToastHost>,
         &'a mut VisualTestContext,
     ) {
+        open_connected_wrapped(cx, driver, content, configure, |connection| connection)
+    }
+
+    /// Like [`open_connected_configured`], with the connection replaced by
+    /// what `wrap` makes of it.
+    fn open_connected_wrapped<'a>(
+        cx: &'a mut TestAppContext,
+        driver: &FakeDriver,
+        content: &str,
+        configure: impl FnOnce(&mut ConnectionProfile, &mut AppStateEntity),
+        wrap: impl FnOnce(Arc<dyn Connection>) -> Arc<dyn Connection>,
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
         cx.update(theme::init);
         cx.update(dbflux_ui_base::keymap::init_keymap);
         let toasts = cx.update(|cx| {
@@ -5086,7 +5123,7 @@ mod auto_refresh_tests {
             },
         );
         cx.update(|cx| app_state.update(cx, |app, _| configure(&mut profile, app)));
-        let connection = driver.connect_arc(&profile).expect("fake connection");
+        let connection = wrap(driver.connect_arc(&profile).expect("fake connection"));
         let profile_id = profile.id;
         cx.update(|cx| {
             app_state.update(cx, |app, _| {
@@ -7006,6 +7043,275 @@ mod auto_refresh_tests {
         assert_eq!(
             events[0].get("environment_decision").map(String::as_str),
             Some("confirm_typed")
+        );
+    }
+
+    /// A script the desktop cannot tell is a read without the driver.
+    const UNRATED_READ: &str = "db.users.distinctNames()";
+    const UNRATED_WRITE: &str = "db.users.renameAll()";
+
+    /// Rates nothing and flags nothing, as a linked connection's service does
+    /// for a language it has no rules for.
+    struct UnratedService;
+
+    impl dbflux_core::LanguageService for UnratedService {
+        fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+            dbflux_core::ValidationResult::Valid
+        }
+
+        fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+            None
+        }
+    }
+
+    fn open_read_only_unrated<'a>(
+        cx: &'a mut TestAppContext,
+        driver: &FakeDriver,
+        remote: bool,
+    ) -> (
+        Entity<CodeDocument>,
+        Entity<ToastHost>,
+        &'a mut VisualTestContext,
+    ) {
+        open_connected_wrapped(
+            cx,
+            driver,
+            UNRATED_READ,
+            move |profile, app| {
+                profile.read_only_flag = true;
+                if remote {
+                    on_vps_agents(profile, app);
+                }
+            },
+            |connection| Arc::new(ServedBy(connection, &UnratedService)),
+        )
+    }
+
+    #[gpui::test]
+    fn a_linked_read_only_connection_leaves_the_rating_to_the_machine(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::MongoDB);
+        let (document, _toasts, window) = open_read_only_unrated(cx, &driver, true);
+
+        run_query(window, &document);
+
+        assert_eq!(
+            executed(&driver),
+            vec![(UNRATED_READ.to_string(), ReadOnlyEnforcement::None)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_linked_read_only_connection_shows_the_machines_refusal(cx: &mut TestAppContext) {
+        const REFUSAL: &str = "vps-agents refused the statement: the profile is read-only.";
+        let driver = FakeDriver::new(DbKind::MongoDB).with_query_error(UNRATED_WRITE, REFUSAL);
+        let (document, toasts, window) = open_read_only_unrated(cx, &driver, true);
+        window.update(|window, cx| {
+            document.update(cx, |document, cx| {
+                document.set_content(UNRATED_WRITE, window, cx)
+            });
+        });
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1, "the machine decides");
+        let title = dbflux_i18n::t!("document.code.execution.result_title.query_failed");
+        assert_eq!(toast_summary(window, &toasts).2, Some(title.to_string()));
+
+        // The toast's body is that same error text.
+        let errors: Vec<String> = window.update(|_, cx| {
+            let app_state = document.read(cx).app_state.clone();
+            app_state
+                .read(cx)
+                .storage_runtime()
+                .audit()
+                .expect("audit repository")
+                .query(&dbflux_storage::repositories::audit::AuditQueryFilter::default())
+                .expect("query audit")
+                .into_iter()
+                .filter_map(|event| event.error_message)
+                .collect()
+        });
+        assert!(
+            errors.iter().any(|error| error.contains(REFUSAL)),
+            "{errors:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_local_read_only_connection_still_refuses_before_it_sends(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::MongoDB);
+        let (document, toasts, window) = open_read_only_unrated(cx, &driver, false);
+
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty());
+        let expected = dbflux_i18n::t!("document.code.execution.toast.read_only_profile");
+        assert_eq!(toast_summary(window, &toasts).2, Some(expected));
+    }
+
+    /// CloudWatch's shape: a SQL driver whose editor also takes log pipelines.
+    struct LogPipelineService;
+
+    impl dbflux_core::LanguageService for LogPipelineService {
+        fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+            dbflux_core::ValidationResult::Valid
+        }
+
+        fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+            None
+        }
+
+        fn classify_non_sql_text(
+            &self,
+            query: &str,
+        ) -> Option<dbflux_core::ExecutionClassification> {
+            dbflux_core::classify_log_pipeline(query)
+        }
+    }
+
+    /// InfluxDB's two dialects, as its driver rates them.
+    struct InfluxService;
+
+    impl dbflux_core::LanguageService for InfluxService {
+        fn validate(&self, _query: &str) -> dbflux_core::ValidationResult {
+            dbflux_core::ValidationResult::Valid
+        }
+
+        fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+            None
+        }
+
+        fn classify_execution(&self, query: &str) -> Option<dbflux_core::ExecutionClassification> {
+            Some(dbflux_core::classify_influx_query(query))
+        }
+
+        fn classify_in_mode(
+            &self,
+            query: &str,
+            mode: &str,
+        ) -> Option<dbflux_core::ExecutionClassification> {
+            dbflux_core::classify_influx_query_in_mode(query, mode)
+        }
+    }
+
+    #[gpui::test]
+    fn a_local_read_only_connection_rates_by_the_selected_query_mode(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::InfluxDB);
+        let (document, toasts, window) = open_connected_wrapped(
+            cx,
+            &driver,
+            r#"--1 to(tables: range(tables: from(bucket: "a"), start: -1h), bucket: "b")"#,
+            |profile, _| profile.read_only_flag = true,
+            |connection| Arc::new(ServedBy(connection, &InfluxService)),
+        );
+        run_query(window, &document);
+
+        assert!(executed(&driver).is_empty());
+        let expected = dbflux_i18n::t!("document.code.execution.toast.read_only_profile");
+        assert_eq!(toast_summary(window, &toasts).2, Some(expected));
+    }
+
+    /// A connection with another language service.
+    struct ServedBy(
+        Arc<dyn Connection>,
+        &'static dyn dbflux_core::LanguageService,
+    );
+
+    impl Connection for ServedBy {
+        fn metadata(&self) -> &dbflux_core::DriverMetadata {
+            self.0.metadata()
+        }
+
+        fn ping(&self) -> Result<(), DbError> {
+            self.0.ping()
+        }
+
+        fn close(&mut self) -> Result<(), DbError> {
+            Ok(())
+        }
+
+        fn execute(&self, request: &dbflux_core::QueryRequest) -> Result<QueryResult, DbError> {
+            self.0.execute(request)
+        }
+
+        fn cancel(&self, handle: &dbflux_core::QueryHandle) -> Result<(), DbError> {
+            self.0.cancel(handle)
+        }
+
+        fn schema(&self) -> Result<dbflux_core::SchemaSnapshot, DbError> {
+            self.0.schema()
+        }
+
+        fn kind(&self) -> DbKind {
+            self.0.kind()
+        }
+
+        fn schema_loading_strategy(&self) -> SchemaLoadingStrategy {
+            self.0.schema_loading_strategy()
+        }
+
+        fn dialect(&self) -> &dyn dbflux_core::SqlDialect {
+            self.0.dialect()
+        }
+
+        fn language_service(&self) -> &dyn dbflux_core::LanguageService {
+            self.1
+        }
+
+        fn source_context_spec(&self) -> Option<dbflux_core::SourceContextSpec> {
+            (self.0.kind() == DbKind::InfluxDB).then(|| {
+                let mode = |value: &str, query_language| dbflux_core::SourceQueryMode {
+                    value: value.to_string(),
+                    label: value.to_string(),
+                    query_language,
+                };
+                dbflux_core::SourceContextSpec {
+                    targets_label: "Bucket".to_string(),
+                    targets_placeholder: "Bucket".to_string(),
+                    default_target: None,
+                    start_label: "Start".to_string(),
+                    end_label: "End".to_string(),
+                    query_mode_label: Some("Language".to_string()),
+                    query_modes: vec![
+                        mode("influxql", QueryLanguage::InfluxQuery),
+                        mode("flux", QueryLanguage::Flux),
+                    ],
+                    default_query_mode: Some("flux".to_string()),
+                }
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn a_log_read_that_asked_nothing_records_no_confirmation(cx: &mut TestAppContext) {
+        let driver = FakeDriver::new(DbKind::SQLite);
+        let (document, _toasts, window) = open_connected_wrapped(
+            cx,
+            &driver,
+            "fields @timestamp",
+            |profile, app| {
+                profile.environment = Some(ConnectionEnvironment::Production);
+                let mut catalog = EnvironmentCatalog::default();
+                catalog.set_rule(
+                    EnvironmentRef::BuiltIn(ConnectionEnvironment::Production),
+                    EnvironmentRule::TypedConfirmation,
+                );
+                app.set_environment_catalog(catalog);
+            },
+            |connection| Arc::new(ServedBy(connection, &LogPipelineService)),
+        );
+        enable_audit(window, &document);
+
+        run_query(window, &document);
+
+        assert_eq!(executed(&driver).len(), 1, "nothing was asked");
+        let events = audit_details(window, &document, "query_execute");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["environment"], "production");
+        assert!(
+            events[0].get("environment_decision").is_none(),
+            "{events:?}"
         );
     }
 

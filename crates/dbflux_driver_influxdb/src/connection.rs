@@ -10,10 +10,10 @@ use std::time::Instant;
 use dbflux_core::{
     CollectionBrowseRequest, CollectionCountRequest, CollectionPresentation, Connection,
     DatabaseInfo, DbError, DbKind, DbSchemaInfo, DefaultSqlDialect, DriverMetadata,
-    ExecutionSourceContext, InfluxVersion, InstanceCatalog, LanguageService, MeasurementInfo,
-    QueryLanguage, QueryRequest, QueryResult, ResolvedWindow, SchemaFeatures,
-    SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode, TableInfo,
-    TimeSeriesSchema, contains_time_macros,
+    ExecutionSourceContext, FLUX_MODE, INFLUXQL_MODE, InfluxVersion, InstanceCatalog,
+    LanguageService, MeasurementInfo, QueryLanguage, QueryRequest, QueryResult, ResolvedWindow,
+    SchemaFeatures, SchemaLoadingStrategy, SchemaSnapshot, SourceContextSpec, SourceQueryMode,
+    TableInfo, TimeSeriesSchema, contains_time_macros,
 };
 
 use crate::error_formatter::InfluxErrorFormatter;
@@ -27,9 +27,6 @@ use crate::metadata::InfluxQueryMetadata;
 use crate::parser::flux::parse_flux_csv;
 use crate::parser::influxql::parse_influxql_json;
 use crate::query_generator::InfluxQueryGenerator;
-
-const INFLUXQL_MODE: &str = "influxql";
-const FLUX_MODE: &str = "flux";
 
 /// Active connection to an InfluxDB instance.
 pub struct InfluxConnection {
@@ -1471,6 +1468,56 @@ mod tests {
 
             assert!(schema.databases().is_empty(), "{status}");
         }
+    }
+
+    /// Answers one request after another with the given statuses and bodies.
+    fn serve_in_turn(
+        answers: &'static [(&'static str, &'static str)],
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = std::thread::spawn(move || {
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("read timeout");
+                let mut buffer = [0; 4096];
+                let _request_bytes = stream.read(&mut buffer).expect("request bytes");
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/csv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("response");
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[test]
+    fn a_denied_bucket_listing_keeps_the_default_bucket() {
+        let (endpoint, server) =
+            serve_in_turn(&[("200 OK", ""), ("403 Forbidden", r#"{"message":"denied"}"#)]);
+        let http = HttpClient::new(endpoint, crate::http::AuthCreds::None, InfluxVersion::V2)
+            .expect("client");
+        let conn = InfluxConnection::new(
+            http,
+            InfluxVersion::V2,
+            QueryLanguage::InfluxQuery,
+            Some("metrics".into()),
+            Some("org".into()),
+        );
+
+        let schema = conn.schema().expect("a denied listing still opens");
+        server.join().expect("server thread");
+
+        let buckets: Vec<(&str, bool)> = schema
+            .databases()
+            .iter()
+            .map(|bucket| (bucket.name.as_str(), bucket.is_current))
+            .collect();
+        assert_eq!(buckets, [("metrics", true)]);
     }
 
     #[test]

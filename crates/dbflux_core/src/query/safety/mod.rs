@@ -8,7 +8,10 @@ pub(super) mod dangerous;
 mod influx;
 mod log_pipeline;
 
-pub use influx::{classify_influx_query, is_flux_query, may_be_influxql};
+pub use influx::{
+    FLUX_MODE, INFLUXQL_MODE, classify_influx_query, classify_influx_query_in_mode, is_flux_query,
+    may_be_influxql,
+};
 pub use log_pipeline::classify_log_pipeline;
 
 /// Lexical rules of one SQL dialect. Classification lexes the query once per

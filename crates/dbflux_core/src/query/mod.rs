@@ -49,8 +49,8 @@ pub use language_service::{
     DiagnosticSeverity, EditorDiagnostic, LanguageService, SchemaColumns, SqlLanguageService,
     TextPosition, TextPositionRange, TextRange, ValidationResult, aggregate_writes_output,
     classify_query_for_language, classify_query_for_language_with_service, classify_user_query,
-    classify_visual_mutation, detect_dangerous_query, detect_dangerous_sql, sql_statement_keywords,
-    strip_leading_comments,
+    classify_user_request, classify_visual_mutation, detect_dangerous_query, detect_dangerous_sql,
+    sql_statement_keywords, strip_leading_comments,
 };
 pub use name_suggestion::{MAX_NAME_SUGGESTIONS, MAX_SUGGESTED_NAME_LENGTH, suggest_names};
 pub use plan::{
@@ -60,9 +60,9 @@ pub use plan::{
 };
 pub use relaxed_json::{normalize_relaxed_json, parse_relaxed_json};
 pub use safety::{
-    classify_influx_query, classify_log_pipeline, classify_query_for_governance,
-    classify_sql_execution, contains_compound_block, is_flux_query, is_safe_read_query,
-    may_be_influxql,
+    FLUX_MODE, INFLUXQL_MODE, classify_influx_query, classify_influx_query_in_mode,
+    classify_log_pipeline, classify_query_for_governance, classify_sql_execution,
+    contains_compound_block, is_flux_query, is_safe_read_query, may_be_influxql,
 };
 pub use script_operation::{
     ScriptMethod, ScriptOperation, ScriptOperationCounts, ScriptOperationHost,

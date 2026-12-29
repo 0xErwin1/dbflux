@@ -86,6 +86,16 @@ pub struct ExecutionContext {
 const ANNOTATION_PREFIX: &str = "@";
 
 impl ExecutionContext {
+    /// The query mode the text runs in, when the source names one.
+    pub fn query_mode(&self) -> Option<&str> {
+        match &self.source {
+            Some(ExecutionSourceContext::CollectionWindow { query_mode, .. }) => {
+                query_mode.as_deref()
+            }
+            _ => None,
+        }
+    }
+
     /// Parse context from the first lines of a file.
     ///
     /// Recognised annotations (language-aware comment prefix):

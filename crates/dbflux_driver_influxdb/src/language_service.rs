@@ -9,7 +9,7 @@
 
 use dbflux_core::{
     DangerousQueryKind, Diagnostic, ExecutionClassification, LanguageService, ValidationResult,
-    classify_influx_query, is_flux_query, may_be_influxql,
+    classify_influx_query, classify_influx_query_in_mode, is_flux_query, may_be_influxql,
 };
 
 pub struct InfluxLanguageService;
@@ -41,6 +41,10 @@ impl LanguageService for InfluxLanguageService {
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         Some(classify_influx_query(query))
+    }
+
+    fn classify_in_mode(&self, query: &str, mode: &str) -> Option<ExecutionClassification> {
+        classify_influx_query_in_mode(query, mode)
     }
 }
 

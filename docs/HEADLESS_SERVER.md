@@ -1296,10 +1296,12 @@ operator can answer, and the rest are refusals nothing answers:
   a typed phrase is not an approval and the operator channel does not grant
   approvals). These are answered the same with or without a confirmation attached.
 
-For SQL, Redis, InfluxDB and CloudWatch the refusal comes before any connection is
-made. For other languages (MongoDB, DynamoDB) only the open connection can rate the
-text, so the rules are checked after it opens: the tunnel and database session are
-used before the refusal, and nothing runs.
+For SQL, Redis, InfluxDB and CloudWatch the read-only, environment and approval
+refusals come before any connection is made. For other languages (MongoDB, DynamoDB)
+only the open connection can rate the text, so those rules are checked after it opens.
+The dangerous-statement check comes before the connection for SQL only; for every
+other language it needs the open connection. Where a refusal comes after the
+connection opens, the tunnel and database session are used and nothing runs.
 
 A statement is rated as the desktop rates it, and a read runs as the desktop runs it.
 On a connection that is not read-only the database is not asked to refuse writes, so a

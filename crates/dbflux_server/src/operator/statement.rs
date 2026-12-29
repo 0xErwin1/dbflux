@@ -7,7 +7,7 @@ use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
     Connection, ConnectionProfile, DangerousQueryKind, EnvironmentDecision,
     ExecutionClassification, LanguageService, QueryRequest, ReadOnlyEnforcement,
-    classify_user_query,
+    classify_user_request,
 };
 use dbflux_ipc::daemon_socket::{MAX_RETAINED_ROWS, StatementConfirmation, error_code};
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
@@ -41,6 +41,8 @@ impl Rating {
 pub(super) struct GateSubject<'a> {
     pub(super) text: Option<&'a str>,
     pub(super) structural_danger: Option<DangerousQueryKind>,
+    /// The query mode the text runs in, when the request names one.
+    pub(super) mode: Option<&'a str>,
     /// Whether only the open connection can rate the text (see
     /// [`OperatorServer::rated_once_connected`]).
     pub(super) rated_once_connected: bool,
@@ -94,7 +96,7 @@ impl OperatorServer {
             // The rules are checked before anything is sent anywhere: the
             // profile's read-only flag and its environment rules (S5), never
             // the MCP approval queue.
-            let mut rating = self.rate_statement(&profile, &request.sql).await;
+            let mut rating = self.rate_statement(&profile, &request).await;
             let mut gate =
                 ConfirmationGate::new(features, statement_digest(&profile, &request), confirmation);
             let ready = self
@@ -222,10 +224,15 @@ impl OperatorServer {
 
     /// The rating that needs no connection, and the environment's decision
     /// for it.
-    async fn rate_statement(&self, profile: &ConnectionProfile, sql: &str) -> Rating {
-        let classification = classify_user_query(
+    async fn rate_statement(
+        &self,
+        profile: &ConnectionProfile,
+        request: &QueryRequestDto,
+    ) -> Rating {
+        let classification = classify_user_request(
             &self.query_language_of(profile),
-            sql,
+            &request.sql,
+            query_mode_of(request),
             self.offline_language_service(profile),
         );
         let environment = self
@@ -251,6 +258,7 @@ impl OperatorServer {
         let subject = GateSubject {
             text: Some(&request.sql),
             structural_danger: None,
+            mode: query_mode_of(&request),
             rated_once_connected: self.rated_once_connected(profile),
         };
         let connection = self
@@ -308,16 +316,19 @@ impl OperatorServer {
         // environment decision: a `Write` that is `Destructive` must meet the
         // destructive rules.
         if let Some(text) = subject.text {
+            let service = connection.language_service();
             let connected = if subject.rated_once_connected {
-                Some(classify_user_query(
+                Some(classify_user_request(
                     &self.query_language_of(profile),
                     text,
-                    Some(connection.language_service()),
+                    subject.mode,
+                    Some(service),
                 ))
             } else {
-                connection
-                    .language_service()
-                    .classify_execution(text)
+                subject
+                    .mode
+                    .and_then(|mode| service.classify_in_mode(text, mode))
+                    .or_else(|| service.classify_execution(text))
                     .filter(|raised| {
                         classification_rank(*raised) > classification_rank(rating.classification)
                     })
@@ -420,6 +431,12 @@ impl OperatorServer {
             // than.
             .unwrap_or(dbflux_core::QueryLanguage::Sql)
     }
+}
+
+/// The query mode `request` runs in, which the driver reads from the same
+/// place.
+pub(super) fn query_mode_of(request: &QueryRequestDto) -> Option<&str> {
+    request.execution_context.as_ref()?.query_mode()
 }
 
 /// The rows one page of this statement's result may hold: its `limit`, within

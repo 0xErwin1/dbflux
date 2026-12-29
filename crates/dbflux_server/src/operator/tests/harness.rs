@@ -450,12 +450,28 @@ impl dbflux_core::LanguageService for InfluxLanguage {
         dbflux_core::ValidationResult::Valid
     }
 
-    fn detect_dangerous(&self, _query: &str) -> Option<dbflux_core::DangerousQueryKind> {
-        None
+    fn detect_dangerous(&self, query: &str) -> Option<dbflux_core::DangerousQueryKind> {
+        #[cfg(feature = "influxdb")]
+        {
+            static DRIVER: std::sync::LazyLock<dbflux_driver_influxdb::InfluxDriver> =
+                std::sync::LazyLock::new(dbflux_driver_influxdb::InfluxDriver::new);
+            DRIVER
+                .offline_language_service()
+                .and_then(|service| service.detect_dangerous(query))
+        }
+        #[cfg(not(feature = "influxdb"))]
+        {
+            let _unused = query;
+            None
+        }
     }
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
         Some(dbflux_core::classify_influx_query(query))
+    }
+
+    fn classify_in_mode(&self, query: &str, mode: &str) -> Option<ExecutionClassification> {
+        dbflux_core::classify_influx_query_in_mode(query, mode)
     }
 }
 

@@ -4,10 +4,10 @@
 use std::sync::{Arc, Mutex};
 
 use dbflux_core::{
-    ConnectionEnvironment, EnvironmentRule, ExplainRequest, QueryResult, ReadOnlyEnforcement,
-    TableBrowseRequest, TableRef,
+    ConnectionEnvironment, EnvironmentRule, ExecutionContext, ExecutionSourceContext,
+    ExplainRequest, QueryResult, ReadOnlyEnforcement, TableBrowseRequest, TableRef,
 };
-use dbflux_ipc::driver_protocol::DriverRequestBody;
+use dbflux_ipc::driver_protocol::{DriverRequestBody, QueryRequestDto};
 
 use super::harness::{FakeDatabase, FakeDialect, Harness, ProfileSetup};
 use super::tunnel::{request, tunnel};
@@ -297,6 +297,133 @@ async fn a_dialects_write_still_asks_for_the_environments_typed_confirmation() {
             let answer = peer.execute(&session, write).await;
             assert_eq!(
                 answer["code"], "confirmation_required",
+                "{dialect:?} {write:?}: {answer}"
+            );
+        }
+        assert!(taken(&seen).is_empty(), "{dialect:?}");
+    }
+}
+
+/// A Flux script InfluxQL reads as nothing but a comment.
+const HIDDEN_FLUX_WRITE: &str =
+    r#"--1 to(tables: range(tables: from(bucket: "a"), start: -1h), bucket: "b")"#;
+
+fn in_mode(sql: &str, mode: &str) -> QueryRequestDto {
+    let mut request = request(sql);
+    request.execution_context = Some(ExecutionContext {
+        source: Some(ExecutionSourceContext::CollectionWindow {
+            targets: vec!["a".to_string()],
+            start_ms: 0,
+            end_ms: 1,
+            query_mode: Some(mode.to_string()),
+        }),
+        ..ExecutionContext::default()
+    });
+    request
+}
+
+#[tokio::test]
+async fn a_statement_is_rated_by_the_query_mode_it_runs_in() {
+    let (database, seen) = dialect_database(FakeDialect::Influx);
+    let harness = Harness::start_with(database, read_only()).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = tunnel(
+        &mut peer,
+        &session,
+        DriverRequestBody::Execute {
+            request: in_mode(HIDDEN_FLUX_WRITE, "flux"),
+        },
+    )
+    .await;
+    assert_eq!(answer["code"], "read_only", "{answer}");
+
+    let statement = peer
+        .call(serde_json::json!({
+            "op": "execute_statement",
+            "session_id": session,
+            "request": in_mode(HIDDEN_FLUX_WRITE, "flux"),
+        }))
+        .await;
+    assert_eq!(statement["code"], "read_only", "{statement}");
+    assert!(taken(&seen).is_empty());
+
+    // A read in its own mode still runs, and so does the same text as InfluxQL,
+    // where it is only a comment.
+    for (sql, mode) in [
+        ("x = 1\nfrom(bucket: \"b\")", "flux"),
+        (HIDDEN_FLUX_WRITE, "influxql"),
+    ] {
+        let answer = tunnel(
+            &mut peer,
+            &session,
+            DriverRequestBody::Execute {
+                request: in_mode(sql, mode),
+            },
+        )
+        .await;
+        assert_eq!(answer["type"], "driver_response", "{sql:?}: {answer}");
+    }
+    assert_eq!(taken(&seen).len(), 2);
+}
+
+#[cfg(feature = "influxdb")]
+#[tokio::test]
+async fn dangerous_influxql_and_flux_ask_for_a_confirmation() {
+    let (database, seen) = dialect_database(FakeDialect::Influx);
+    let harness = Harness::start(database).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    for (sql, reason) in [
+        ("DELETE FROM cpu", "dangerous:delete_no_where"),
+        ("DROP MEASUREMENT cpu", "dangerous:drop"),
+        (
+            "import \"influxdata/influxdb/v1\"\ninfluxdb.delete(bucket: \"b\", start: 0, stop: 1)",
+            "dangerous:delete_no_where",
+        ),
+    ] {
+        let answer = peer.execute(&session, sql).await;
+        assert_eq!(answer["code"], "confirmation_required", "{sql:?}: {answer}");
+        assert!(
+            answer["confirmation"]["reasons"]
+                .to_string()
+                .contains(reason),
+            "{sql:?}: {answer}"
+        );
+    }
+    assert!(taken(&seen).is_empty());
+}
+
+#[tokio::test]
+async fn a_read_only_environment_runs_each_dialects_reads_and_refuses_its_writes() {
+    for (dialect, reads, writes) in DIALECT_RATINGS {
+        let (database, seen) = dialect_database(dialect);
+        let harness = Harness::start_with(
+            database,
+            ProfileSetup {
+                environment_rule: Some(EnvironmentRule::ReadOnly),
+                ..ProfileSetup::default()
+            },
+        )
+        .await;
+        let mut peer = harness.full_peer().await;
+        let session = peer.open_session(&harness.profile_id).await;
+
+        for read in reads {
+            let answer = peer.execute(&session, read).await;
+            assert_eq!(
+                answer["type"], "statement_executed",
+                "{dialect:?} {read:?}: {answer}"
+            );
+        }
+        assert_eq!(taken(&seen).len(), reads.len(), "{dialect:?}");
+
+        for write in writes {
+            let answer = peer.execute(&session, write).await;
+            assert_eq!(
+                answer["code"], "environment_refused",
                 "{dialect:?} {write:?}: {answer}"
             );
         }

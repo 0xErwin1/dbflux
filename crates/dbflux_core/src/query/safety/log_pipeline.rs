@@ -33,11 +33,11 @@ pub fn classify_log_pipeline(query: &str) -> Option<ExecutionClassification> {
         .map(str::trim_start)
         .find(|line| !line.is_empty() && !line.starts_with('#'))?;
 
-    let command: String = code
-        .chars()
-        .take_while(|character| character.is_ascii_alphabetic())
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
+    let mut command = code.split_whitespace().next()?.to_ascii_lowercase();
+    // PPL writes its source as `source=name`.
+    if command.starts_with("source=") {
+        command.truncate("source".len());
+    }
 
     PIPELINE_COMMANDS
         .contains(&command.as_str())

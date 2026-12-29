@@ -1,12 +1,12 @@
 use dbflux_policy::ExecutionClassification;
 
-use super::{INFLUXQL_RULES, Token, rate_both_readings, split_statements};
+use super::{INFLUXQL_RULES, Token, rate_all_readings, split_statements};
 
 /// Rates InfluxQL by its most dangerous statement. `SELECT ... INTO` writes,
 /// and text with a single `:` is Flux that was sniffed as InfluxQL (named
 /// arguments), which is not a read.
 pub(crate) fn classify_influxql(query: &str) -> ExecutionClassification {
-    rate_both_readings(
+    rate_all_readings(
         query,
         INFLUXQL_RULES,
         ExecutionClassification::Write,

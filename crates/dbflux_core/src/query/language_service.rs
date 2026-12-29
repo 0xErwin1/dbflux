@@ -320,6 +320,18 @@ pub fn classify_user_query(
         .unwrap_or_else(|| classify_query_for_language_with_service(query_language, query, service))
 }
 
+/// [`classify_user_query`] for text that runs in the query mode `mode`, when
+/// one is known.
+pub fn classify_user_request(
+    query_language: &QueryLanguage,
+    query: &str,
+    mode: Option<&str>,
+    service: Option<&dyn LanguageService>,
+) -> ExecutionClassification {
+    mode.and_then(|mode| service?.classify_in_mode(query, mode))
+        .unwrap_or_else(|| classify_user_query(query_language, query, service))
+}
+
 pub fn classify_query_for_language(
     query_language: &QueryLanguage,
     query: &str,
@@ -717,6 +729,13 @@ pub trait LanguageService: Send + Sync {
     /// Only [`classify_user_query`] asks this, and it replaces the shared
     /// rating, so never answer for text that could be the declared language.
     fn classify_non_sql_text(&self, _query: &str) -> Option<ExecutionClassification> {
+        None
+    }
+
+    /// The rating of text that runs in the query mode `mode`, for a driver
+    /// whose modes read the same text differently. `None` leaves it to be
+    /// rated from the text alone. Only [`classify_user_request`] asks this.
+    fn classify_in_mode(&self, _query: &str, _mode: &str) -> Option<ExecutionClassification> {
         None
     }
 
