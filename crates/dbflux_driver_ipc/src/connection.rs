@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use dbflux_core::ObjectStoreConnection;
 use dbflux_core::{
     CodeGenCapabilities, CodeGeneratorInfo, CollectionBrowseRequest, CollectionCountRequest,
     Connection, CrudResult, CustomTypeInfo, DatabaseInfo, DbError, DbKind, DbSchemaInfo,
@@ -16,9 +17,11 @@ use dbflux_core::{
     ZSetAddRequest, ZSetRemoveRequest,
 };
 use dbflux_ipc::driver_protocol::{
-    DriverRequestBody, DriverResponseBody, protocol_carries_cell_expressions,
-    protocol_carries_request_row_limit, protocol_carries_root_sections,
+    DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, protocol_carries_cell_expressions,
+    protocol_carries_object_store, protocol_carries_request_row_limit,
+    protocol_carries_root_sections,
 };
+use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_ipc::{DRIVER_RPC_VERSION, ProtocolVersion};
 
 use crate::transport::RpcClient;
@@ -39,6 +42,9 @@ pub struct IpcConnection {
     /// Whether the remote driver declares root sections on a session that
     /// carries the v1.9 root section requests.
     exposes_root_sections: bool,
+    /// Whether the remote driver declares object storage on a session that
+    /// carries the v1.11 object requests.
+    exposes_object_store: bool,
     /// The remote declaration, fetched on first use. A driver declares its
     /// sections once per connection, and the sidebar reads them on every
     /// rebuild, so a round trip per read would block it on the socket.
@@ -81,6 +87,9 @@ impl IpcConnection {
         let exposes_root_sections = protocol_carries_root_sections(client.selected_version())
             && metadata.supports(DriverCapabilities::ROOT_SECTIONS);
 
+        let exposes_object_store = protocol_carries_object_store(client.selected_version())
+            && metadata.supports(DriverCapabilities::OBJECT_STORAGE);
+
         let mut metadata = without_uncertifiable_enforcement(metadata);
         let mut capabilities = without_request_row_limit(capabilities);
         if !exposes_root_sections {
@@ -88,6 +97,12 @@ impl IpcConnection {
                 .capabilities
                 .remove(DriverCapabilities::ROOT_SECTIONS);
             capabilities.remove(DriverCapabilities::ROOT_SECTIONS);
+        }
+        if !exposes_object_store {
+            metadata
+                .capabilities
+                .remove(DriverCapabilities::OBJECT_STORAGE);
+            capabilities.remove(DriverCapabilities::OBJECT_STORAGE);
         }
         if forwards_row_limit {
             metadata
@@ -107,6 +122,7 @@ impl IpcConnection {
             code_gen_capabilities,
             forwards_row_limit,
             exposes_root_sections,
+            exposes_object_store,
             root_sections: OnceLock::new(),
             sql_services: SqlServices::default(),
             snapshot_authority: dbflux_core::SchemaSnapshotAuthority::Unknown,
@@ -135,6 +151,24 @@ impl IpcConnection {
     ) -> Self {
         self.sql_services = SqlServices { dialect, language };
         self
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn object_store_call(
+        &self,
+        request: ObjectStoreRequest,
+    ) -> Result<ObjectStoreResponse, DbError> {
+        match self.kv_call(DriverRequestBody::ObjectStore(request))? {
+            DriverResponseBody::ObjectStore(response) => Ok(response),
+            DriverResponseBody::Error(error) => Err(match error.code {
+                DriverRpcErrorCode::UnsupportedMethod => DbError::NotSupported(error.message),
+                DriverRpcErrorCode::Timeout => DbError::Timeout,
+                _ => DbError::query_failed(error.message),
+            }),
+            _ => Err(DbError::query_failed(
+                "Unexpected response to an object storage request",
+            )),
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -434,6 +468,14 @@ impl Connection for IpcConnection {
         self.client
             .delete_document(self.session_id, delete.clone())
             .map_err(DbError::from)
+    }
+
+    fn object_store_api(&self) -> Option<&dyn ObjectStoreConnection> {
+        if self.exposes_object_store {
+            Some(self as &dyn ObjectStoreConnection)
+        } else {
+            None
+        }
     }
 
     fn root_section_source(&self) -> Option<&dyn RootSectionSource> {
@@ -1586,6 +1628,79 @@ mod tests {
             Err(error) => assert!(error.to_string().contains("delete refused"), "{error}"),
             Ok(()) => panic!("expected an error"),
         }
+        server.wait().expect("server completed");
+    }
+
+    fn object_server(
+        name: &str,
+        version: ProtocolVersion,
+        actions: Vec<FakeDriverAction>,
+    ) -> (FakeDriverRpcServer, IpcConnection) {
+        let socket_id = format!("{name}-{}", Uuid::new_v4());
+        let server = FakeDriverRpcServer::start(
+            FakeDriverRpcConfig::new(&socket_id)
+                .with_protocol_version(version)
+                .with_driver_capabilities(DriverCapabilities::OBJECT_STORAGE)
+                .with_actions(actions),
+        )
+        .expect("start server");
+        let socket_name = driver_socket_name(&socket_id).expect("socket name");
+        let client = Arc::new(RpcClient::connect(socket_name.borrow()).expect("connect"));
+        let connection = connection_declaring(
+            client,
+            DriverCapabilities::OBJECT_STORAGE,
+            DriverCapabilities::OBJECT_STORAGE,
+        );
+        (server, connection)
+    }
+
+    #[test]
+    fn a_pre_v1_11_session_offers_no_object_store() {
+        let (server, connection) = object_server(
+            "objects-v110",
+            ProtocolVersion::new(1, 10),
+            vec![FakeDriverAction::Pong],
+        );
+
+        assert!(connection.object_store_api().is_none());
+        assert!(!connection.supports(DriverCapabilities::OBJECT_STORAGE));
+        connection.ping().expect("ping");
+
+        assert_eq!(server.received_requests().len(), 1);
+        server.wait().expect("server completed");
+    }
+
+    #[test]
+    fn object_content_and_local_paths_are_never_sent() {
+        let (server, connection) = object_server(
+            "objects-content",
+            ProtocolVersion::new(1, 11),
+            vec![FakeDriverAction::respond(driver_error("listing exploded"))],
+        );
+        let store = connection
+            .object_store_api()
+            .expect("a v1.11 object store driver exposes it");
+        let path = std::path::Path::new("/tmp/not-sent");
+
+        for refused in [
+            store.download_object("b", "k", path).map(drop),
+            store.upload_object("b", "k", path, None),
+            store.get_object("b", "k").map(drop),
+            store.get_object_range("b", "k", 0..4).map(drop),
+            store.put_object("b", "k", b"body".to_vec(), None),
+        ] {
+            assert!(
+                matches!(refused, Err(DbError::NotSupported(_))),
+                "{refused:?}"
+            );
+        }
+        match store.list_objects("b", "", None) {
+            Err(error) => assert!(error.to_string().contains("listing exploded"), "{error}"),
+            Ok(page) => panic!("expected the host error, got {page:?}"),
+        }
+
+        let requests = server.received_requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
         server.wait().expect("server completed");
     }
 

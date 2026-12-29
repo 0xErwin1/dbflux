@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **S3 on a linked machine** — A machine's S3 connection now shows its buckets and objects in the same windows as a local one: list, details, copy, rename, delete, versions, presigned links and creating or deleting a bucket. Downloading, uploading, previewing and editing object content are not available yet, and both the server and the desktop need this version. See `docs/HEADLESS_SERVER.md`.
 * **Headless server: editing connections** — The server can now return the settings of one of its connections and update or rename it, without ever sending a stored credential back. It can also test a connection's settings before they are saved, writing nothing, and list the drivers it serves. The desktop screens for it are not in place yet. See `docs/HEADLESS_SERVER.md`.
 * **Error toast timeout** — A new setting in **Settings > General > Notifications** closes error toasts after 8, 15 or 30 seconds, including those with buttons such as **Copy**. It is off by default, so errors stay until you dismiss them. See `docs/SETTINGS.md`.
 * **AWS SSO sign-in for a linked machine** — Opening a machine's connection that needs an AWS SSO login now shows the same sign-in dialog as a local connection, naming the machine, and opens the connection once you approve it. The token stays on the server and gives access to every account and role you have. The server needs the `aws` command line tool. See `docs/HEADLESS_SERVER.md`.
@@ -28,6 +29,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Deleting an S3 folder reports what S3 refused** — A deletion S3 refused in part or in full ended as a success. It now fails with how many objects were deleted, how many were refused and the first reason, on the desktop and on a linked machine.
 * **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
 * **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema
 - The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them

@@ -113,7 +113,7 @@ las versiones menores se negocian de forma determinista dentro de esa línea
 mayor. Hasta v1.7 las versiones menores son aditivas; v1.8 es una corrección
 del formato de wire que cambia cómo se codifican algunos payloads existentes, y
 toda forma que se decodificaba antes es idéntica byte a byte (ver **Corrección
-del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo).
+del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo).
 
 Solicitud del cliente:
 
@@ -133,6 +133,7 @@ DriverRequestBody::Hello(DriverHelloRequest {
         ProtocolVersion::new(1, 8),
         ProtocolVersion::new(1, 9),
         ProtocolVersion::new(1, 10),
+        ProtocolVersion::new(1, 11),
     ],
     requested_capabilities: vec![
         DriverCapability::Cancellation,
@@ -381,11 +382,7 @@ sin guardarlo, así que el host lo muestra con una fila para reintentar y vuelve
 pedirla desde ahí. Un id de sección no puede contener `|`; el host rechaza e
 informa esa declaración. El host oculta una sección cuya presentación abre un
 documento de almacenamiento de objetos en una conexión sin `object_store_api`.
-`IpcConnection` no lo tiene, porque todavía no existe un RPC de almacenamiento
-de objetos, y las dos presentaciones disponibles hasta ahora
-(`ObjectContainerTable` y `ObjectBrowser`) son de ese tipo, así que las
-secciones de un driver externo quedan ocultas hasta que exista una presentación
-sin esa necesidad. Cada
+`IpcConnection` lo tiene solo en una sesión que negoció v1.11 o posterior con un driver que declara `DriverCapabilities::OBJECT_STORAGE` (ver **Almacenamiento de objetos** más abajo), y las dos presentaciones disponibles hasta ahora (`ObjectContainerTable` y `ObjectBrowser`) son de ese tipo. Cada
 `RootSectionAction` lleva su `ExecutionClassification`, así que el host confirma
 y audita las acciones de los drivers externos igual que las de los integrados.
 
@@ -394,6 +391,29 @@ y audita las acciones de los drivers externos igual que las de los integrados.
 v1.10 añade dos variantes de solicitud, `InsertRowV2 { insert }` y `UpdateRowV2 { patch }`, añadidas después de la última variante v1.9 del enum de solicitudes por el motivo de índice de wire descrito arriba. Llevan `RowInsert` y `RowPatch` con una lista extra cada uno, añadida después del último campo: `column_expressions` y `change_expressions`, un `Vec<Option<String>>` paralelo a las columnas. Una entrada no vacía es una expresión SQL que el driver escribe tal cual en lugar del literal del valor (`gen_random_uuid()`, `now()`), y el valor enviado para esa columna es `Null`. Un literal nunca se promueve a expresión: solo una entrada de esta lista lo es, de modo que un texto como `now()` sigue siendo una cadena entre comillas.
 
 `InsertRow` y `UpdateRow` conservan exactamente su forma de wire de v1.9 y no tienen lugar para una expresión: el codificador se niega a serializarla en vez de descartarla, porque postcard ignora los bytes sobrantes y un par más antiguo ejecutaría la escritura con la columna en `Null`. Por eso el cliente envía las variantes antiguas en toda escritura sin expresión, y los pares v1.9 siguen funcionando en ambas direcciones. Una escritura con expresión se envía como `InsertRowV2` o `UpdateRowV2` solo en una sesión que negoció v1.10 o posterior; en una sesión más antigua `IpcConnection` devuelve `NotSupported` (`the negotiated driver RPC protocol does not support SQL expressions in row writes`) sin enviar ningún frame. Un driver host atiende tanto las variantes antiguas como las V2. Un driver que no está basado en SQL nunca construye la sentencia y rechaza las inserciones y actualizaciones de filas como ya lo hace. Las herramientas MCP nunca producen una expresión, porque la entrada de las herramientas solo se convierte en valores.
+
+### Almacenamiento de objetos (v1.11+)
+
+`DriverRequestBody::ObjectStore` y `DriverResponseBody::ObjectStore` llevan las llamadas de `ObjectStoreConnection`. Cada una es la última variante de su enum, y las nuevas llamadas de objetos se añaden al final de los enums internos.
+
+| Solicitud | Respuesta |
+| --- | --- |
+| `ListBuckets` | `Buckets { buckets }` |
+| `BucketDetails { bucket }` | `BucketDetails { details }` |
+| `EstimateBucketSize { bucket, object_cap }` | `SizeEstimate { estimate }` |
+| `List { bucket, prefix, continuation_token }` | `Page { page }` |
+| `Head { bucket, key }` | `Metadata { metadata }` |
+| `Versions { bucket, key }` | `Versions { versions }` |
+| `Copy { bucket, source_key, target_key }`, `CreateEmpty { bucket, key, content_type }`, `Delete { bucket, key }`, `DeleteBucket { bucket }` | `Done` |
+| `DeletePrefix { bucket, prefix }` | `PrefixDeleted { outcome }` |
+| `Presign { bucket, key, method, expiry_secs }` | `Presigned { url }` |
+| `CreateBucket { bucket, options }` | `BucketCreated { outcome }` |
+
+Ninguna solicitud nombra un archivo ni lleva el contenido de un objeto. `download_object`, `upload_object`, `get_object`, `get_object_range` y un `put_object` con contenido devuelven `NotSupported` sin enviar ningún frame, salvo un rango vacío, que devuelve un resultado vacío; un `put_object` sin contenido, lo que envía la creación de una carpeta, viaja como `CreateEmpty`.
+
+Las respuestas están acotadas: `List` responde una página y su token de continuación; `Buckets` y `Versions` contienen como máximo 10.000 entradas y fallan por encima de ese número en lugar de recortarse; una estimación de tamaño recorre como máximo 100.000 objetos e indica cuándo quedó truncada; `DeletePrefix` elimina todos los objetos bajo el prefijo, pero no sus versiones anteriores en un bucket con versiones, y responde un recuento; un objeto que no se pudo eliminar lo convierte en un error. Una URL prefirmada da acceso a quien la tenga y no debe registrarse en logs.
+
+Un driver sin `object_store_api` responde `UnsupportedMethod` (`Driver does not support object storage`). Un host rechaza la solicitud en una sesión que negoció una versión menor anterior con `VersionMismatch` (`object storage requests require driver RPC protocol 1.11 or newer`). El cliente ofrece el almacén de objetos solo en v1.11 o posterior y a un driver que declara `OBJECT_STORAGE`; en caso contrario `IpcConnection` borra esa capacidad.
 
 ## Contrato RPC de auth-provider
 
@@ -529,6 +549,7 @@ de nuevo los campos obligatorios del lado del servidor.
 | `Schema` → `Schema`              | snapshot de schema                              |
 | `ListDatabases` → `Databases`    | listado de bases de datos                       |
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | secciones raíz de la barra lateral |
+| `ObjectStore` → `ObjectStore` (v1.11+) | almacenamiento de objetos |
 
 El protocolo también soporta operaciones de browse, CRUD, key-value y generación
 de código. Ver `crates/dbflux_ipc/src/driver_protocol.rs` para el conjunto

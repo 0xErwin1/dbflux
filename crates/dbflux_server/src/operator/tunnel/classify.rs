@@ -11,18 +11,21 @@ use dbflux_core::{
     LanguageService, QueryLanguage, RecordIdentity, classify_query_for_language,
     classify_user_query, classify_user_request,
 };
+use dbflux_ipc::ProtocolVersion;
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::driver_protocol::DriverRequestBody;
 use serde_json::Value as Json;
 
 use super::super::ChannelError;
+use super::super::audit::AuditTarget;
 use super::super::policy::classification_rank;
 use super::super::statement::query_mode_of;
 
 /// What the pipeline does with a request.
 pub(in crate::operator) enum Verdict {
-    /// Answered from the session's driver; nothing runs.
-    Hello,
+    /// Answered from the session's driver; nothing runs. It carries the
+    /// protocol versions the client speaks.
+    Hello(Vec<ProtocolVersion>),
     /// Answered from the session's own connection: the facts of the session.
     OpenSession,
     /// Reaches the connection under the rules at the rated class.
@@ -31,6 +34,7 @@ pub(in crate::operator) enum Verdict {
     /// so it is known once the connection is open.
     RootSectionAction {
         section_id: String,
+        item_id: String,
         action_id: String,
     },
     Refuse(Refusal),
@@ -75,6 +79,8 @@ pub(in crate::operator) struct Rated {
     /// filter, an explained query): it runs where the database refuses
     /// writes, or not at all.
     pub(in crate::operator) raw_text: bool,
+    /// What the request acts on, for its audit row.
+    pub(in crate::operator) target: Option<AuditTarget>,
 }
 
 impl Rated {
@@ -89,6 +95,7 @@ impl Rated {
             structural_danger: None,
             shape: ResultShape::None,
             raw_text: false,
+            target: None,
         }
     }
 
@@ -261,7 +268,7 @@ pub(in crate::operator) fn classify(
     match body {
         // The operator session is the only session: the driver protocol's
         // handshake and session lifecycle open and close nothing here.
-        Body::Hello(_) => Verdict::Hello,
+        Body::Hello(hello) => Verdict::Hello(hello.supported_versions.clone()),
         Body::OpenSession {
             profile_json,
             password,
@@ -325,6 +332,13 @@ pub(in crate::operator) fn classify(
         Body::CodeGenerators => Verdict::Run(Rated::metadata("code_generators")),
         Body::GenerateCode { .. } => Verdict::Run(Rated::metadata("generate_code")),
         Body::RootSections => Verdict::Run(Rated::metadata("root_sections")),
+
+        Body::ObjectStore(request) => {
+            let rating = super::object_store::rate(request);
+            let mut rated = Rated::new(rating.class, rating.kind);
+            rated.target = Some(rating.target);
+            Verdict::Run(rated)
+        }
 
         // Reads of data.
         Body::BrowseTable { request } => Verdict::Run(raw_sql_read(
@@ -411,10 +425,11 @@ pub(in crate::operator) fn classify(
 
         Body::ExecuteRootSectionAction {
             section_id,
+            item_id,
             action_id,
-            ..
         } => Verdict::RootSectionAction {
             section_id: section_id.clone(),
+            item_id: item_id.clone(),
             action_id: action_id.clone(),
         },
     }

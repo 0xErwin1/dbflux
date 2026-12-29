@@ -183,7 +183,7 @@ impl FakeDatabase {
         }
     }
 
-    fn record(&self, call: &str) {
+    pub(super) fn record(&self, call: &str) {
         if let Ok(mut calls) = self.calls.lock() {
             calls.push(call.to_string());
         }
@@ -511,8 +511,8 @@ impl dbflux_core::LanguageService for OwnLanguage {
     }
 }
 
-struct FakeConnection {
-    database: Arc<FakeDatabase>,
+pub(super) struct FakeConnection {
+    pub(super) database: Arc<FakeDatabase>,
 }
 
 impl FakeConnection {
@@ -737,6 +737,10 @@ impl Connection for FakeConnection {
     }
 
     fn root_section_source(&self) -> Option<&dyn dbflux_core::RootSectionSource> {
+        Some(self)
+    }
+
+    fn object_store_api(&self) -> Option<&dyn dbflux_core::ObjectStoreConnection> {
         Some(self)
     }
 

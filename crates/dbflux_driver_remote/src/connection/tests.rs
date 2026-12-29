@@ -485,3 +485,36 @@ mod tree_parity {
         );
     }
 }
+
+/// What the machine answers an object request with reaches the caller through
+/// the same trait a local S3 connection gives the windows.
+#[test]
+fn an_object_store_profile_serves_the_object_store_through_the_machine() {
+    use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
+
+    let mut declared = metadata();
+    declared.category = DatabaseCategory::ObjectStorage;
+    declared.capabilities = DriverCapabilities::OBJECT_STORAGE;
+    let machine = FakeMachine::describing(
+        declared,
+        SchemaLoadingStrategy::SingleDatabase,
+        |body, _| match body {
+            DriverRequestBody::ObjectStore(ObjectStoreRequest::Delete { .. }) => driver_response(
+                DriverResponseBody::ObjectStore(ObjectStoreResponse::Done),
+                None,
+            ),
+            other => panic!("unexpected {other:?}"),
+        },
+    );
+    let connection = driver(&machine, None)
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("the connection opens");
+
+    connection
+        .object_store_api()
+        .expect("the machine serves the object store")
+        .delete_object("reports", "q1.csv")
+        .expect("delete");
+
+    assert_eq!(machine.tunnelled().len(), 1);
+}
