@@ -6,6 +6,7 @@ pub fn run_mcp_command(client_id: String, config_dir: Option<PathBuf>) -> i32 {
         client_id,
         config_dir,
     };
+    let drivers = crate::AppState::build_builtin_drivers();
 
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
@@ -15,7 +16,7 @@ pub fn run_mcp_command(client_id: String, config_dir: Option<PathBuf>) -> i32 {
         }
     };
 
-    match rt.block_on(dbflux_mcp_server::run_mcp_server(mcp_args)) {
+    match rt.block_on(dbflux_mcp_server::run_mcp_server(mcp_args, drivers)) {
         Ok(_) => 0,
         Err(e) => {
             eprintln!("MCP server error: {}", e);

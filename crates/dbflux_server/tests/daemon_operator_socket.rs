@@ -22,6 +22,16 @@
 
 mod support;
 
+#[cfg(all(
+    feature = "mssql",
+    feature = "influxdb",
+    feature = "cloudwatch",
+    feature = "s3",
+    feature = "aws_secrets"
+))]
+#[path = "daemon_operator_socket/drivers.rs"]
+mod drivers;
+
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
