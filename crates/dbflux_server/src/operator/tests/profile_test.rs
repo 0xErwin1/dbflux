@@ -225,6 +225,75 @@ async fn a_driver_failure_is_reported_without_the_credentials() {
     assert_nothing_planted(&format!("{answer} {:?}", harness.audit_rows().await));
 }
 
+/// A daemon whose driver refuses every login and repeats it.
+async fn echoing() -> Harness {
+    let mut fake = FakeDatabase::new();
+    fake.refuse_own_connects = true;
+    fake.refusals_echo_the_login = true;
+    Harness::start_with(
+        fake,
+        ProfileSetup {
+            with_profile_store: true,
+            unlocked_store: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await
+}
+
+async fn refusal_for(harness: &Harness, profile: &ConnectionProfile, password: &str) -> String {
+    let mut peer = harness.full_peer().await;
+    let settings = new_settings(profile, vec![entry("password", password)]);
+    let answer = peer.call(test_op(false, settings)).await;
+    assert_eq!(answer["code"], "connect_failed", "{answer}");
+    answer["message"].as_str().expect("a message").to_string()
+}
+
+#[tokio::test]
+async fn a_value_the_settings_show_is_left_in_the_drivers_message() {
+    let harness = echoing().await;
+    let mut profile = postgres();
+    if let DbConfig::Postgres { user, database, .. } = &mut profile.config {
+        *user = "said".to_string();
+        *database = "orders".to_string();
+    }
+
+    for password in ["said", "orders", "example"] {
+        let message = refusal_for(&harness, &profile, password).await;
+        assert!(
+            message.ends_with(&format!("the database said no to Some(\"{password}\")")),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_very_short_value_is_replaced_only_where_it_stands_alone() {
+    let harness = echoing().await;
+
+    let message = refusal_for(&harness, &postgres(), "ai").await;
+
+    assert!(
+        message.ends_with("the database said no to Some(\"***\")"),
+        "{message}"
+    );
+    let message = refusal_for(&harness, &postgres(), "at").await;
+    assert!(message.contains("the database said no"), "{message}");
+}
+
+#[tokio::test]
+async fn a_new_connection_keeps_the_size_limit_of_a_copy() {
+    let harness = machine().await;
+    let mut peer = harness.full_peer().await;
+    let huge = "x".repeat(crate::store::MAX_SECRET_BYTES + 1);
+    let settings = new_settings(&postgres(), vec![entry("password", &huge)]);
+
+    let answer = peer.call(test_op(false, settings)).await;
+
+    assert_eq!(answer["code"], "invalid_profile", "{}", answer["code"]);
+    assert!(logins(&harness).is_empty());
+}
+
 #[tokio::test]
 async fn strict_mode_refuses_a_driver_without_verified_tls() {
     let harness = Harness::start_with(

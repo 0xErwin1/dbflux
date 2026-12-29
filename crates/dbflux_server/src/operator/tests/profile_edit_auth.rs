@@ -243,3 +243,60 @@ async fn a_test_with_an_auth_profile_the_machine_has_asks_for_its_login() {
     assert_eq!(answer["auth_profile"], "dev", "{answer}");
     assert_eq!(config(&home), before);
 }
+
+#[tokio::test]
+async fn a_saved_auth_profile_is_found_although_its_session_was_renamed() {
+    let name = "a_saved_auth_profile_is_found_although_its_session_was_renamed";
+    let Some(home) = isolated_home_in(module_path!(), name, &[]) else {
+        return;
+    };
+    dbflux_aws::egress::enter_daemon_mode();
+    seed_config(
+        &home,
+        "[sso-session corp]\nsso_start_url = https://another-org.awsapps.example/start\n\
+         sso_region = us-east-1\n",
+    );
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+    let settings = test_of_a_new_dynamo_connection()["settings"].clone();
+    let mut save = settings.clone();
+    save["op"] = json!("copy_profile");
+    let saved = peer.call(save).await;
+    assert_eq!(saved["type"], "profile_copied_with_auth", "{saved}");
+
+    let before = config(&home);
+
+    let answer = peer
+        .call(json!({"op": "test_profile", "test_id": "t", "settings": settings}))
+        .await;
+
+    assert_eq!(answer["type"], "login_required", "{answer}");
+    assert_eq!(config(&home), before);
+}
+
+#[tokio::test]
+async fn an_auth_profile_that_assumes_another_role_is_not_the_one_tested() {
+    let name = "an_auth_profile_that_assumes_another_role_is_not_the_one_tested";
+    let Some(home) = isolated_home_in(module_path!(), name, &[]) else {
+        return;
+    };
+    dbflux_aws::egress::enter_daemon_mode();
+    seed_config(
+        &home,
+        "[profile dev]\nsso_session = corp\nsso_account_id = 111122223333\n\
+         sso_role_name = ReadOnly\nregion = eu-west-1\n\
+         role_arn = arn:aws:iam::999999999999:role/Admin\nsource_profile = base\n\
+         [sso-session corp]\nsso_start_url = https://fake-org.awsapps.example/start\n\
+         sso_region = us-east-1\nsso_registration_scopes = sso:account:access\n",
+    );
+    let harness = daemon().await;
+    let mut peer = harness.full_peer().await;
+
+    let before = config(&home);
+
+    let answer = peer.call(test_of_a_new_dynamo_connection()).await;
+
+    // Saving would add `dev-2`, so the machine does not have this one yet.
+    assert_eq!(answer["code"], "invalid_profile", "{answer}");
+    assert_eq!(config(&home), before);
+}

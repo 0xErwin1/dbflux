@@ -58,8 +58,6 @@ mod placing {
     pub(in super::super) struct AuthPlacement {
         desktop_id: Uuid,
         desktop_name: String,
-        /// The fields as the desktop sent them.
-        sent: std::collections::BTreeMap<String, String>,
         spec: dbflux_aws::SsoProfileSpec,
     }
 
@@ -92,7 +90,6 @@ mod placing {
             Ok(Some(AuthPlacement {
                 desktop_id: carried.id,
                 desktop_name: carried.name,
-                sent: carried.fields,
                 spec,
             }))
         }
@@ -132,33 +129,18 @@ mod placing {
         }
 
         /// [`Self::place`] for a test, which writes nothing: points the
-        /// connection at an auth profile the machine already lists with these
-        /// values, and refuses when there is none.
+        /// connection at the profile saving would reuse, and refuses when it
+        /// would add one.
         pub(in super::super) async fn use_listed(
             &self,
             state: &ServerState,
             copy: &mut NormalizedCopy,
         ) -> Result<(), String> {
-            state.refresh_reflected_auth_profiles().await;
-            let listed = {
-                let manager = state.auth_profile_manager.read().await;
-                let mut same: Vec<_> = manager
-                    .items
-                    .iter()
-                    .filter(|auth| {
-                        auth.enabled
-                            && auth.provider_id == "aws-sso"
-                            && self.sent.iter().all(|(field, value)| {
-                                value.trim().is_empty()
-                                    || auth.fields.get(field).map(|held| held.trim())
-                                        == Some(value.trim())
-                            })
-                    })
-                    .collect();
-                same.sort_by_key(|auth| auth.name != self.desktop_name);
-                same.first().map(|auth| (auth.id, auth.name.clone()))
-            };
-            let Some((id, name)) = listed else {
+            let spec = self.spec.clone();
+            let found = tokio::task::spawn_blocking(move || dbflux_aws::find_sso_profile(&spec))
+                .await
+                .map_err(|error| error.to_string())??;
+            let Some(name) = found else {
                 return Err(format!(
                     "this server does not have the auth profile '{}' yet, and a test writes \
                      nothing to its AWS config; save the connection, which adds it, then test it",
@@ -166,7 +148,10 @@ mod placing {
                 ));
             };
             let carried = self.carried(copy);
-            point_at(&mut copy.profile, id);
+            point_at(
+                &mut copy.profile,
+                dbflux_core::auth::aws_profile_uuid("aws-sso", &name),
+            );
             carried.bind(state, &mut copy.profile, &name)
         }
 

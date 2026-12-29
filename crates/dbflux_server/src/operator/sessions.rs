@@ -83,7 +83,14 @@ pub(super) struct RunningTest {
 
 impl Drop for RunningTest {
     fn drop(&mut self) {
-        lock_or_recover(&self.sessions).remove(&self.key);
+        let mut sessions = lock_or_recover(&self.sessions);
+        // Its id may be another test's by now.
+        if sessions
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.session))
+        {
+            sessions.remove(&self.key);
+        }
     }
 }
 
@@ -129,6 +136,16 @@ impl OperatorServer {
             key,
             session,
         })
+    }
+
+    /// Ends every test `connection_id` is running, without waiting.
+    pub(super) fn end_tests(&self, connection_id: u64) {
+        let own = test_key(connection_id, "");
+        for (key, session) in lock_or_recover(&self.sessions).iter() {
+            if key.starts_with(&own) {
+                session.auth_wait.close();
+            }
+        }
     }
 
     pub(super) fn cancel_test(

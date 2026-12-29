@@ -26,7 +26,9 @@ pub use config::{
 };
 pub use parameters::AwsSsmParameterProvider;
 pub use secrets::AwsSecretsManagerProvider;
-pub use sso_copy::{ConfigUndo, PlacedSsoProfile, SsoProfileSpec, place_sso_profile};
+pub use sso_copy::{
+    ConfigUndo, PlacedSsoProfile, SsoProfileSpec, find_sso_profile, place_sso_profile,
+};
 pub use sso_login::{
     DaemonSsoLogin, RunningSsoLogin, SsoLoginError, SsoLoginExit, SsoLoginHandle, SsoLoginStep,
     prepare_daemon_sso_login, start_sso_login_blocking,

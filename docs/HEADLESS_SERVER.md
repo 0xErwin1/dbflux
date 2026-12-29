@@ -1603,14 +1603,19 @@ A failure is answered as for a session: `error` with the code and the driver's o
 message (`connect_failed`, `secrets_locked`, `driver_unavailable`,
 `egress_unverifiable`, the refusals of a copy or an update), or `login_required` with
 the auth profile. A bastion host key the server does not know fails as it does for a
-session. A message never repeats a credential.
+session. A credential the driver repeats in its message is replaced by `***`, unless
+the same text also appears in the settings that are not secret (a password equal to the
+user name stays, since replacing it would tell what it is). A value shorter than four
+characters is replaced only where it is not part of a word.
 
 Nothing is written: no connection, proxy row, store entry, AWS config section or known
 host. The credentials the connection needs are kept in memory, apart from the store
 file, under a random one-off id for the length of the test. The `egress_hop` audit row
 of a proxy or tunnel names that id beside the connection's name. Temporary files,
-tunnels and SSM sessions end with the test, also when it fails, is cancelled, loses its
-connection or the daemon stops.
+tunnels and SSM sessions end with the test. A cancel or a lost connection cannot
+interrupt a driver that is already connecting: a direct connection's carried TLS files
+stay until the driver returns (or until the next start, if the daemon stops), and the
+values of a tunnel can stay in memory until the blocking connect gives up.
 
 - A locked store refuses only a test that needs a stored credential.
 - A test writes no AWS config, so an AWS SSO auth profile is used when the server

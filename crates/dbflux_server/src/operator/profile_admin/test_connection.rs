@@ -26,7 +26,7 @@ use super::withheld::stripped_login;
 use crate::operator::connect::connect_profile;
 use crate::operator::copy::{Kept, NormalizedCopy, normalize_copy_in};
 use crate::operator::copy_auth::{AuthFrame, AuthPlacement};
-use crate::operator::profile_copy::{InlineFrames, parse_access};
+use crate::operator::profile_copy::{InlineFrames, oversized_entry_reason, parse_access};
 use crate::operator::sessions::{RunningTest, refuse_hop_egress, refuse_unavailable_egress};
 use crate::operator::tasks::run_to_completion;
 use crate::operator::{
@@ -53,6 +53,8 @@ struct Stored {
 struct Prepared {
     profile: ConnectionProfile,
     staged: StagedCredentials,
+    /// The settings that are not credentials, as text.
+    shown: Vec<String>,
 }
 
 fn invalid(reason: impl Into<String>) -> ChannelError {
@@ -147,10 +149,11 @@ impl OperatorServer {
             self.new_candidate(features, settings)?
         };
         let prepared = self.stage_candidate(candidate, &mut typed).await?;
+        let shown = prepared.shown.clone();
         let started = Instant::now();
         self.open_and_close(uid, running, prepared)
             .await
-            .map_err(|failure| without_values(failure, &typed))?;
+            .map_err(|failure| without_values(failure, &typed, &shown))?;
         Ok(timed.then(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)))
     }
 
@@ -246,6 +249,9 @@ impl OperatorServer {
         .map_err(|refusal| {
             ChannelError::new(refusal.code, refusal.reason).with_file_kind(refusal.file_kind)
         })?;
+        if let Some(reason) = oversized_entry_reason(&copy) {
+            return Err(invalid(reason));
+        }
         Ok(Candidate {
             copy,
             auth,
@@ -293,6 +299,8 @@ impl OperatorServer {
                 .map(|(_, value)| Zeroizing::new(value.expose_secret().to_string())),
         );
 
+        let shown = shown_settings(&profile, proxy.as_ref());
+
         // An id no saved proxy has, so the transport reads the staged one.
         if let Some(row) = &mut proxy {
             row.id = Uuid::new_v4();
@@ -303,7 +311,11 @@ impl OperatorServer {
         }
         let staged = self.store.stage(entries, proxy);
         point_at_staged(&mut profile, staged.profile_id());
-        Ok(Prepared { profile, staged })
+        Ok(Prepared {
+            profile,
+            staged,
+            shown,
+        })
     }
 
     /// The stored values the settings still use and that were not typed. A
@@ -368,6 +380,7 @@ impl OperatorServer {
         let Prepared {
             mut profile,
             staged,
+            ..
         } = prepared;
         crate::daemon::egress::admit_profile(
             &self.state.driver_registry,
@@ -423,16 +436,81 @@ fn point_at_staged(profile: &mut ConnectionProfile, staged: Uuid) {
     }
 }
 
-/// A driver may repeat what it was given in its error.
-fn without_values(mut failure: ChannelError, values: &[Zeroizing<String>]) -> ChannelError {
+/// The text of every setting that is not a credential: what a desktop is
+/// shown of the connection.
+fn shown_settings(profile: &ConnectionProfile, proxy: Option<&ProxyProfile>) -> Vec<String> {
+    fn collect(value: &serde_json::Value, texts: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => texts.push(dbflux_core::sanitize_uri(text)),
+            serde_json::Value::Number(number) => texts.push(number.to_string()),
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| collect(item, texts));
+            }
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                // Generated ids and references into the store, not settings.
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "id" | "value_refs" | "proxy_profile_id" | "auth_profile_id"
+                    )
+                })
+                .for_each(|(_, field)| collect(field, texts)),
+            serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+        }
+    }
+
+    let mut texts = Vec::new();
+    for value in [serde_json::to_value(profile), serde_json::to_value(proxy)]
+        .into_iter()
+        .flatten()
+    {
+        collect(&value, &mut texts);
+    }
+    texts
+}
+
+/// A value shorter than this is replaced only where it is not part of a word.
+const SHORTEST_REPLACED_ANYWHERE: usize = 4;
+
+/// A driver may repeat what it was given in its error. A value the settings
+/// show as well stays: replacing it would tell that it is the credential.
+fn without_values(
+    mut failure: ChannelError,
+    values: &[Zeroizing<String>],
+    shown: &[String],
+) -> ChannelError {
     let mut longest_first: Vec<&str> = values
         .iter()
         .map(|value| value.as_str())
         .filter(|value| !value.trim().is_empty())
+        .filter(|value| !shown.iter().any(|text| text.contains(value)))
         .collect();
     longest_first.sort_by_key(|value| std::cmp::Reverse(value.len()));
     for value in longest_first {
-        failure.message = failure.message.replace(value, "***");
+        failure.message = if value.chars().count() < SHORTEST_REPLACED_ANYWHERE {
+            without_word(&failure.message, value)
+        } else {
+            failure.message.replace(value, "***")
+        };
     }
     failure
+}
+
+/// `message` with `value` replaced where no letter or digit touches it.
+fn without_word(message: &str, value: &str) -> String {
+    let mut kept = String::with_capacity(message.len());
+    let mut copied = 0;
+    for (start, found) in message.match_indices(value) {
+        let end = start + found.len();
+        let inside_word = message[..start].ends_with(char::is_alphanumeric)
+            || message[end..].starts_with(char::is_alphanumeric);
+        if !inside_word {
+            kept.push_str(&message[copied..start]);
+            kept.push_str("***");
+            copied = end;
+        }
+    }
+    kept.push_str(&message[copied..]);
+    kept
 }

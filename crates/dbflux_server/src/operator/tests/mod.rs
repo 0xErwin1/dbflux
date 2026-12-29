@@ -64,6 +64,8 @@ mod profile_edit_strict;
 #[cfg(feature = "postgres")]
 mod profile_test;
 #[cfg(feature = "postgres")]
+mod profile_test_lifecycle;
+#[cfg(feature = "postgres")]
 mod proxy;
 #[cfg(feature = "postgres")]
 mod proxy_testing;
