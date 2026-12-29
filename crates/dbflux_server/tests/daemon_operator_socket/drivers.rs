@@ -369,6 +369,37 @@ fn a_relaxed_daemon_signs_in_to_each_driver_with_the_credentials_it_holds() {
     }
 }
 
+/// The daemon has AWS credentials of its own here, which must not stand in for
+/// the ones a connection names.
+#[test]
+fn an_access_key_without_its_secret_never_signs_in_as_the_server() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (_daemon, mut client) = start("relaxed", scratch.path());
+
+    for driver in ["s3", "aws_secrets"] {
+        let endpoint = Endpoint::start();
+        let id = copy(
+            &mut client,
+            json!({
+                "profile": serde_json::to_value(profile(
+                    driver,
+                    "http",
+                    "127.0.0.1",
+                    endpoint.port,
+                ))
+                .expect("serialize the profile"),
+                "secrets": [],
+            }),
+        );
+
+        let (answer, raw) = browse(&mut client, &id);
+
+        assert_eq!(answer["code"], "connect_failed", "{driver}: {raw}");
+        assert!(raw.contains("no secret access key"), "{driver}: {raw}");
+        endpoint.assert_untouched();
+    }
+}
+
 #[test]
 fn an_aws_driver_with_an_sso_profile_and_no_session_answers_login_required() {
     let scratch = tempfile::tempdir().expect("the store's directory");

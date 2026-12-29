@@ -405,7 +405,15 @@ fn build_client(
 
     let credentials = match (&config.access_key_id, secret_access_key) {
         (Some(_), Some(_)) => CredentialSource::Supplied,
-        _ => CredentialSource::Chain,
+        // The default chain would sign in as someone else.
+        (Some(_), None) => {
+            return Err(DbError::InvalidProfile(
+                "This profile uses an Access Key ID but no secret access key was found for it. \
+                 Enter the secret access key again to connect."
+                    .to_string(),
+            ));
+        }
+        (None, _) => CredentialSource::Chain,
     };
     let sdk_config = runtime().block_on(egress.load_sdk_config_with(
         &config.region,
@@ -2266,11 +2274,18 @@ mod tests {
             config.access_key_id = None;
             let error = build_client(&config, None, &config_home.egress).expect_err("refused");
             assert!(message(error).contains("credential_process"));
+        }
 
-            let mut keyless = static_config();
-            keyless.access_key_id = Some("AKIATEST".to_string());
-            let error = build_client(&keyless, None, &config_home.egress).expect_err("refused");
-            assert!(message(error).contains("credential_process"));
+        #[test]
+        fn an_access_key_without_its_secret_never_uses_the_default_chain() {
+            for egress in [
+                AwsEgress::strict(),
+                AwsEgress::from_profile(&profile(Some("http://localhost:4566"), None))
+                    .expect("the desktop's egress"),
+            ] {
+                let error = build_client(&static_config(), None, &egress).expect_err("refused");
+                assert!(message(error).contains("no secret access key"));
+            }
         }
 
         #[test]
