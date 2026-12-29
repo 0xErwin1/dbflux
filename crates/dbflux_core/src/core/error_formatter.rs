@@ -334,8 +334,9 @@ pub fn sanitize_uri(uri: &str) -> String {
             redact_uri_credentials(&format!("{scheme}://{redacted}"), "***").0
         }
         None => {
-            let redacted = redact_ado_passwords(&redact_keyword_passwords(uri, "***"), "***");
-            redact_uri_credentials(&redacted, "***").0
+            let redacted = redact_uri_credentials(&redact_keyword_passwords(uri, "***"), "***").0;
+            // The ADO.NET reading can uncover another URL, so URLs are read again.
+            redact_uri_credentials(&redact_ado_passwords(&redacted, "***"), "***").0
         }
     }
 }

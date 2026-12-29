@@ -34,11 +34,33 @@ const PASSWORD_PARAMETERS: &[&str] = &[
     "access_token",
 ];
 
-/// Whether `text` assigns a value to one of `names`, wherever it does.
+/// A parameter name, or a text searched for names, as they are compared:
+/// percent-decoded, in lower case, with `_` for `-`.
+fn normalized(text: &str) -> String {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::with_capacity(text.len());
+    while let Some(byte) = bytes.next() {
+        let mut rest = bytes.clone();
+        let digit = |byte: Option<u8>| (byte? as char).to_digit(16);
+        match (byte, digit(rest.next()), digit(rest.next())) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                bytes = rest;
+            }
+            _ => decoded.push(byte),
+        }
+    }
+    String::from_utf8_lossy(&decoded)
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
+/// Whether `text` assigns a value to one of `names`, wherever it does, even as
+/// the end of a longer name.
 fn assigns(text: &str, names: &[&str]) -> bool {
-    let text = text.to_ascii_lowercase();
+    let text = normalized(text);
     names.iter().any(|name| {
-        text.match_indices(name).any(|(at, found)| {
+        text.match_indices(&normalized(name)).any(|(at, found)| {
             text.get(at + found.len()..)
                 .is_some_and(|rest| rest.trim_start().starts_with('='))
         })
@@ -60,16 +82,109 @@ fn has_influx_password(text: &str) -> bool {
     text.contains("?p=") || text.contains("&p=")
 }
 
-/// Whether `text` carries a password a driver would sign in with.
-fn holds_password(text: &str) -> bool {
+/// Whether `text` looks as if it carried a password: the broad reading, which
+/// only decides what is withheld.
+fn may_hold_password(text: &str) -> bool {
     has_login_password(text) || has_influx_password(text) || assigns(text, PASSWORD_PARAMETERS)
 }
 
 /// Errs on the side of withholding.
 fn may_hold_credential(text: &str) -> bool {
-    holds_password(text)
+    may_hold_password(text)
         || assigns(text, SENSITIVE_URI_PARAMETERS)
         || sanitize_uri(text).trim_start() != text.trim_start()
+}
+
+/// Whether a text carries a password of its own, read strictly: a harmless URI
+/// must keep its stored password and take a new one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Password {
+    Present,
+    /// It cannot be told: the stored password is kept, and no other is taken
+    /// beside the text.
+    Undecided,
+    Absent,
+}
+
+/// Whether a parameter whose whole name is a password's has a value.
+fn assigns_password(text: &str) -> bool {
+    text.match_indices('=').any(|(at, _)| {
+        let (before, after) = text.split_at(at);
+        let name = before
+            .trim_end()
+            .rsplit(['?', '&', ';', ' ', '\t', '\n'])
+            .next()
+            .unwrap_or_default();
+        let name = normalized(name.trim_matches(['"', '\'']));
+        let value = after.trim_start_matches('=').trim_start();
+        !value.is_empty()
+            && !value.starts_with(['&', ';'])
+            && PASSWORD_PARAMETERS
+                .iter()
+                .any(|password| normalized(password) == name)
+    })
+}
+
+fn has_port_that_is_not_a_number(host: &str) -> bool {
+    let after_address = host.rsplit_once(']').map_or(host, |(_, after)| after);
+    after_address
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The password of the user info, read from the authority alone.
+fn login_password(text: &str) -> Password {
+    let rest = match text.split_once("://") {
+        Some((_, rest)) => rest,
+        // A keyword or ADO.NET string has no authority.
+        None if !text.contains([';', ' ']) => text,
+        None => return Password::Absent,
+    };
+    let jdbc = text.starts_with("jdbc:");
+    let end = rest
+        .find(|character| matches!(character, '/' | '?' | '#') || (jdbc && character == ';'))
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+
+    match authority.rsplit_once('@') {
+        Some((login, _))
+            if login
+                .split_once(':')
+                .is_some_and(|(_, password)| !password.is_empty()) =>
+        {
+            Password::Present
+        }
+        Some(_) => Password::Absent,
+        // `app:pa/ss@host`: the separator may belong to a password.
+        None if tail.contains('@') && authority.split(',').any(has_port_that_is_not_a_number) => {
+            Password::Undecided
+        }
+        None => Password::Absent,
+    }
+}
+
+fn password_in(text: &str, influx: bool) -> Password {
+    if assigns_password(text) || (influx && has_influx_password(text)) {
+        Password::Present
+    } else {
+        login_password(text)
+    }
+}
+
+fn is_influx(profile: &Value) -> bool {
+    profile
+        .get("config")
+        .is_some_and(|config| config.get("InfluxDB").is_some())
+}
+
+/// Whether `path` leads into the settings of a driver `profile` no longer uses.
+fn driver_section_is_gone(profile: &Value, path: &[String]) -> bool {
+    match path {
+        [section, variant, ..] if section == "config" => profile
+            .get(section)
+            .is_none_or(|config| config.get(variant).is_none()),
+        _ => false,
+    }
 }
 
 /// The keys of a serialized `DbConfig` leading to the connection URI in use.
@@ -98,8 +213,10 @@ pub(super) fn connection_uri(profile: &Value) -> Option<&str> {
 /// Whether `updated` connects with a URI that is not `stored`'s and carries its
 /// own password.
 pub(super) fn brings_its_own_password(stored: &Value, updated: &Value) -> bool {
-    connection_uri(updated)
-        .is_some_and(|uri| Some(uri) != connection_uri(stored) && holds_password(uri))
+    connection_uri(updated).is_some_and(|uri| {
+        Some(uri) != connection_uri(stored)
+            && password_in(uri, is_influx(updated)) == Password::Present
+    })
 }
 
 fn without_login(uri: &str) -> String {
@@ -207,9 +324,11 @@ impl Withholding {
         let password_decided =
             sent.contains(DATABASE_PASSWORD_ENTRY) || cleared.contains(DATABASE_PASSWORD_ENTRY);
         let used_uri = updated.get("config").and_then(uri_path);
+        let influx = is_influx(updated);
 
         for hidden in &self.hidden {
-            if !is_blank(value_at(updated, &hidden.path))
+            if driver_section_is_gone(updated, &hidden.path)
+                || !is_blank(value_at(updated, &hidden.path))
                 || sent.contains(&hidden.name)
                 || cleared.contains(&hidden.name)
             {
@@ -218,14 +337,21 @@ impl Withholding {
             let is_used_uri = used_uri.as_ref() == Some(&hidden.path);
             if is_used_uri
                 && password_decided
-                && hidden.original.as_str().is_some_and(holds_password)
+                && hidden
+                    .original
+                    .as_str()
+                    .is_some_and(|text| password_in(text, influx) != Password::Absent)
             {
                 return Err(hidden.name.clone());
             }
             set_at(updated, &hidden.path, hidden.original.clone());
         }
 
-        let Some(login) = &self.login else {
+        let Some(login) = self
+            .login
+            .as_ref()
+            .filter(|login| !driver_section_is_gone(updated, &login.path))
+        else {
             return Ok(None);
         };
         let field = login.path.last().map_or("", String::as_str);
@@ -251,7 +377,9 @@ impl Withholding {
             }
             return Ok(None);
         }
-        let brings_one = current.and_then(Value::as_str).is_some_and(holds_password);
+        let brings_one = current
+            .and_then(Value::as_str)
+            .is_some_and(|text| password_in(text, influx) == Password::Present);
         Ok((!brings_one).then_some(login.password.as_str()))
     }
 }

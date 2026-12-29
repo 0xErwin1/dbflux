@@ -1553,6 +1553,10 @@ Listing a setting in `cleared` empties it.
 A connection URI that holds its own password and was sent empty cannot take a new
 `password` beside it, because the driver would go on using the one in the URI: the
 update answers `invalid_profile`. Type the URI again without the password, or clear it.
+Only a password parameter by its whole name, or a password between `://` and the first
+`/`, `?` or `#`, counts here: an `@` or a longer name such as `sslpassword` does not.
+When it cannot be told (an unencoded `/`, as in `app:pa/ss@host`), the new password is
+refused too and the stored one is never dropped.
 
 The settings of an external (RPC) driver's connection cannot be loaded back from the
 daemon's database, so it is neither read nor updated (`invalid_profile`).

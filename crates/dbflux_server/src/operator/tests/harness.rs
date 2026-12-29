@@ -66,6 +66,8 @@ pub(super) struct FakeDatabase {
     /// The connections the driver was given a provided stream for, with what
     /// it was handed.
     pub(super) transported: Mutex<Vec<TransportedConnect>>,
+    /// What each direct connect was handed: the config and the password.
+    pub(super) own_logins: Mutex<Vec<(DbConfig, Option<String>)>>,
     /// How many connections the driver opened on its own, without a stream.
     pub(super) own_connects: AtomicUsize,
     /// Set to make a connection the driver opens on its own fail.
@@ -112,6 +114,7 @@ impl FakeDatabase {
             calls: Mutex::new(Vec::new()),
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
+            own_logins: Mutex::new(Vec::new()),
             own_connects: AtomicUsize::new(0),
             refuse_own_connects: false,
             stall_connect: false,
@@ -276,10 +279,15 @@ impl DbDriver for FakeDriver {
     fn connect_with_secrets(
         &self,
         profile: &ConnectionProfile,
-        _password: Option<&secrecy::SecretString>,
+        password: Option<&secrecy::SecretString>,
         _ssh_secret: Option<&secrecy::SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         self.database.own_connects.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut logins) = self.database.own_logins.lock() {
+            let password =
+                password.map(|value| secrecy::ExposeSecret::expose_secret(value).to_string());
+            logins.push((profile.config.clone(), password));
+        }
         if let (Some((_, port)), Ok(mut ports)) =
             (profile.config.host_port(), self.database.own_ports.lock())
         {

@@ -54,7 +54,7 @@ impl Case {
     }
 }
 
-fn uri_config(mut config: DbConfig, text: String) -> DbConfig {
+pub(super) fn uri_config(mut config: DbConfig, text: String) -> DbConfig {
     match &mut config {
         DbConfig::Postgres {
             use_uri,
@@ -84,7 +84,7 @@ fn uri_config(mut config: DbConfig, text: String) -> DbConfig {
     config
 }
 
-fn postgres_uri(text: String) -> DbConfig {
+pub(super) fn postgres_uri(text: String) -> DbConfig {
     uri_config(DbConfig::default_postgres(), text)
 }
 
@@ -153,6 +153,16 @@ fn postgres_cases() -> Vec<Case> {
             "semicolon in a parameter",
             Withheld,
             "postgres://app@old.example.com/app?password={};Bzz",
+        ),
+        (
+            "encoded parameter name",
+            Withheld,
+            "postgres://app@old.example.com/app?pass%77ord={}",
+        ),
+        (
+            "dashed parameter name",
+            Rule::Endpoint,
+            "postgres://app@old.example.com/app?api-key={}",
         ),
         (
             "libpq keywords",
@@ -340,7 +350,7 @@ fn free_form_cases() -> Vec<Case> {
 }
 
 /// Puts a connection with `config` on the machine, past the copy.
-async fn connection(harness: &Harness, peer: &mut Peer, config: DbConfig) -> String {
+pub(super) async fn connection(harness: &Harness, peer: &mut Peer, config: DbConfig) -> String {
     let base = if matches!(config, DbConfig::MongoDB { .. }) {
         DbConfig::default_mongodb()
     } else {
@@ -362,14 +372,14 @@ async fn connection(harness: &Harness, peer: &mut Peer, config: DbConfig) -> Str
 
 /// What the driver would use: the row's settings and the stored password.
 #[derive(Debug, PartialEq)]
-struct Used {
-    config: DbConfig,
-    value_refs: HashMap<String, ValueRef>,
-    password: Option<String>,
+pub(super) struct Used {
+    pub config: DbConfig,
+    pub value_refs: HashMap<String, ValueRef>,
+    pub password: Option<String>,
 }
 
 impl Used {
-    fn holds(&self, part: &str) -> bool {
+    pub(super) fn holds(&self, part: &str) -> bool {
         format!("{self:?}").contains(part)
     }
 
@@ -378,7 +388,7 @@ impl Used {
     }
 }
 
-fn used(harness: &Harness, id: &str) -> Used {
+pub(super) fn used(harness: &Harness, id: &str) -> Used {
     let profile = saved(harness, id).expect("saved");
     Used {
         config: profile.config,
@@ -488,7 +498,7 @@ async fn run(harness: &Harness, peer: &mut Peer, case: &Case) -> Vec<String> {
 }
 
 /// Writes `value` into the sent profile of an update.
-fn set(change: &mut Value, at: &str, value: Value) {
+pub(super) fn set(change: &mut Value, at: &str, value: Value) {
     if let Some(slot) = change["profile"].pointer_mut(at) {
         *slot = value;
     }
@@ -606,33 +616,6 @@ async fn a_new_uri_of_another_shape_leaves_nothing_of_the_old_password() {
     }
 
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[tokio::test]
-async fn a_new_uri_with_a_password_that_cannot_be_split_drops_the_stored_one() {
-    let harness = machine().await;
-    let mut peer = harness.full_peer().await;
-    let id = connection(
-        &harness,
-        &mut peer,
-        postgres_uri("postgres://app@old.example.com/app".to_string()),
-    )
-    .await;
-    let mut change = unchanged(&read(&mut peer, &id).await);
-    change["secrets"] = json!([entry("password", OLD_PASSWORD)]);
-    updated(&mut peer, change).await;
-
-    let text = format!("postgres://app:{NEW_PASSWORD}/tail@old.example.com/app");
-    let mut change = unchanged(&read(&mut peer, &id).await);
-    set(&mut change, "/config/Postgres/uri", json!(text));
-    updated(&mut peer, change).await;
-
-    let after = used(&harness, &id);
-    assert_eq!(after.password, None, "{after:?}");
-    assert!(
-        after.holds(NEW_PASSWORD) && !after.holds_the_old(),
-        "{after:?}"
-    );
 }
 
 #[tokio::test]
