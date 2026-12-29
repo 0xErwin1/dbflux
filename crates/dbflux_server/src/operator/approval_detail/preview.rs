@@ -201,6 +201,7 @@ impl OperatorServer {
             "operator-approval-preview",
             &auth_wait,
             self.driver_connect_limit,
+            None,
         );
         let (connection, lease) = match tokio::time::timeout(PREVIEW_TIMEOUT, connect).await {
             Ok(Ok(opened)) => opened,

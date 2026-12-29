@@ -67,6 +67,7 @@
 #[cfg(unix)]
 mod activation;
 mod connection_call;
+mod connection_form;
 #[cfg(unix)]
 mod directory;
 #[cfg(unix)]
@@ -91,6 +92,7 @@ pub use activation::{
     take_inherited_channel_listeners,
 };
 pub use connection_call::{ConnectionCallOptions, call_connection, db_error_response};
+pub use connection_form::ServedDriver;
 #[cfg(unix)]
 pub use directory::{SocketDirectory, SocketDirectoryPolicy, verify_socket_directory};
 #[cfg(unix)]

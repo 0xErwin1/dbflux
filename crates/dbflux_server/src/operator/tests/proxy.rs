@@ -16,8 +16,8 @@ use super::harness::{FakeDatabase, Harness, ProfileSetup, ProxyRow};
 /// A proxy that records the head of each request it receives and answers it
 /// with `answer`. The TLS flavour is an HTTPS proxy with a certificate for
 /// `127.0.0.1` from a CA of its own, which the daemon is configured to trust.
-struct FakeProxy {
-    port: u16,
+pub(super) struct FakeProxy {
+    pub(super) port: u16,
     requests: Receiver<String>,
     ca_pem: Option<String>,
 }
@@ -82,7 +82,7 @@ impl FakeProxy {
         Self::start(answer, Some((config, ca_pem)))
     }
 
-    fn start(
+    pub(super) fn start(
         answer: &'static str,
         tls: Option<(std::sync::Arc<rustls::ServerConfig>, String)>,
     ) -> Self {
@@ -120,11 +120,11 @@ impl FakeProxy {
         }
     }
 
-    fn established() -> Self {
+    pub(super) fn established() -> Self {
         Self::answering_tls("HTTP/1.1 200 Connection established\r\n\r\n")
     }
 
-    fn request(&self) -> String {
+    pub(super) fn request(&self) -> String {
         self.requests
             .recv_timeout(Duration::from_secs(5))
             .expect("the proxy received a request")
@@ -137,7 +137,7 @@ impl FakeProxy {
     }
 }
 
-async fn through(row: ProxyRow, setup: ProfileSetup) -> Harness {
+pub(super) async fn through(row: ProxyRow, setup: ProfileSetup) -> Harness {
     Harness::start_with(
         FakeDatabase::new(),
         ProfileSetup {
@@ -148,7 +148,7 @@ async fn through(row: ProxyRow, setup: ProfileSetup) -> Harness {
     .await
 }
 
-fn basic_row(proxy: &FakeProxy) -> ProxyRow {
+pub(super) fn basic_row(proxy: &FakeProxy) -> ProxyRow {
     ProxyRow {
         kind: ProxyKind::Https,
         ca_pem: proxy.ca_pem.clone(),

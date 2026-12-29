@@ -349,6 +349,7 @@ impl OperatorServer {
         self.events.unsubscribe(connection_id);
         // Before the waits below, which a driver's cancel does not bound.
         self.sso_logins.leave(connection_id);
+        self.end_tests(connection_id);
         let stuck = self.cancel_in_flight_statements(Some(connection_id)).await;
         for report in stuck {
             log::warn!("connection {connection_id}: {report}");

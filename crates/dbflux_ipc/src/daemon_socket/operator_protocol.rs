@@ -32,6 +32,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize, de::Deserializer, de::Visitor, ser::Serializer};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+use super::connection_form::ServedDriver;
 use super::profile_admin::{ProfileImpact, SecretKind};
 use super::profile_edit::{ProfileSettings, ProfileUpdate};
 use crate::driver_protocol::{
@@ -143,6 +144,10 @@ pub enum OperatorCapability {
     /// connection of the machine and editing it, renaming included. The daemon
     /// pushes `profile_updated` only to connections that declared it.
     ProfileEdit,
+    /// What the connection form needs beyond the settings: `test_profile`
+    /// (with `cancel_profile_test`) and `list_drivers`. One capability, since
+    /// the same window needs both and no build has one without the other.
+    ConnectionForm,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -152,7 +157,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 20] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 21] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -173,6 +178,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 20] = [
     OperatorCapability::LoginRequired,
     OperatorCapability::CopyManagedAccess,
     OperatorCapability::ProfileEdit,
+    OperatorCapability::ConnectionForm,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -868,6 +874,28 @@ pub enum OperatorOp {
     UpdateProfile {
         update: Box<ProfileUpdate>,
     },
+    /// Connects with the settings of the form and closes the connection,
+    /// writing nothing. With `stored`, `settings.profile.id` names a
+    /// connection of the machine and what was neither sent nor cleared is
+    /// taken from it, as `update_profile` would; without it the connection is
+    /// new, as for `copy_profile`. Needs
+    /// [`OperatorCapability::ConnectionForm`].
+    TestProfile {
+        /// Chosen by the client, to name the test in `cancel_profile_test`.
+        test_id: String,
+        #[serde(default)]
+        stored: bool,
+        settings: Box<ProfileUpdate>,
+    },
+    /// Ends a running test of this connection. It works as soon as
+    /// `test_profile` is sent, before its reply. Needs
+    /// [`OperatorCapability::ConnectionForm`].
+    CancelProfileTest {
+        test_id: String,
+    },
+    /// The drivers the machine serves in its egress mode. Needs
+    /// [`OperatorCapability::ConnectionForm`].
+    ListDrivers,
     /// Signs the daemon's user in to the SSO session of an AWS SSO auth
     /// profile the daemon lists, by name. A login already running for that
     /// session is joined. Needs [`OperatorCapability::SsoLogin`].
@@ -906,6 +934,9 @@ impl OperatorOp {
             | Self::ReplaceSecret { .. } => Some(OperatorCapability::ProfileAdmin),
             Self::ReadProfile { .. } | Self::UpdateProfile { .. } => {
                 Some(OperatorCapability::ProfileEdit)
+            }
+            Self::TestProfile { .. } | Self::CancelProfileTest { .. } | Self::ListDrivers => {
+                Some(OperatorCapability::ConnectionForm)
             }
             Self::DriverRequest { .. } => Some(OperatorCapability::DriverTunnel),
             Self::StartSsoLogin { .. } | Self::CancelSsoLogin { .. } => {
@@ -1186,6 +1217,23 @@ pub enum OperatorReply {
         auth_profile_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_profile_added: Option<bool>,
+    },
+    /// The answer to a `test_profile` whose connection opened. A failure is an
+    /// `error` (or `login_required`) reply, as for a session.
+    ProfileTested {
+        test_id: String,
+        /// How long opening took, where the desktop shows it for a local
+        /// connection: absent when the settings connect through the pipeline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtt_ms: Option<u64>,
+    },
+    /// The answer to `cancel_profile_test`.
+    ProfileTestCancelled {
+        test_id: String,
+    },
+    /// The answer to `list_drivers`.
+    Drivers {
+        drivers: Vec<ServedDriver>,
     },
     Error {
         code: String,

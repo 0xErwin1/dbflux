@@ -72,7 +72,102 @@ impl Drop for SessionInFlight {
     }
 }
 
+/// The place a running connection test holds among the sessions, so it has
+/// their caps, and ends with its connection and with the daemon. Dropping it
+/// gives the place back.
+pub(super) struct RunningTest {
+    sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<OperatorSession>>>>,
+    key: String,
+    pub(super) session: Arc<OperatorSession>,
+}
+
+impl Drop for RunningTest {
+    fn drop(&mut self) {
+        let mut sessions = lock_or_recover(&self.sessions);
+        // Its id may be another test's by now.
+        if sessions
+            .get(&self.key)
+            .is_some_and(|held| Arc::ptr_eq(held, &self.session))
+        {
+            sessions.remove(&self.key);
+        }
+    }
+}
+
+const TEST_KEY_PREFIX: &str = "profile-test/";
+
+fn test_key(connection_id: u64, test_id: &str) -> String {
+    format!("{TEST_KEY_PREFIX}{connection_id}/{test_id}")
+}
+
+fn new_session(identity: ConnectionIdentity, profile_id: &str) -> Arc<OperatorSession> {
+    Arc::new(OperatorSession {
+        profile_id: profile_id.to_string(),
+        owner: identity.connection_id,
+        uid: identity.uid,
+        connection: tokio::sync::Mutex::new(None),
+        auth_wait: AuthWait::default(),
+        lease: std::sync::Mutex::new(None),
+        in_flight: AtomicUsize::new(0),
+        cursors: std::sync::Mutex::new(Default::default()),
+        challenges: std::sync::Mutex::new(Default::default()),
+    })
+}
+
 impl OperatorServer {
+    /// Admits a test named `test_id` by its connection.
+    pub(super) fn begin_test(
+        &self,
+        identity: ConnectionIdentity,
+        test_id: &str,
+    ) -> Result<RunningTest, ChannelError> {
+        let key = test_key(identity.connection_id, test_id);
+        let session = new_session(identity, "");
+        let mut sessions = lock_or_recover(&self.sessions);
+        if sessions.contains_key(&key) {
+            return Err(ChannelError::new(
+                error_code::INVALID_REQUEST,
+                format!("a test '{test_id}' is already running on this connection"),
+            ));
+        }
+        refuse_session_over_cap(&sessions, identity)?;
+        sessions.insert(key.clone(), Arc::clone(&session));
+        drop(sessions);
+        Ok(RunningTest {
+            sessions: Arc::clone(&self.sessions),
+            key,
+            session,
+        })
+    }
+
+    /// Ends every test `connection_id` is running, without waiting.
+    pub(super) fn end_tests(&self, connection_id: u64) {
+        let own = test_key(connection_id, "");
+        for (key, session) in lock_or_recover(&self.sessions).iter() {
+            if key.starts_with(&own) {
+                session.auth_wait.close();
+            }
+        }
+    }
+
+    pub(super) fn cancel_test(
+        &self,
+        connection_id: u64,
+        test_id: &str,
+    ) -> Result<(), ChannelError> {
+        let key = test_key(connection_id, test_id);
+        let sessions = lock_or_recover(&self.sessions);
+        let running = sessions.get(&key).ok_or_else(|| {
+            ChannelError::new(
+                error_code::SESSION_NOT_FOUND,
+                format!("no test '{test_id}' is running on this connection"),
+            )
+        })?;
+        // For good: a cancel may arrive before the test waits on anything.
+        running.auth_wait.close();
+        Ok(())
+    }
+
     pub(super) async fn open_session(
         &self,
         identity: ConnectionIdentity,
@@ -100,17 +195,7 @@ impl OperatorServer {
         refuse_unavailable_egress(&self.state, &profile, self.egress_mode)?;
 
         let session_id = Uuid::new_v4().to_string();
-        let session = Arc::new(OperatorSession {
-            profile_id: profile_id.to_string(),
-            owner: identity.connection_id,
-            uid: identity.uid,
-            connection: tokio::sync::Mutex::new(None),
-            auth_wait: AuthWait::default(),
-            lease: std::sync::Mutex::new(None),
-            in_flight: AtomicUsize::new(0),
-            cursors: std::sync::Mutex::new(Default::default()),
-            challenges: std::sync::Mutex::new(Default::default()),
-        });
+        let session = new_session(identity, profile_id);
         // The caps are checked and the session inserted under one lock, so
         // two opens racing for the last slot cannot both take it.
         let mut sessions = lock_or_recover(&self.sessions);
@@ -214,9 +299,14 @@ impl OperatorServer {
     ) -> Result<Arc<OperatorSession>, ChannelError> {
         let session = lock_or_recover(&self.sessions).get(session_id).cloned();
         match session {
-            Some(session) if session.owner == connection_id => Ok(session),
-            // A session of another connection, or none: the same refusal, so
-            // a caller learns nothing about other connections' sessions.
+            Some(session)
+                if session.owner == connection_id && !session_id.starts_with(TEST_KEY_PREFIX) =>
+            {
+                Ok(session)
+            }
+            // A session of another connection, a running test, or none: the
+            // same refusal, so a caller learns nothing about other
+            // connections' sessions.
             _ => Err(ChannelError::new(
                 error_code::SESSION_NOT_FOUND,
                 format!("no session '{session_id}' on this connection"),
@@ -229,17 +319,9 @@ impl OperatorServer {
         connection_id: u64,
         session_id: &str,
     ) -> Result<Arc<OperatorSession>, ChannelError> {
-        let session = lock_or_recover(&self.sessions).get(session_id).cloned();
-        match session {
-            Some(session) if session.owner == connection_id => {
-                lock_or_recover(&self.sessions).remove(session_id);
-                Ok(session)
-            }
-            _ => Err(ChannelError::new(
-                error_code::SESSION_NOT_FOUND,
-                format!("no session '{session_id}' on this connection"),
-            )),
-        }
+        let session = self.session_of(connection_id, session_id)?;
+        lock_or_recover(&self.sessions).remove(session_id);
+        Ok(session)
     }
 
     /// Closes the sessions one protocol connection owned, when it ends.
@@ -329,6 +411,7 @@ impl OperatorServer {
             &requester,
             &session.auth_wait,
             self.driver_connect_limit,
+            None,
         )
         .await?;
         *session
@@ -410,7 +493,7 @@ fn refuse_session_over_cap(
 
 /// A profile whose driver cannot verify TLS to its database is not served
 /// (C1'): the refusal names the driver.
-fn refuse_unavailable_egress(
+pub(super) fn refuse_unavailable_egress(
     state: &ServerState,
     profile: &ConnectionProfile,
     mode: DaemonEgressMode,
@@ -423,7 +506,7 @@ fn refuse_unavailable_egress(
 /// the daemon can hand its driver a stream for the hop: a listener on a local
 /// port is never opened (C6), and a direct connection would skip the hop the
 /// profile asked for.
-fn refuse_hop_egress(
+pub(super) fn refuse_hop_egress(
     state: &ServerState,
     profile: &ConnectionProfile,
     mode: DaemonEgressMode,

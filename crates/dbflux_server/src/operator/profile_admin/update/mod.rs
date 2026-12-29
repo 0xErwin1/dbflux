@@ -10,7 +10,7 @@
 //! publication, the proxy row and the profile row. A failure puts back what
 //! was already written, and says so when it cannot.
 
-mod plan;
+pub(super) mod plan;
 
 use std::path::Path;
 
@@ -198,12 +198,18 @@ impl OperatorServer {
         // The registry keeps the hooks as the daemon resolved them; the rows
         // keep the ones they had.
         let mut profile = plan.copy.profile.clone();
-        crate::daemon::egress::admit_profile(
+        if let Err(reason) = crate::daemon::egress::admit_profile(
             &self.state.driver_registry,
             &mut profile,
             self.egress_mode,
-        )
-        .map_err(|reason| ChannelError::new(error_code::DRIVER_UNAVAILABLE, reason))?;
+        ) {
+            let failure = WriteFailure {
+                code: error_code::DRIVER_UNAVAILABLE,
+                message: reason,
+                cleanup: Vec::new(),
+            };
+            return Err(self.undo_auth(uid, named, placed, failure).await);
+        }
         profile.hooks = live.hooks;
         profile.hook_bindings = live.hook_bindings;
         let audited_auth = placed.as_ref().map(|placed| {

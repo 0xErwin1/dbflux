@@ -132,6 +132,7 @@ impl OperatorServer {
                 op @ (OperatorOp::ExecuteStatement { .. }
                 | OperatorOp::DriverRequest { .. }
                 | OperatorOp::StartSsoLogin { .. }
+                | OperatorOp::TestProfile { .. }
                 | OperatorOp::BrowseSchema { .. }
                 | OperatorOp::ListDatabases { .. }
                 | OperatorOp::SchemaForDatabase { .. }
@@ -184,6 +185,14 @@ impl OperatorServer {
             }
             OperatorOp::StartSsoLogin { auth_profile } => {
                 self.serve_sso_login_start(connection, id, auth_profile)
+                    .await
+            }
+            OperatorOp::TestProfile {
+                test_id,
+                stored,
+                settings,
+            } => {
+                self.serve_profile_test(connection, id, test_id, stored, *settings)
                     .await
             }
             OperatorOp::BrowseSchema { ref session_id }
@@ -260,6 +269,48 @@ impl OperatorServer {
             server
                 .execute_driver_request(identity, id, &session_id, body, features, confirmation)
                 .await
+        })
+        .await;
+        true
+    }
+
+    /// Admits a connection test and runs it as its own task, so a cancel of
+    /// it is read.
+    async fn serve_profile_test(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        test_id: String,
+        stored: bool,
+        settings: dbflux_ipc::daemon_socket::ProfileUpdate,
+    ) -> bool {
+        let identity = connection.identity;
+        let features = connection.features;
+        let admitted = if features.connection_form {
+            self.begin_test(identity, &test_id)
+        } else {
+            Err(ChannelError::new(
+                error_code::NOT_SUPPORTED,
+                "this connection did not declare the connection_form capability in its hello, \
+                 so the daemon does not test connections on it",
+            ))
+        };
+        let running = match admitted {
+            Ok(running) => running,
+            Err(refusal) => return send(connection.writer, refusal.into_response(id)).await,
+        };
+        self.spawn_admitted(connection, id, move |server| async move {
+            let outcome = server
+                .test_profile(identity.uid, features, running, stored, settings)
+                .await;
+            match outcome {
+                Ok(rtt_ms) => OperatorResponse {
+                    id,
+                    reply: OperatorReply::ProfileTested { test_id, rtt_ms },
+                },
+                Err(failure) => failure.into_response_for(id, features),
+            }
+            .into()
         })
         .await;
         true
@@ -348,7 +399,8 @@ impl OperatorServer {
             OperatorOp::Hello { .. }
             | OperatorOp::ExecuteStatement { .. }
             | OperatorOp::DriverRequest { .. }
-            | OperatorOp::StartSsoLogin { .. } => Err(ChannelError::new(
+            | OperatorOp::StartSsoLogin { .. }
+            | OperatorOp::TestProfile { .. } => Err(ChannelError::new(
                 error_code::INTERNAL,
                 "this operation is not dispatched here",
             )),
@@ -368,9 +420,9 @@ impl OperatorServer {
             | OperatorOp::RemoveProfile { .. }
             | OperatorOp::ReplaceSecret { .. }
             | OperatorOp::ReadProfile { .. }
-            | OperatorOp::UpdateProfile { .. } => {
-                self.handle_profile_admin_op(identity, features, op).await
-            }
+            | OperatorOp::UpdateProfile { .. }
+            | OperatorOp::CancelProfileTest { .. }
+            | OperatorOp::ListDrivers => self.handle_profile_admin_op(identity, features, op).await,
             op => self.handle_governance_op(identity.uid, features, op).await,
         };
         match result {

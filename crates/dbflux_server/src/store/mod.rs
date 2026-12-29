@@ -135,6 +135,7 @@ pub use value_sources::{ForbiddenValueSource, ValueSourceKind, enforce_daemon_va
 /// oversized batch before anything is written.
 pub use format::MAX_SECRET_BYTES;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -301,6 +302,34 @@ struct HandleInner {
     /// How many resolutions the agent socket's provider had refused because
     /// the store could not resolve, since the handle was opened.
     agent_refusals: std::sync::atomic::AtomicU64,
+    /// What running connection tests connect with, by their one-off profile
+    /// id. It is apart from the file: no write or listing of the file sees it.
+    staged: std::sync::Mutex<HashMap<String, Staged>>,
+}
+
+/// The credentials and the unsaved proxy of one connection test.
+struct Staged {
+    entries: HashMap<String, SecretString>,
+    proxy: Option<dbflux_core::ProxyProfile>,
+}
+
+/// One test's [`Staged`] values, removed when this is dropped.
+pub(crate) struct StagedCredentials {
+    store: SecretStoreHandle,
+    profile_id: uuid::Uuid,
+}
+
+impl StagedCredentials {
+    /// The random id the values are read under; no profile has it.
+    pub(crate) fn profile_id(&self) -> uuid::Uuid {
+        self.profile_id
+    }
+}
+
+impl Drop for StagedCredentials {
+    fn drop(&mut self) {
+        self.store.staged().remove(&self.profile_id.to_string());
+    }
 }
 
 impl SecretStoreHandle {
@@ -312,8 +341,44 @@ impl SecretStoreHandle {
                 unlocked: RwLock::new(None),
                 floor: GenerationFloor::default(),
                 agent_refusals: std::sync::atomic::AtomicU64::new(0),
+                staged: std::sync::Mutex::default(),
             }),
         }
+    }
+
+    /// Keeps `entries` and `proxy` in memory under a new one-off profile id,
+    /// where [`Self::get`] reads them whether or not the store is unlocked.
+    pub(crate) fn stage(
+        &self,
+        entries: Vec<(String, SecretString)>,
+        proxy: Option<dbflux_core::ProxyProfile>,
+    ) -> StagedCredentials {
+        let profile_id = uuid::Uuid::new_v4();
+        let staged = Staged {
+            entries: entries.into_iter().collect(),
+            proxy,
+        };
+        self.staged().insert(profile_id.to_string(), staged);
+        StagedCredentials {
+            store: self.clone(),
+            profile_id,
+        }
+    }
+
+    /// The staged proxy with the id `id`, which no saved proxy has.
+    pub(crate) fn staged_proxy(&self, id: uuid::Uuid) -> Option<dbflux_core::ProxyProfile> {
+        self.staged()
+            .values()
+            .filter_map(|staged| staged.proxy.as_ref())
+            .find(|proxy| proxy.id == id)
+            .cloned()
+    }
+
+    fn staged(&self) -> std::sync::MutexGuard<'_, HashMap<String, Staged>> {
+        self.inner
+            .staged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Counts one resolution the agent socket's provider was refused because
@@ -375,6 +440,16 @@ impl SecretStoreHandle {
 
     /// Resolves one entry; [`StoreError::Locked`] while no key is held.
     pub fn get(&self, profile_id: &str, name: &str) -> Result<SecretString, StoreError> {
+        if let Some(staged) = self.staged().get(profile_id) {
+            return staged
+                .entries
+                .get(name)
+                .cloned()
+                .ok_or_else(|| StoreError::NotFound {
+                    name: name.to_string(),
+                    profile_id: profile_id.to_string(),
+                });
+        }
         let slot = self
             .inner
             .unlocked

@@ -128,6 +128,33 @@ mod placing {
             }
         }
 
+        /// [`Self::place`] for a test, which writes nothing: points the
+        /// connection at the profile saving would reuse, and refuses when it
+        /// would add one.
+        pub(in super::super) async fn use_listed(
+            &self,
+            state: &ServerState,
+            copy: &mut NormalizedCopy,
+        ) -> Result<(), String> {
+            let spec = self.spec.clone();
+            let found = tokio::task::spawn_blocking(move || dbflux_aws::find_sso_profile(&spec))
+                .await
+                .map_err(|error| error.to_string())??;
+            let Some(name) = found else {
+                return Err(format!(
+                    "this server does not have the auth profile '{}' yet, and a test writes \
+                     nothing to its AWS config; save the connection, which adds it, then test it",
+                    self.desktop_name
+                ));
+            };
+            let carried = self.carried(copy);
+            point_at(
+                &mut copy.profile,
+                dbflux_core::auth::aws_profile_uuid("aws-sso", &name),
+            );
+            carried.bind(state, &mut copy.profile, &name)
+        }
+
         /// Puts the profile in the AWS config and points the connection at it.
         pub(in super::super) async fn place(
             self,
@@ -147,10 +174,7 @@ mod placing {
                 undo: placed.undo,
                 _gate: gate,
             };
-            connection.auth_profile_id = Some(placed.profile_id);
-            if let Some(AccessKind::Managed { params, .. }) = &mut connection.access_kind {
-                params.insert("auth_profile_id".to_string(), placed.profile_id.to_string());
-            }
+            point_at(connection, placed.profile_id);
             if let Err(reason) = carried.bind(state, connection, &placed_auth.name) {
                 let cleanup = placed_auth.undo().await;
                 return Err(super::super::profile_copy::copy_failure_message(
@@ -160,6 +184,13 @@ mod placing {
                 ));
             }
             Ok(placed_auth)
+        }
+    }
+
+    fn point_at(connection: &mut ConnectionProfile, auth_profile: Uuid) {
+        connection.auth_profile_id = Some(auth_profile);
+        if let Some(AccessKind::Managed { params, .. }) = &mut connection.access_kind {
+            params.insert("auth_profile_id".to_string(), auth_profile.to_string());
         }
     }
 
@@ -420,6 +451,14 @@ mod unsupported {
             &self,
             _state: &ServerState,
             _copy: &NormalizedCopy,
+        ) -> Result<(), String> {
+            match *self {}
+        }
+
+        pub(in super::super) async fn use_listed(
+            &self,
+            _state: &ServerState,
+            _copy: &mut NormalizedCopy,
         ) -> Result<(), String> {
             match *self {}
         }
