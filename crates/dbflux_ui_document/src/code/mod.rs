@@ -2277,10 +2277,12 @@ impl CodeDocument {
         event.details_json = audit_details_json(query, metadata_extra);
 
         if let Some(conn_id) = conn_id {
+            let classification =
+                query.and_then(|query| self.environment_classification(conn_id, query, cx));
             let environment = self
                 .app_state
                 .read(cx)
-                .environment_audit_for_query(conn_id, query);
+                .environment_audit(conn_id, classification);
             event = event.with_environment(environment.as_ref());
         }
 

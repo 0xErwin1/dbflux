@@ -3,32 +3,16 @@
 //! `Connection::language_service()` carries no per-query context, unlike
 //! `InfluxConnection::resolve_language` (`connection.rs`), which knows the
 //! active dialect from the `QueryRequest`'s query mode. This service instead
-//! sniffs the dialect straight from the query text: Flux scripts are
-//! pipeline-shaped (`from(...) |> ...`) or open with an `import`, everything
-//! else is treated as InfluxQL, matching the driver's own default for both
-//! InfluxDB versions.
+//! sniffs the dialect straight from the query text (`dbflux_core::is_flux_query`):
+//! everything that is not shaped like Flux is treated as InfluxQL, matching the
+//! driver's own default for both InfluxDB versions.
 
-use crate::classify::{classify_flux, classify_influxql};
 use dbflux_core::{
     DangerousQueryKind, Diagnostic, ExecutionClassification, LanguageService, ValidationResult,
+    classify_influx_query, classify_influx_query_in_mode, is_flux_query, may_be_influxql,
 };
 
 pub struct InfluxLanguageService;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InfluxDialect {
-    InfluxQl,
-    Flux,
-}
-
-fn detect_dialect(query: &str) -> InfluxDialect {
-    let trimmed = query.trim_start();
-    if trimmed.starts_with("import ") || trimmed.starts_with("from(") || trimmed.contains("|>") {
-        InfluxDialect::Flux
-    } else {
-        InfluxDialect::InfluxQl
-    }
-}
 
 impl LanguageService for InfluxLanguageService {
     fn validate(&self, query: &str) -> ValidationResult {
@@ -44,17 +28,23 @@ impl LanguageService for InfluxLanguageService {
     }
 
     fn detect_dangerous(&self, query: &str) -> Option<DangerousQueryKind> {
-        match detect_dialect(query) {
-            InfluxDialect::InfluxQl => detect_dangerous_influxql(query),
-            InfluxDialect::Flux => detect_dangerous_flux(query),
+        if !is_flux_query(query) {
+            return detect_dangerous_influxql(query);
         }
+
+        detect_dangerous_flux(query).or_else(|| {
+            may_be_influxql(query)
+                .then(|| detect_dangerous_influxql(query))
+                .flatten()
+        })
     }
 
     fn classify_execution(&self, query: &str) -> Option<ExecutionClassification> {
-        Some(match detect_dialect(query) {
-            InfluxDialect::InfluxQl => classify_influxql(query),
-            InfluxDialect::Flux => classify_flux(query),
-        })
+        Some(classify_influx_query(query))
+    }
+
+    fn classify_in_mode(&self, query: &str, mode: &str) -> Option<ExecutionClassification> {
+        classify_influx_query_in_mode(query, mode)
     }
 }
 
@@ -197,6 +187,7 @@ fn unbalanced_delimiters(query: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dbflux_core::{QueryLanguage, classify_user_query};
 
     // ==================== InfluxQL dangerous patterns ====================
 
@@ -360,6 +351,51 @@ influxdb.delete(bucket: "b", predicate: (r) => true, start: 2024-01-01T00:00:00Z
             InfluxLanguageService.classify_execution(query),
             Some(ExecutionClassification::Destructive)
         );
+    }
+
+    #[test]
+    fn a_pipe_inside_an_influxql_string_does_not_turn_a_write_into_a_read() {
+        let query = "SELECT usage INTO copy FROM (SELECT usage FROM cpu) WHERE tag = '|>'";
+
+        assert_eq!(
+            classify_user_query(
+                &QueryLanguage::InfluxQuery,
+                query,
+                Some(&InfluxLanguageService)
+            ),
+            ExecutionClassification::Write
+        );
+        assert_eq!(
+            InfluxLanguageService.detect_dangerous("DELETE FROM cpu -- |>"),
+            Some(DangerousQueryKind::DeleteNoWhere)
+        );
+    }
+
+    #[test]
+    fn writes_of_both_dialects_are_never_reads_on_the_desktop() {
+        for query in [
+            "SELECT usage INTO copy FROM cpu",
+            "DELETE FROM cpu",
+            "DROP MEASUREMENT cpu",
+            "SELECT usage FROM cpu; DROP MEASUREMENT cpu",
+            "SELECT usage FROM cpu --\n; DELETE FROM cpu",
+            r#"from(bucket:"b") |> range(start:-1h) |> to(bucket:"c")"#,
+            r#"influxdb.delete(bucket:"b", start: 0, stop: 1)"#,
+            "from(bucket:\"b\") // read\n|> to(bucket:\"c\")",
+        ] {
+            let rated = classify_user_query(
+                &QueryLanguage::InfluxQuery,
+                query,
+                Some(&InfluxLanguageService),
+            );
+            assert!(
+                !matches!(
+                    rated,
+                    ExecutionClassification::Read | ExecutionClassification::Metadata
+                ),
+                "{query:?}"
+            );
+        }
     }
 
     // ==================== validate ====================

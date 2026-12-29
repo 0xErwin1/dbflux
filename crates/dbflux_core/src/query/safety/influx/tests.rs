@@ -1,6 +1,6 @@
-use dbflux_core::ExecutionClassification;
+use dbflux_policy::ExecutionClassification;
 
-use super::{classify_flux, classify_influxql};
+use super::{classify_flux, classify_influx_query, classify_influxql};
 
 fn is_read(classification: ExecutionClassification) -> bool {
     matches!(
@@ -207,4 +207,51 @@ fn division_and_regex_reads_stay_reads() {
     assert!(is_read(classify_flux(
         r#"from(bucket:"b") |> range(start:0) |> filter(fn:(r) => r._value / 2.0 > 1.0 and r.h =~ /x\/y/)"#
     )));
+}
+
+fn is_write(classification: ExecutionClassification) -> bool {
+    !is_read(classification)
+}
+
+#[test]
+fn a_comment_the_server_may_end_later_cannot_hide_a_write() {
+    let flux = "from(bucket:\"b\") |> range(start:-1h) // \r\"\n |> to(bucket:\"c\") //\"";
+    assert!(is_write(classify_flux(flux)));
+    assert!(is_write(classify_influx_query(flux)));
+
+    for separator in ['\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+        let query = format!("SELECT usage FROM cpu --{separator}'\n; DROP MEASUREMENT cpu --'");
+        assert_eq!(
+            classify_influxql(&query),
+            ExecutionClassification::Destructive,
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn words_in_a_flux_comment_are_not_influxql_statements() {
+    for query in [
+        "// select cpu\nfrom(bucket:\"b\") |> range(start:-1h)",
+        "  // show the usage\n// delete nothing\nfrom(bucket:\"b\") |> range(start:-1h)",
+    ] {
+        assert!(is_read(classify_influx_query(query)), "{query:?}");
+    }
+
+    // Still strict where InfluxQL could run the text.
+    for query in [
+        "; DROP MEASUREMENT cpu -- |>",
+        "/* from( */ DROP MEASUREMENT \"|>\"",
+        "-- |>\nDELETE FROM cpu",
+    ] {
+        assert!(is_write(classify_influx_query(query)), "{query:?}");
+    }
+}
+
+#[test]
+fn a_reading_that_cannot_be_lexed_does_not_lower_what_another_one_found() {
+    assert_eq!(
+        classify_influxql("DROP MEASUREMENT m; --\r'\n'"),
+        ExecutionClassification::Destructive
+    );
 }

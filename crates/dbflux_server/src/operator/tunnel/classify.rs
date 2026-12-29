@@ -8,7 +8,8 @@
 
 use dbflux_core::{
     ColumnAssignment, DangerousQueryKind, DocumentDelete, DocumentUpdate, ExecutionClassification,
-    QueryLanguage, RecordIdentity, classify_query_for_language,
+    LanguageService, QueryLanguage, RecordIdentity, classify_query_for_language,
+    classify_user_query, classify_user_request,
 };
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::driver_protocol::DriverRequestBody;
@@ -16,6 +17,7 @@ use serde_json::Value as Json;
 
 use super::super::ChannelError;
 use super::super::policy::classification_rank;
+use super::super::statement::query_mode_of;
 
 /// What the pipeline does with a request.
 pub(in crate::operator) enum Verdict {
@@ -64,6 +66,8 @@ pub(in crate::operator) struct Rated {
     /// The text the driver will read, judged by the driver's language
     /// service once the connection is open.
     pub(in crate::operator) text: Option<String>,
+    /// The query mode the text runs in, when the request names one.
+    pub(in crate::operator) mode: Option<String>,
     /// A danger the request's structure shows without reading text.
     pub(in crate::operator) structural_danger: Option<DangerousQueryKind>,
     pub(in crate::operator) shape: ResultShape,
@@ -81,6 +85,7 @@ impl Rated {
             audited: classification_rank(class)
                 > classification_rank(ExecutionClassification::Metadata),
             text: None,
+            mode: None,
             structural_danger: None,
             shape: ResultShape::None,
             raw_text: false,
@@ -198,12 +203,20 @@ fn filter_statement(filter: &str) -> Option<String> {
 
 /// A read that carries raw SQL: rated at the higher of a read and what the
 /// text itself is.
-fn raw_sql_read(kind: &'static str, text: Option<String>, language: &QueryLanguage) -> Rated {
+fn raw_sql_read(
+    kind: &'static str,
+    text: Option<String>,
+    language: &QueryLanguage,
+    service: Option<&dyn LanguageService>,
+) -> Rated {
     let Some(text) = text else {
         return Rated::read(kind).browsing();
     };
     let class = at_least(
-        classify_query_for_language(language, &text),
+        match service {
+            Some(_) => classify_user_query(language, &text, service),
+            None => classify_query_for_language(language, &text),
+        },
         ExecutionClassification::Read,
     );
     let mut rated = Rated::new(class, kind).browsing();
@@ -232,12 +245,17 @@ fn row_write(
 }
 
 /// Rates one request. `language` is the query language of the session's
-/// driver, which decides how the text of a statement is read.
+/// driver and `service` its language service when that needs no connection;
+/// they decide how the text of a statement is read.
 #[expect(
     clippy::too_many_lines,
     reason = "legacy; split into helpers before extending"
 )]
-pub(in crate::operator) fn classify(body: &DriverRequestBody, language: &QueryLanguage) -> Verdict {
+pub(in crate::operator) fn classify(
+    body: &DriverRequestBody,
+    language: &QueryLanguage,
+    service: Option<&dyn LanguageService>,
+) -> Verdict {
     use DriverRequestBody as Body;
 
     match body {
@@ -276,8 +294,10 @@ pub(in crate::operator) fn classify(body: &DriverRequestBody, language: &QueryLa
         // `execute_statement` rates them.
         Body::Execute { request } | Body::ExecuteWithHandle { request } => {
             let with_handle = matches!(body, Body::ExecuteWithHandle { .. });
-            let class = classify_query_for_language(language, &request.sql);
+            let mode = query_mode_of(request);
+            let class = classify_user_request(language, &request.sql, mode, service);
             let mut rated = Rated::new(class, "execute");
+            rated.mode = mode.map(str::to_string);
             rated.audited = true;
             rated.text = Some(request.sql.clone());
             rated.shape = ResultShape::Statement { with_handle };
@@ -311,12 +331,14 @@ pub(in crate::operator) fn classify(body: &DriverRequestBody, language: &QueryLa
             "browse_table",
             request.filter.as_deref().and_then(filter_statement),
             &QueryLanguage::Sql,
+            None,
         )),
         Body::CountTable { request } => {
             let mut rated = raw_sql_read(
                 "count_table",
                 request.filter.as_deref().and_then(filter_statement),
                 &QueryLanguage::Sql,
+                None,
             );
             rated.shape = ResultShape::None;
             Verdict::Run(rated)
@@ -328,6 +350,7 @@ pub(in crate::operator) fn classify(body: &DriverRequestBody, language: &QueryLa
                 .clone()
                 .filter(|query| !query.trim().is_empty()),
             language,
+            service,
         )),
         Body::DescribeTable { .. } => Verdict::Run(Rated::read("describe_table").browsing()),
         Body::BrowseCollection { .. } => Verdict::Run(Rated::read("browse_collection").browsing()),

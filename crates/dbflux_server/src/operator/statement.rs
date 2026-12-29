@@ -6,14 +6,15 @@ use std::sync::Arc;
 use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
     Connection, ConnectionProfile, DangerousQueryKind, EnvironmentDecision,
-    ExecutionClassification, QueryRequest, ReadOnlyEnforcement, classify_query_for_language,
+    ExecutionClassification, LanguageService, QueryRequest, ReadOnlyEnforcement,
+    classify_user_request,
 };
 use dbflux_ipc::daemon_socket::{MAX_RETAINED_ROWS, StatementConfirmation, error_code};
 use dbflux_ipc::daemon_socket::{OperatorReply, OperatorResponse};
 use dbflux_ipc::driver_protocol::{QueryRequestDto, QueryResultSetsDto};
 
 use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
-use super::policy::{classification_rank, environment_decision_text, refuse_unenforceable_read};
+use super::policy::{classification_rank, environment_decision_text};
 use super::sessions::{OperatorSession, SessionInFlight, end_failed_hop};
 use super::tasks::run_after_cancellable_stage;
 use super::{
@@ -40,9 +41,11 @@ impl Rating {
 pub(super) struct GateSubject<'a> {
     pub(super) text: Option<&'a str>,
     pub(super) structural_danger: Option<DangerousQueryKind>,
-    /// Whether a read of this request needs a driver that enforces read-only
-    /// execution, because the daemon runs it as a statement.
-    pub(super) enforce_read_only: bool,
+    /// The query mode the text runs in, when the request names one.
+    pub(super) mode: Option<&'a str>,
+    /// Whether only the open connection can rate the text (see
+    /// [`OperatorServer::rated_once_connected`]).
+    pub(super) rated_once_connected: bool,
 }
 
 /// A statement that passed every check and holds its connection: the next
@@ -50,6 +53,7 @@ pub(super) struct GateSubject<'a> {
 struct ReadyStatement {
     connection: Arc<dyn Connection>,
     request: QueryRequestDto,
+    read_only: ReadOnlyEnforcement,
 }
 
 /// What the cancellable stage of a statement leaves for the dispatch stage.
@@ -92,7 +96,7 @@ impl OperatorServer {
             // The rules are checked before anything is sent anywhere: the
             // profile's read-only flag and its environment rules (S5), never
             // the MCP approval queue.
-            let mut rating = self.rate_statement(&profile, &request.sql).await;
+            let mut rating = self.rate_statement(&profile, &request).await;
             let mut gate =
                 ConfirmationGate::new(features, statement_digest(&profile, &request), confirmation);
             let ready = self
@@ -149,6 +153,7 @@ impl OperatorServer {
                 ready.connection,
                 ready.request,
                 rating.classification,
+                ready.read_only,
                 features.result_paging,
             )
             .await
@@ -217,10 +222,19 @@ impl OperatorServer {
         }
     }
 
-    /// The shared heuristic's rating and the environment's decision for it.
-    async fn rate_statement(&self, profile: &ConnectionProfile, sql: &str) -> Rating {
-        let query_language = self.query_language_of(profile);
-        let classification = classify_query_for_language(&query_language, sql);
+    /// The rating that needs no connection, and the environment's decision
+    /// for it.
+    async fn rate_statement(
+        &self,
+        profile: &ConnectionProfile,
+        request: &QueryRequestDto,
+    ) -> Rating {
+        let classification = classify_user_request(
+            &self.query_language_of(profile),
+            &request.sql,
+            query_mode_of(request),
+            self.offline_language_service(profile),
+        );
         let environment = self
             .state
             .environment_decision(&profile.id.to_string(), classification)
@@ -244,14 +258,17 @@ impl OperatorServer {
         let subject = GateSubject {
             text: Some(&request.sql),
             structural_danger: None,
-            enforce_read_only: true,
+            mode: query_mode_of(&request),
+            rated_once_connected: self.rated_once_connected(profile),
         };
         let connection = self
             .gate_request(session, profile, rating, gate, &subject)
             .await?;
+        let read_only = self.read_enforcement(profile, rating.classification).await;
         Ok(ReadyStatement {
             connection,
             request,
+            read_only,
         })
     }
 
@@ -272,52 +289,55 @@ impl OperatorServer {
         gate: &mut ConfirmationGate,
         subject: &GateSubject<'_>,
     ) -> Result<Arc<dyn Connection>, ChannelError> {
-        let dangerous = subject
-            .text
-            .and_then(|text| self.dangerous_before_connect(profile, text))
-            .or(subject.structural_danger);
-        let reasons = self
-            .profile_requirement(
-                profile,
-                rating.classification,
-                &rating.environment,
-                dangerous,
-            )
-            .await?;
-
         // Refusals no confirmation changes come before one is asked for.
-        if subject.enforce_read_only
-            && let Some(driver) = self.state.driver_registry.get(&profile.driver_id())
-        {
-            refuse_unenforceable_read(
-                &profile.driver_id(),
-                rating.classification,
-                driver.metadata().enforces_read_only(),
-            )?;
+        if !subject.rated_once_connected {
+            let dangerous = subject
+                .text
+                .and_then(|text| self.dangerous_before_connect(profile, text))
+                .or(subject.structural_danger);
+            let reasons = self
+                .profile_requirement(
+                    profile,
+                    rating.classification,
+                    &rating.environment,
+                    dangerous,
+                )
+                .await?;
+            self.require_confirmation(session, profile, gate, &reasons)?;
         }
-        self.require_confirmation(session, profile, gate, &reasons)?;
 
         // The connection opens here, on first use, so a refusal above never
         // touches an unreachable database.
         let connection = self.ensure_connection(session, profile).await?;
 
-        // A driver-owned language service can rate a statement above the
-        // shared heuristic. The rules are checked again at that rating, with
-        // a fresh environment decision for it: a classifier that raises a
-        // `Write` to `Destructive` must meet the destructive rules, not the
-        // ones the lower rating passed.
+        // The connection's own service rates the text as the desktop does.
+        // It can raise the rating the rules were checked at, or give the only
+        // real one, and the rules are checked again at it, with a fresh
+        // environment decision: a `Write` that is `Destructive` must meet the
+        // destructive rules.
         if let Some(text) = subject.text {
-            let raised = connection
-                .language_service()
-                .classify_execution(text)
-                .filter(|raised| {
-                    classification_rank(*raised) > classification_rank(rating.classification)
-                });
-            if let Some(raised) = raised {
-                rating.classification = raised;
+            let service = connection.language_service();
+            let connected = if subject.rated_once_connected {
+                Some(classify_user_request(
+                    &self.query_language_of(profile),
+                    text,
+                    subject.mode,
+                    Some(service),
+                ))
+            } else {
+                subject
+                    .mode
+                    .and_then(|mode| service.classify_in_mode(text, mode))
+                    .or_else(|| service.classify_execution(text))
+                    .filter(|raised| {
+                        classification_rank(*raised) > classification_rank(rating.classification)
+                    })
+            };
+            if let Some(classification) = connected {
+                rating.classification = classification;
                 rating.environment = self
                     .state
-                    .environment_decision(&profile.id.to_string(), raised)
+                    .environment_decision(&profile.id.to_string(), classification)
                     .await;
             }
         }
@@ -372,6 +392,31 @@ impl OperatorServer {
         }
     }
 
+    pub(super) fn offline_language_service(
+        &self,
+        profile: &ConnectionProfile,
+    ) -> Option<&dyn LanguageService> {
+        self.state
+            .driver_registry
+            .get(&profile.driver_id())
+            .and_then(|driver| driver.offline_language_service())
+    }
+
+    /// Whether the rating before the connection is only a fallback that the
+    /// driver's service may lower: a language the core has no heuristic for,
+    /// on a driver whose service needs a connection. The rules then wait for
+    /// the connection, because refusing on the fallback would refuse reads the
+    /// desktop runs.
+    pub(super) fn rated_once_connected(&self, profile: &ConnectionProfile) -> bool {
+        use dbflux_core::QueryLanguage;
+
+        self.offline_language_service(profile).is_none()
+            && !matches!(
+                self.query_language_of(profile),
+                QueryLanguage::Sql | QueryLanguage::RedisCommands
+            )
+    }
+
     pub(super) fn query_language_of(
         &self,
         profile: &ConnectionProfile,
@@ -388,6 +433,12 @@ impl OperatorServer {
     }
 }
 
+/// The query mode `request` runs in, which the driver reads from the same
+/// place.
+pub(super) fn query_mode_of(request: &QueryRequestDto) -> Option<&str> {
+    request.execution_context.as_ref()?.query_mode()
+}
+
 /// The rows one page of this statement's result may hold: its `limit`, within
 /// one page.
 pub(super) fn page_size_of(request: &QueryRequestDto) -> u32 {
@@ -396,8 +447,8 @@ pub(super) fn page_size_of(request: &QueryRequestDto) -> u32 {
         .map_or(MAX_RETURNED_ROWS, |limit| limit.clamp(1, MAX_RETURNED_ROWS))
 }
 
-/// Runs the statement on the blocking pool, under the enforcement its
-/// classification calls for.
+/// Runs the statement on the blocking pool, under the enforcement the channel
+/// asks for. An enforcement the request names itself is never dropped.
 ///
 /// A client that pages gets the driver asked for as many rows as the daemon
 /// keeps of a result, and the first page is cut from them; one that does not
@@ -406,11 +457,19 @@ pub(super) async fn run_query(
     connection: Arc<dyn Connection>,
     request: QueryRequestDto,
     classification: ExecutionClassification,
+    read_only: ReadOnlyEnforcement,
     paging: bool,
 ) -> Result<QueryResultSetsDto, ChannelError> {
-    run_query_with_handle(connection, request, classification, paging, false)
-        .await
-        .map(|(results, _handle)| results)
+    run_query_with_handle(
+        connection,
+        request,
+        classification,
+        read_only,
+        paging,
+        false,
+    )
+    .await
+    .map(|(results, _handle)| results)
 }
 
 /// [`run_query`], optionally through the driver's handle-returning execution,
@@ -419,21 +478,15 @@ pub(super) async fn run_query_with_handle(
     connection: Arc<dyn Connection>,
     request: QueryRequestDto,
     classification: ExecutionClassification,
+    read_only: ReadOnlyEnforcement,
     paging: bool,
     with_handle: bool,
 ) -> Result<(QueryResultSetsDto, Option<uuid::Uuid>), ChannelError> {
-    let is_mutation =
-        classification_rank(classification) > classification_rank(ExecutionClassification::Read);
     let mut query = QueryRequest::from(request);
     query.confirmed_ceiling = Some(classification);
-    query.read_only = if is_mutation {
-        ReadOnlyEnforcement::None
-    } else {
-        // A statement the rules let run as a read runs where every write is
-        // refused before it reaches storage; a driver that cannot enforce
-        // that says so instead of running it unguarded.
-        ReadOnlyEnforcement::Required
-    };
+    if read_only.is_required() {
+        query.read_only = read_only;
+    }
     if paging {
         query.limit = Some(MAX_RETAINED_ROWS);
     } else if query.limit.is_none_or(|limit| limit > MAX_RETURNED_ROWS) {

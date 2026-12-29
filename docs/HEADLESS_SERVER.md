@@ -1294,17 +1294,21 @@ operator can answer, and the rest are refusals nothing answers:
   refuses mutations or destructive statements (`environment_refused`), an
   environment that requires an approval (`confirmation_required`, with no challenge:
   a typed phrase is not an approval and the operator channel does not grant
-  approvals), or a read on a driver that cannot enforce read-only execution
-  (`read_only_unenforceable`). These are answered the same with or without a
-  confirmation attached.
+  approvals). These are answered the same with or without a confirmation attached.
 
-For SQL the refusal comes before any connection is made. For other languages
-(MongoDB) the environment rule is checked first, but a dangerous statement is judged
-by the driver's language service after the connection opens, so the tunnel and
-database session are used before the refusal; nothing runs.
+For SQL, Redis, InfluxDB and CloudWatch the read-only, environment and approval
+refusals come before any connection is made. For other languages (MongoDB, DynamoDB)
+only the open connection can rate the text, so those rules are checked after it opens.
+The dangerous-statement check comes before the connection for SQL only; for every
+other language it needs the open connection. Where a refusal comes after the
+connection opens, the tunnel and database session are used and nothing runs.
 
-A read runs where the database itself refuses writes. A driver that cannot enforce
-that is refused for reads with `read_only_unenforceable`, naming the driver.
+A statement is rated as the desktop rates it, and a read runs as the desktop runs it.
+On a connection that is not read-only the database is not asked to refuse writes, so a
+function that writes works as it does locally. On a read-only connection (its
+read-only flag, or a read-only environment) anything that does not rate as a read is
+refused, and a driver that can enforce read-only execution is also asked to; on a
+driver that cannot, the rating alone decides. Agents keep their own rules.
 
 ### Typed confirmation
 
@@ -1687,18 +1691,12 @@ taught what it is.
 
 A read that carries raw SQL the driver splices into a query of its own (the `filter`
 of `BrowseTable` and `CountTable`, the `query` of `Explain`) is rated at the higher
-of a read and what the text itself is, by the shared classifier. A text classifier
-cannot see a write hidden in a function call, so the text runs where the database
-itself refuses writes, as a statement the rules let run as a read does: a driver
-that enforces read-only execution is asked to, and the enforcement is the daemon's
-to set, never the client's (it is not part of the request on the wire). A driver
-that cannot enforce it is refused with `read_only_unenforceable` when the profile's
-rules gate writes (the read-only flag, or an environment rule that confirms,
-approves, blocks or refuses a change), because the text could write without the
-confirmation, approval or block the rules ask for; where writes are allowed the text
-runs as it is. An explained query is also refused when it holds more than one
-statement. The structured form of the same requests, which carries no raw SQL, is
-not affected.
+of a read and what the text itself is, by the shared classifier. Text that rates as a
+read runs as the operator's own read does: on a read-only connection whose driver
+enforces read-only execution the database is asked to refuse writes, and nowhere else.
+The enforcement is the daemon's to set, never the client's (it is not part of the
+request on the wire). An explained query is refused when it holds more than one
+statement. The structured form of the same requests carries no raw SQL.
 
 **Requests that change data meet the rules of a statement.** Every request that can
 write goes through the one gate `execute_statement` uses: the profile's read-only
@@ -1824,7 +1822,7 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `confirmation_refused` | The confirmation sent was refused and the statement did not run; its token is spent. |
 | `driver_unavailable` | In strict mode, the driver has no verified-TLS gate and no exception applies; in either mode, it is not built in or (relaxed) not served. The message names only the routes that serve that driver: the bastion-loopback SSH tunnel only for a driver that can run over a provided stream, and otherwise that no route serves it in this build. |
 | `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
-| `read_only_unenforceable` | The driver cannot enforce read-only execution for a read. |
+| `read_only_unenforceable` | Sent by an older server: the driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
 | `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |

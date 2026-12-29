@@ -304,6 +304,34 @@ pub fn classify_visual_mutation(
     }
 }
 
+/// Rates a query the user runs themselves: a dialect the shared heuristic
+/// cannot read is rated by its service, everything else as
+/// [`classify_query_for_language_with_service`] rates it.
+///
+/// Governance of agents and the headless gate do not use this: they keep the
+/// stricter rating.
+pub fn classify_user_query(
+    query_language: &QueryLanguage,
+    query: &str,
+    service: Option<&dyn LanguageService>,
+) -> ExecutionClassification {
+    service
+        .and_then(|service| service.classify_non_sql_text(query))
+        .unwrap_or_else(|| classify_query_for_language_with_service(query_language, query, service))
+}
+
+/// [`classify_user_query`] for text that runs in the query mode `mode`, when
+/// one is known.
+pub fn classify_user_request(
+    query_language: &QueryLanguage,
+    query: &str,
+    mode: Option<&str>,
+    service: Option<&dyn LanguageService>,
+) -> ExecutionClassification {
+    mode.and_then(|mode| service?.classify_in_mode(query, mode))
+        .unwrap_or_else(|| classify_user_query(query_language, query, service))
+}
+
 pub fn classify_query_for_language(
     query_language: &QueryLanguage,
     query: &str,
@@ -690,6 +718,24 @@ pub trait LanguageService: Send + Sync {
     /// PartiQL surface) overrides this so its statements are classified by the
     /// driver rather than dead-ending at a conservative `Write`.
     fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
+        None
+    }
+
+    /// The rating of text in a dialect the language's shared heuristic cannot
+    /// read, on a driver whose declared language is another one (a log
+    /// pipeline on a SQL driver). `None` leaves the text to
+    /// [`Self::classify_execution`] and the shared rules.
+    ///
+    /// Only [`classify_user_query`] asks this, and it replaces the shared
+    /// rating, so never answer for text that could be the declared language.
+    fn classify_non_sql_text(&self, _query: &str) -> Option<ExecutionClassification> {
+        None
+    }
+
+    /// The rating of text that runs in the query mode `mode`, for a driver
+    /// whose modes read the same text differently. `None` leaves it to be
+    /// rated from the text alone. Only [`classify_user_request`] asks this.
+    fn classify_in_mode(&self, _query: &str, _mode: &str) -> Option<ExecutionClassification> {
         None
     }
 
