@@ -254,7 +254,7 @@ impl Engine {
         replica: &mut Replica<S>,
         session: &mut Session,
         tracking: &ChangeTracking,
-        kind: &str,
+        kind: &'static str,
         choice: Choice,
     ) -> Result<Round, Box<NotSet>> {
         let mut new_id = fresh_id;
@@ -315,7 +315,8 @@ impl<S: CopyStore> super::Run<'_, S> {
         }
         // Items of the account may have a newer format too.
         let told = self
-            .choice_id
+            .choice_ids
+            .get(&crate::choice::ChoiceRecord::Shared)
             .and_then(|record_id| self.unread.get(&record_id.to_string()));
 
         if let Some(Notice::NotUnderstood {

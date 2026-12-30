@@ -13,6 +13,12 @@ pub enum SyncCollection {
 impl SyncCollection {
     pub const ALL: [Self; 2] = [Self::SavedSqlQuery, Self::Snippet];
 
+    /// Whether this kind keeps its choice in the shared record
+    /// `preferences/sync`.
+    pub(crate) fn is_shared_choice(self) -> bool {
+        matches!(self, Self::SavedSqlQuery | Self::Snippet)
+    }
+
     /// The collection's name in the protocol and in the state table.
     pub fn name(self) -> &'static str {
         self.definition().name

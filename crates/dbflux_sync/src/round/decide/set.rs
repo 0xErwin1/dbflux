@@ -7,10 +7,8 @@ use dbflux_sync_client::{
 };
 
 use super::{Choice, ChoiceError};
-use crate::body::{Body, PREFERENCES};
-use crate::choice::{
-    Choices, KindPreference, Preferences, is_shared, kind_of_record_id, record_id_for_kind,
-};
+use crate::body::{Body, PREFERENCES, PREFERENCES_ID};
+use crate::choice::{ChoiceRecord, Choices, KindPreference, Preferences};
 use crate::round::{
     PASSES, Run, again_for_keys,
     delete::left_to_delete,
@@ -38,7 +36,7 @@ impl<S: CopyStore> Run<'_, S> {
 
     pub(super) fn set_kind_named(
         &mut self,
-        kind: &str,
+        kind: &'static str,
         collection: Option<SyncCollection>,
         choice: Choice,
     ) -> Result<(), ChoiceError> {
@@ -63,8 +61,8 @@ impl<S: CopyStore> Run<'_, S> {
             }
             // What is chosen next is built on this version and on no other,
             // whatever is followed before it is sent.
-            let record_id = record_id_for_kind(kind);
-            let built_on = self.choice_version_of(&record_id);
+            let record = ChoiceRecord::for_kind(kind);
+            let built_on = self.choice_versions.get(&record).copied().unwrap_or(0);
             let mut next_account = account.clone();
             let (record_id, body) =
                 match self.next_choice(&mut next_account, kind, collection, choice)? {
@@ -73,9 +71,7 @@ impl<S: CopyStore> Run<'_, S> {
                     // could still be stored and undo this one. Writing what the
                     // account says already takes its place in the feed.
                     Next::Done if self.choice_may_be_open()? => {
-                        let record_id = record_id_for_kind(kind);
-                        let body = choice_body(kind, &account);
-                        (record_id, body)
+                        (record.id(), record.body(&account))
                     }
                     Next::Done => return Ok(()),
                 };
@@ -117,19 +113,10 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(self.account.clone())
     }
 
-    fn choice_version_of(&self, record_id: &str) -> u64 {
-        if record_id == crate::body::PREFERENCES_ID {
-            return self.choice_version;
-        }
-        kind_of_record_id(record_id)
-            .and_then(|kind| self.own_choice_versions.get(kind).copied())
-            .unwrap_or(0)
-    }
-
     fn next_choice(
         &self,
         account: &mut Choices,
-        kind: &str,
+        kind: &'static str,
         collection: Option<SyncCollection>,
         choice: Choice,
     ) -> Result<Next, ChoiceError> {
@@ -167,10 +154,11 @@ impl<S: CopyStore> Run<'_, S> {
                 collection.unwrap_or(SyncCollection::SavedSqlQuery),
             ));
         }
-        let record_id = record_id_for_kind(kind);
-        let body = choice_body(kind, account);
-
-        Ok(Next::Write { record_id, body })
+        let record = ChoiceRecord::for_kind(kind);
+        Ok(Next::Write {
+            record_id: record.id(),
+            body: record.body(account),
+        })
     }
 
     /// Sends the choice as a commit of its own, saved before it is sent, over
@@ -183,7 +171,7 @@ impl<S: CopyStore> Run<'_, S> {
         deletes: bool,
     ) -> Result<bool, ChoiceError> {
         let body = Body::Preferences(chosen);
-        self.send_choice_record(crate::body::PREFERENCES_ID, &body, built_on, deletes)
+        self.send_choice_record(PREFERENCES_ID, &body, built_on, deletes)
     }
 
     fn send_choice_record(
@@ -255,16 +243,5 @@ impl<S: CopyStore> Run<'_, S> {
         self.tracking.save_sent(&text, &[])?;
 
         Ok(())
-    }
-}
-
-fn choice_body(kind: &str, account: &Choices) -> Body {
-    if is_shared(kind) {
-        Body::Preferences(account.legacy())
-    } else {
-        Body::KindChoice {
-            kind: kind.to_string(),
-            choice: account.of_kind(kind),
-        }
     }
 }

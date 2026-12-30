@@ -22,9 +22,7 @@ mod stores;
 
 pub use body::{Body, DeviceInfo, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
-pub use plan::{
-    AccountChoice, FirstSyncCounts, Incoming, Local, Notice, OwnAccountChoice, Plan, plan,
-};
+pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
 pub use round::{
     Choice, ChoiceError, Difference, Engine, Held, HeldWhy, KindPreview, KindState, NotSet,

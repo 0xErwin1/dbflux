@@ -46,10 +46,7 @@ impl DeviceInfo {
 pub enum Body {
     Item(RecordContent),
     Preferences(Preferences),
-    KindChoice {
-        kind: String,
-        choice: KindPreference,
-    },
+    KindChoice(KindPreference),
 }
 
 impl fmt::Debug for Body {
@@ -72,7 +69,7 @@ impl Body {
     pub fn collection(&self) -> &'static str {
         match self {
             Self::Item(content) => content.collection().name(),
-            Self::Preferences(_) | Self::KindChoice { .. } => PREFERENCES,
+            Self::Preferences(_) | Self::KindChoice(_) => PREFERENCES,
         }
     }
 
@@ -93,7 +90,7 @@ impl Body {
                 body: Cow::Borrowed(&snippet.body),
             })?,
             Self::Preferences(preferences) => serde_json::to_vec(preferences)?,
-            Self::KindChoice { choice, .. } => serde_json::to_vec(choice)?,
+            Self::KindChoice(choice) => serde_json::to_vec(choice)?,
         };
 
         Ok(Zeroizing::new(bytes))
@@ -134,10 +131,8 @@ impl Body {
             if !choice.has_valid_counter() {
                 return Err(NotUnderstood::Invalid);
             }
-            return Ok(Self::KindChoice {
-                kind: kind.to_string(),
-                choice,
-            });
+            let _ = kind;
+            return Ok(Self::KindChoice(choice));
         }
 
         let body = if collection == SyncCollection::SavedSqlQuery.name() {

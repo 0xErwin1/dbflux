@@ -278,6 +278,17 @@ impl Device {
         self.tracking.snapshot(&[]).expect("snapshot")
     }
 
+    pub(crate) fn saved_preferences(&self) -> Vec<PreferenceRecord> {
+        let mut records = Vec::new();
+        if let Some(state) = self.tracking.preferences().expect("preferences") {
+            records.push(PreferenceRecord {
+                record_id: "sync".into(),
+                state,
+            });
+        }
+        records
+    }
+
     pub(crate) fn plan_of(&mut self, records: &[Record], unread: &[Unread], position: u64) -> Plan {
         self.plan_with(records, unread, position, true)
     }
@@ -291,7 +302,7 @@ impl Device {
     ) -> Plan {
         let snapshot = self.snapshot();
         let enabled = self.tracking.enabled().expect("enabled");
-        let preferences = self.tracking.preferences().expect("preferences");
+        let preferences = self.saved_preferences();
         let (name, ids) = (self.name, &mut self.ids);
         plan(
             &Incoming {
@@ -304,8 +315,7 @@ impl Device {
             &Local {
                 snapshot: &snapshot,
                 enabled: &enabled,
-                preferences: preferences.as_ref(),
-                preference_records: &[],
+                preferences: &preferences,
                 device_name: name,
             },
             || {
@@ -327,7 +337,6 @@ impl Device {
     ) -> Plan {
         let snapshot = self.snapshot();
         let enabled = self.tracking.enabled().expect("enabled");
-        let preferences = self.tracking.preferences().expect("preferences");
         let (name, ids) = (self.name, &mut self.ids);
         super::plan_with_kinds(
             &Incoming {
@@ -340,8 +349,7 @@ impl Device {
             &Local {
                 snapshot: &snapshot,
                 enabled: &enabled,
-                preferences: preferences.as_ref(),
-                preference_records,
+                preferences: preference_records,
                 device_name: name,
             },
             kinds,

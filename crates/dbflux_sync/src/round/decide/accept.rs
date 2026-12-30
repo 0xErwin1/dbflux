@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use dbflux_storage::{KindChoice, PreferencesState, SyncCollection, change_tracking::QueryRename};
+use dbflux_storage::{
+    KindChoice, PreferenceRecord, PreferencesState, SyncCollection, change_tracking::QueryRename,
+};
 use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
@@ -58,16 +60,25 @@ impl<S: CopyStore> Run<'_, S> {
             }
             return Err(error);
         }
-        let record = match self.account.legacy_saved() {
+        let records: Vec<PreferenceRecord> = match self.account.legacy_saved() {
             Some(preferences) => {
                 let body = Body::Preferences(preferences);
-                Some(PreferencesState {
-                    version: i64::try_from(self.choice_version).unwrap_or(i64::MAX),
-                    digest: body.digest()?,
-                    body: String::from_utf8_lossy(&body.encode()?).into_owned(),
-                })
+                vec![PreferenceRecord {
+                    record_id: crate::body::PREFERENCES_ID.to_string(),
+                    state: PreferencesState {
+                        version: i64::try_from(
+                            self.choice_versions
+                                .get(&crate::choice::ChoiceRecord::Shared)
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                        .unwrap_or(i64::MAX),
+                        digest: body.digest()?,
+                        body: String::from_utf8_lossy(&body.encode()?).into_owned(),
+                    },
+                }]
             }
-            None => None,
+            None => Vec::new(),
         };
 
         // In the write that turns the kinds on, so that no query goes up under
@@ -78,13 +89,20 @@ impl<S: CopyStore> Run<'_, S> {
             &[]
         };
         self.tracking
-            .choose_renaming(&self.space_id.to_string(), &choices, record, renames)
+            .choose_records(&self.space_id.to_string(), &choices, &records, renames)
             .map_err(|source| ChoiceError::NotTurnedOn {
                 backup: backup.to_path_buf(),
                 source: Box::new(source),
             })?;
 
         Ok(turned_on)
+    }
+
+    fn choice_version(&self) -> u64 {
+        self.choice_versions
+            .get(&crate::choice::ChoiceRecord::Shared)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Makes sure that no choice of this device from before still changes
@@ -96,7 +114,7 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(());
         }
         for _ in 0..PASSES {
-            let sent = match self.send_choice(account.legacy(), self.choice_version, false) {
+            let sent = match self.send_choice(account.legacy(), self.choice_version(), false) {
                 Err(ChoiceError::Round(RoundError::Flow(FlowError::Api(ApiError::Refused(
                     Refusal::SpaceFull,
                 ))))) => return Ok(()),

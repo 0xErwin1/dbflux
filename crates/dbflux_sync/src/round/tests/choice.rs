@@ -2,6 +2,8 @@
 
 use dbflux_storage::{KindChoice, PreferencesState};
 
+use super::cuts::{fail_writes_after, heal};
+use super::decide::synced;
 use super::*;
 use crate::body::NotUnderstood;
 use crate::plan::Notice;
@@ -388,13 +390,10 @@ fn an_own_choice_record_of_a_test_kind_is_asked_followed_and_rotated() {
     let (world, mut laptop) = one();
     with_dream(&mut laptop, &world);
     write_choice(&world, &laptop, choice((true, 0), (true, 0)));
-    let body = bytes(&Body::KindChoice {
-        kind: "dream".into(),
-        choice: KindPreference {
-            on: true,
-            generation: 3,
-        },
-    });
+    let body = bytes(&Body::KindChoice(KindPreference {
+        on: true,
+        generation: 3,
+    }));
     write(
         &world,
         &laptop,
@@ -468,13 +467,10 @@ fn a_kind_of_its_own_starts_off_and_turning_it_on_writes_its_own_record() {
     let body = feed_body(&world, &laptop, PREFERENCES, "sync:dream").expect("own record");
     assert_eq!(
         Body::decode_record(PREFERENCES, "sync:dream", FORMAT, &body),
-        Ok(Body::KindChoice {
-            kind: "dream".into(),
-            choice: KindPreference {
-                on: true,
-                generation: 1,
-            },
-        })
+        Ok(Body::KindChoice(KindPreference {
+            on: true,
+            generation: 1,
+        }))
     );
     let saved = laptop
         .device
@@ -492,4 +488,174 @@ fn a_kind_of_its_own_starts_off_and_turning_it_on_writes_its_own_record() {
             .map(|s| s.version),
         Some(1)
     );
+}
+
+#[test]
+fn an_unreadable_choice_of_a_later_kind_holds_back_only_that_kind() {
+    for (format, text) in [
+        (FORMAT + 1, r#"{"on":true,"generation":1}"#),
+        (FORMAT, "{}"),
+    ] {
+        let (world, mut laptop, phone) = synced();
+        with_dream(&mut laptop, &world);
+        write_choice(&world, &phone, choice((true, 0), (true, 0)));
+        write(
+            &world,
+            &phone,
+            &[(PREFERENCES, "sync:dream", format, Some(text.into()))],
+        );
+        laptop.device.query("new", "n", "edited here");
+
+        let round = laptop.sync(&world);
+
+        assert!(!round.choice_unreadable, "format {format}: {round:?}");
+        assert!(!round.left, "format {format}: {round:?}");
+        assert_eq!(laptop.pending(), 0, "format {format}: queries go up");
+        laptop
+            .set(&world, SNIPPET, Choice::Off)
+            .expect("snippets can still be turned off");
+    }
+}
+
+#[test]
+fn a_choice_of_an_unknown_kind_costs_nothing_and_is_never_touched() {
+    let unknown = br#"{"on":true,"generation":1}"#.to_vec();
+    let mut requests = Vec::new();
+    let mut left_on_server = Vec::new();
+    for with in [false, true] {
+        let (world, mut laptop, mut phone) = synced();
+        write_choice(&world, &phone, choice((true, 0), (true, 0)));
+        if with {
+            write(
+                &world,
+                &phone,
+                &[(PREFERENCES, "sync:dream", FORMAT, Some(unknown.clone()))],
+            );
+        }
+        laptop.sync(&world);
+        phone.sync(&world);
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let before = world.request_paths().len();
+            let round = laptop.sync(&world);
+            asked.push(world.request_paths().len() - before);
+            assert!(!round.left, "with {with}: {round:?}");
+            if with {
+                assert!(laptop.unread().is_empty(), "{round:?}");
+                assert!(round.notices.is_empty(), "{round:?}");
+            }
+        }
+        requests.push(asked);
+        laptop.device.query("new", "n", "still syncs");
+        laptop.sync(&world);
+        phone.sync(&world);
+        assert!(phone.texts().contains(&"still syncs".to_string()));
+        laptop
+            .set(&world, SNIPPET, Choice::OffAndDelete)
+            .expect("delete");
+        let mut replica = laptop.machine.replica(&world);
+        let mut session = laptop.machine.session(&world);
+        let round = laptop
+            .engine
+            .set_kind(
+                &mut replica,
+                &mut session,
+                &laptop.device.tracking,
+                SNIPPET,
+                Choice::Off,
+            )
+            .expect("off");
+        left_on_server.push(round.left_on_server);
+        if with {
+            assert_eq!(
+                feed_body(&world, &laptop, PREFERENCES, "sync:dream"),
+                Some(unknown.clone())
+            );
+            assert_eq!(version(&world, &laptop, PREFERENCES, "sync:dream"), Some(1));
+        }
+    }
+
+    assert_eq!(requests[0], requests[1], "costs no request");
+    assert_eq!(
+        left_on_server[0], left_on_server[1],
+        "counts in no deletion"
+    );
+}
+
+fn set_dream(peer: &mut Peer, world: &World, choice: Choice) -> Result<(), ChoiceError> {
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+    peer.engine
+        .set_kind_named(
+            &mut replica,
+            &mut session,
+            &peer.device.tracking,
+            "dream",
+            choice,
+        )
+        .map(drop)
+        .map_err(|not_set| not_set.error)
+}
+
+#[test]
+fn turning_on_a_later_kind_moves_the_database_to_format_3() {
+    let (world, mut laptop, _phone) = synced();
+    with_dream(&mut laptop, &world);
+    let format = |peer: &Peer| {
+        dbflux_storage::test_support::query_i64(
+            &peer.device.runtime,
+            "SELECT format FROM syn_meta",
+            &[],
+        )
+        .expect("format")
+    };
+    assert_eq!(format(&laptop), 2);
+
+    set_dream(&mut laptop, &world, Choice::On).expect("on");
+
+    assert_eq!(format(&laptop), 3);
+    assert!(
+        laptop
+            .device
+            .tracking
+            .preference("sync:dream")
+            .expect("read")
+            .is_some()
+    );
+}
+
+#[test]
+fn an_own_choice_goes_on_and_off_after_an_error_at_any_write() {
+    let mut left = 0;
+    loop {
+        let (world, mut laptop, _phone) = synced();
+        with_dream(&mut laptop, &world);
+        set_dream(&mut laptop, &world, Choice::On).expect("first on");
+        fail_writes_after(&laptop, left);
+
+        let ran = set_dream(&mut laptop, &world, Choice::Off);
+
+        heal(&laptop);
+        if ran.is_err() {
+            set_dream(&mut laptop, &world, Choice::Off).expect("again");
+        }
+        laptop.sync(&world);
+        let saved = laptop
+            .device
+            .tracking
+            .preference("sync:dream")
+            .expect("read")
+            .expect("saved");
+        let Ok(Body::KindChoice(preference)) =
+            Body::decode_record(PREFERENCES, "sync:dream", FORMAT, saved.body.as_bytes())
+        else {
+            panic!("not a later kind: {}", saved.body);
+        };
+        assert!(!preference.on, "write {left}");
+        if ran.is_ok() {
+            break;
+        }
+        left += 1;
+    }
+    assert!(left > 3, "only {left} writes");
 }

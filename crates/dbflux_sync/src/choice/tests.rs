@@ -143,11 +143,11 @@ fn a_record_of_its_own_is_asked_in_the_same_place_as_the_shared_one() {
             generation: 1
         }
     );
-    assert_eq!(record_id_for_kind("dream"), "sync:dream");
+    assert_eq!(ChoiceRecord::for_kind("dream").id(), "sync:dream");
     assert_eq!(kind_of_record_id("sync:dream"), Some("dream"));
     assert_eq!(kind_of_record_id(PREFERENCES_ID), None);
     assert_eq!(
-        record_id_for_kind(SyncCollection::Snippet.name()),
+        ChoiceRecord::for_kind(SyncCollection::Snippet.name()).id(),
         PREFERENCES_ID
     );
 }
@@ -180,10 +180,4 @@ fn a_kind_of_its_own_follows_the_same_counter_rule_and_deletes_like_the_rest() {
         steps(&here(true, 2), Some((2, false))),
         [KindStep::FirstSync { generation: 2 }]
     );
-
-    let deleting = here(false, 2);
-    assert!(deleting_kind(&deleting, "dream", 1));
-    assert!(!deleting_kind(&deleting, "dream", 2));
-    let on = here(true, 2);
-    assert!(!deleting_kind(&on, "dream", 1));
 }

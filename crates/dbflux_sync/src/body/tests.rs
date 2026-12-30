@@ -181,13 +181,10 @@ fn a_prefix_that_begins_with_a_control_character_is_refused() {
 
 #[test]
 fn a_choice_record_of_a_kind_of_its_own_has_its_own_body() {
-    let body = Body::KindChoice {
-        kind: "dream".into(),
-        choice: KindPreference {
-            on: false,
-            generation: 2,
-        },
-    };
+    let body = Body::KindChoice(KindPreference {
+        on: false,
+        generation: 2,
+    });
     let encoded = body.encode().expect("encode");
     assert_eq!(
         std::str::from_utf8(&encoded).expect("utf-8"),

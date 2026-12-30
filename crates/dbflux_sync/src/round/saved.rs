@@ -8,8 +8,8 @@ use dbflux_sync_client::{
 use serde::{Deserialize, Serialize};
 
 use super::{RoundError, Run};
-use crate::body::{Body, FORMAT, PREFERENCES, PREFERENCES_ID};
-use crate::choice::{Preferences, is_shared, kind_of_record_id};
+use crate::body::PREFERENCES_ID;
+use crate::choice::{Preferences, is_shared};
 
 /// The text of a saved commit. Read strictly: one that does not read is
 /// dropped, which loses nothing, as its changes are still pending and what it
@@ -42,19 +42,6 @@ fn shared_record_id() -> String {
 
 fn is_shared_record_id(record_id: &str) -> bool {
     record_id == PREFERENCES_ID
-}
-
-impl SavedChoice {
-    fn into_record(self) -> PreferenceRecord {
-        PreferenceRecord {
-            record_id: self.record_id,
-            state: PreferencesState {
-                version: self.version,
-                digest: self.digest,
-                body: self.body,
-            },
-        }
-    }
 }
 
 impl<S: CopyStore> Run<'_, S> {
@@ -101,37 +88,25 @@ impl<S: CopyStore> Run<'_, S> {
     /// write. A kind it turns off with deletion stays on: that says it is being
     /// deleted.
     fn follow_own(&mut self, choice: SavedChoice) -> Result<(), RoundError> {
-        let record_id = choice.record_id.clone();
+        let record_id = choice.record_id;
         let state = PreferencesState {
             version: choice.version,
             digest: choice.digest,
-            body: choice.body.clone(),
+            body: choice.body,
         };
         let newer = self
             .tracking
             .preference(&record_id)?
             .is_none_or(|held| held.version < state.version);
         let mut turned_off = Vec::new();
-        let enabled = self.tracking.enabled()?;
-        if newer && let Some(kind) = kind_of_record_id(&record_id) {
-            if let Ok(Body::KindChoice {
-                kind: found,
-                choice: theirs,
-            }) = Body::decode_record(PREFERENCES, &record_id, FORMAT, state.body.as_bytes())
-                && found == kind
-                && let Some(here) = enabled.iter().find(|here| here.collection.name() == kind)
-            {
-                let off = !theirs.on && theirs.generation == here.generation;
-                let on_again = theirs.on && theirs.generation > here.generation;
-                if off || on_again {
-                    turned_off.push(KindChoice::Disable {
-                        collection: here.collection,
-                    });
-                }
-            }
-        } else if newer && let Ok(chosen) = Preferences::from_saved(&state) {
-            for here in enabled
-                .iter()
+        if newer
+            && record_id == PREFERENCES_ID
+            && let Ok(chosen) = Preferences::from_saved(&state)
+        {
+            for here in self
+                .tracking
+                .enabled()?
+                .into_iter()
                 .filter(|here| is_shared(here.collection.name()))
             {
                 let theirs = chosen.of(here.collection);
@@ -144,10 +119,12 @@ impl<S: CopyStore> Run<'_, S> {
                 }
             }
         }
-        let space_id = self.space_id.to_string();
-        let record = choice.into_record();
-        self.tracking
-            .choose_records(&space_id, &turned_off, &[record])?;
+        self.tracking.choose_records(
+            &self.space_id.to_string(),
+            &turned_off,
+            &[PreferenceRecord { record_id, state }],
+            &[],
+        )?;
 
         Ok(())
     }

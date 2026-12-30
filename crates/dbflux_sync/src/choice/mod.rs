@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use dbflux_storage::{ChangeTracking, EnabledCollection, PreferencesState, SyncCollection};
+use dbflux_storage::{
+    ChangeTracking, EnabledCollection, PreferenceRecord, PreferencesState, SyncCollection,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
@@ -39,6 +41,11 @@ impl Default for Preferences {
 }
 
 impl KindPreference {
+    const OFF: Self = Self {
+        on: false,
+        generation: 0,
+    };
+
     pub(crate) fn has_valid_counter(&self) -> bool {
         (0..=MAX_COUNTER).contains(&self.generation)
     }
@@ -67,6 +74,83 @@ impl Preferences {
     }
 }
 
+/// One choice record: its id, its kinds, what a missing one means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ChoiceRecord {
+    Shared,
+    Own(&'static str),
+}
+
+impl ChoiceRecord {
+    pub(crate) fn for_kind(kind: &'static str) -> Self {
+        if is_shared(kind) {
+            Self::Shared
+        } else {
+            Self::Own(kind)
+        }
+    }
+
+    /// The record a local id names, if this build knows its kind.
+    pub(crate) fn of_local_id(id: &str, kinds: &[&'static str]) -> Option<Self> {
+        if id == PREFERENCES_ID {
+            return Some(Self::Shared);
+        }
+        let kind = kind_of_record_id(id)?;
+        kinds
+            .iter()
+            .copied()
+            .find(|known| *known == kind)
+            .map(Self::Own)
+    }
+
+    pub(crate) fn id(self) -> String {
+        match self {
+            Self::Shared => PREFERENCES_ID.to_string(),
+            Self::Own(kind) => format!("{PREFERENCES_ID}:{kind}"),
+        }
+    }
+
+    pub(crate) fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+
+    /// What this record missing means for its kinds.
+    pub(crate) fn missing(self) -> Body {
+        match self {
+            Self::Shared => Body::Preferences(Preferences::default()),
+            Self::Own(_) => Body::KindChoice(KindPreference::OFF),
+        }
+    }
+
+    pub(crate) fn body(self, choices: &Choices) -> Body {
+        match self {
+            Self::Shared => Body::Preferences(choices.legacy()),
+            Self::Own(kind) => Body::KindChoice(choices.of_kind(kind)),
+        }
+    }
+
+    pub(crate) fn decode(self, format: u32, bytes: &[u8]) -> Result<Body, NotUnderstood> {
+        let body = Body::decode_record(PREFERENCES, &self.id(), format, bytes)?;
+        match (self, &body) {
+            (Self::Shared, Body::Preferences(_)) | (Self::Own(_), Body::KindChoice(_)) => Ok(body),
+            _ => Err(NotUnderstood::Invalid),
+        }
+    }
+}
+
+/// The choice records this build knows, the shared one first.
+pub(crate) fn choice_records(kinds: &[&'static str]) -> Vec<ChoiceRecord> {
+    let mut records = vec![ChoiceRecord::Shared];
+    records.extend(
+        kinds
+            .iter()
+            .copied()
+            .filter(|kind| !is_shared(kind))
+            .map(ChoiceRecord::Own),
+    );
+    records
+}
+
 /// The choice of every kind, from the record it lives in.
 ///
 /// The kinds of the first format share `preferences/sync`; a kind added later
@@ -79,13 +163,6 @@ pub(crate) struct Choices {
 }
 
 impl Choices {
-    pub(crate) fn from_legacy(preferences: Option<Preferences>) -> Self {
-        Self {
-            legacy: preferences,
-            own: BTreeMap::new(),
-        }
-    }
-
     pub(crate) fn legacy(&self) -> Preferences {
         self.legacy.unwrap_or_default()
     }
@@ -114,10 +191,7 @@ impl Choices {
         if kind == SyncCollection::Snippet.name() {
             return self.legacy().snippet;
         }
-        self.own.get(kind).copied().unwrap_or(KindPreference {
-            on: false,
-            generation: 0,
-        })
+        self.own.get(kind).copied().unwrap_or(KindPreference::OFF)
     }
 
     pub(crate) fn set_kind(&mut self, kind: &str, choice: KindPreference) {
@@ -137,6 +211,14 @@ impl Choices {
     pub(crate) fn set_own(&mut self, kind: &str, choice: KindPreference) {
         self.own.insert(kind.to_string(), choice);
     }
+
+    pub(crate) fn apply(&mut self, record: ChoiceRecord, body: &Body) {
+        match (record, body) {
+            (ChoiceRecord::Shared, Body::Preferences(preferences)) => self.set_legacy(*preferences),
+            (ChoiceRecord::Own(kind), Body::KindChoice(choice)) => self.set_own(kind, *choice),
+            _ => {}
+        }
+    }
 }
 
 /// The largest counter the protocol keeps exactly.
@@ -145,15 +227,6 @@ const MAX_COUNTER: i64 = (1 << 53) - 1;
 /// Whether a kind keeps its choice in the shared record `preferences/sync`.
 pub(crate) fn is_shared(kind: &str) -> bool {
     kind == SyncCollection::SavedSqlQuery.name() || kind == SyncCollection::Snippet.name()
-}
-
-/// The local id of the record the choice of `kind` lives in.
-pub(crate) fn record_id_for_kind(kind: &str) -> String {
-    if is_shared(kind) {
-        PREFERENCES_ID.to_string()
-    } else {
-        format!("{PREFERENCES_ID}:{kind}")
-    }
 }
 
 /// The kind whose choice a record holds, `None` for the shared record.
@@ -208,7 +281,10 @@ pub fn kind_steps(
     account: Option<&Preferences>,
     enabled: &[EnabledCollection],
 ) -> Vec<(SyncCollection, KindStep)> {
-    let choices = Choices::from_legacy(account.copied());
+    let mut choices = Choices::default();
+    if let Some(account) = account {
+        choices.set_legacy(*account);
+    }
     let kinds: Vec<&'static str> = SyncCollection::ALL
         .iter()
         .filter(|collection| is_shared(collection.name()))
@@ -246,14 +322,6 @@ pub(crate) fn being_deleted(enabled: &[EnabledCollection], saved: &Choices) -> V
         .collect()
 }
 
-/// Whether a kind with `here` at `generation` is being deleted by this device,
-/// by name, for a kind that exists only in a test.
-#[cfg(test)]
-pub(crate) fn deleting_kind(saved: &Choices, kind: &str, generation: i64) -> bool {
-    let chosen = saved.of_kind(kind);
-    !chosen.on && chosen.generation > generation
-}
-
 /// The kinds this build knows: the collections, and in tests those of a kind
 /// that does not exist yet.
 pub(crate) fn known_kinds(extra: &[&'static str]) -> Vec<&'static str> {
@@ -264,32 +332,36 @@ pub(crate) fn known_kinds(extra: &[&'static str]) -> Vec<&'static str> {
         .collect()
 }
 
+/// The saved states of the choice records this build knows.
+pub(crate) fn saved_records(
+    tracking: &ChangeTracking,
+    kinds: &[&'static str],
+) -> Result<Vec<PreferenceRecord>, dbflux_storage::error::StorageError> {
+    let mut records = Vec::new();
+    for record in choice_records(kinds) {
+        let record_id = record.id();
+        if let Some(state) = tracking.preference(&record_id)? {
+            records.push(PreferenceRecord { record_id, state });
+        }
+    }
+    Ok(records)
+}
+
 /// The choice records saved here, as the engine reads them for the kinds it
 /// knows.
 pub(crate) fn saved_choices(
     tracking: &ChangeTracking,
     kinds: &[&'static str],
 ) -> Result<Choices, dbflux_storage::error::StorageError> {
-    let legacy = tracking
-        .preferences()?
-        .and_then(|state| Preferences::from_saved(&state).ok());
-    let mut choices = Choices::from_legacy(legacy);
-
-    for &kind in kinds.iter().filter(|kind| !is_shared(kind)) {
-        let record_id = record_id_for_kind(kind);
-        let Some(state) = tracking.preference(&record_id)? else {
+    let mut choices = Choices::default();
+    for record in saved_records(tracking, kinds)? {
+        let Some(source) = ChoiceRecord::of_local_id(&record.record_id, kinds) else {
             continue;
         };
-        if let Ok(Body::KindChoice {
-            kind: found,
-            choice,
-        }) = Body::decode_record(PREFERENCES, &record_id, FORMAT, state.body.as_bytes())
-            && found == kind
-        {
-            choices.set_own(kind, choice);
+        if let Ok(body) = source.decode(FORMAT, record.state.body.as_bytes()) {
+            choices.apply(source, &body);
         }
     }
-
     Ok(choices)
 }
 

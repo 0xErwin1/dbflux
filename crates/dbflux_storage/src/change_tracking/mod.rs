@@ -30,6 +30,9 @@ use crate::error::StorageError;
 /// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
 /// so an older one can tell that tracking is not its own.
 const FORMAT: i64 = 3;
+/// Format 2 is kept until a later kind is turned on: the choice of the first
+/// kinds stays in `syn_meta`.
+const FORMAT_2: i64 = 2;
 
 /// How long [`ChangeTracking::erase_free_space`] waits for another connection.
 const ERASE_WAIT: Duration = Duration::from_millis(100);
@@ -40,15 +43,10 @@ CREATE TABLE syn_meta (
     space_id            TEXT    NOT NULL,
     applying_remote     INTEGER NOT NULL DEFAULT 0,
     format              INTEGER NOT NULL,
-    feed_position       INTEGER NOT NULL DEFAULT 0
-);
-
--- One row for each choice record of the account, by its local id.
-CREATE TABLE syn_preferences (
-    record_id TEXT    NOT NULL PRIMARY KEY,
-    version   INTEGER NOT NULL,
-    digest    BLOB    NOT NULL,
-    body      TEXT    NOT NULL
+    feed_position       INTEGER NOT NULL DEFAULT 0,
+    preferences_version INTEGER,
+    preferences_digest  BLOB,
+    preferences_body    TEXT
 );
 
 CREATE TABLE syn_kinds (
@@ -430,7 +428,7 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    if format == FORMAT && outdated_triggers(&read)?.is_empty() {
+    if (format == FORMAT || format == FORMAT_2) && outdated_triggers(&read)?.is_empty() {
         return Ok(());
     }
     drop(read);
@@ -445,8 +443,8 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
 /// leaves no moment in which a write goes unrecorded.
 pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError> {
     match stored_format(conn)? {
-        Some(format) if format < FORMAT => upgrade(conn, format)?,
-        Some(FORMAT) => {}
+        Some(1) => conn.execute_batch(UPGRADE_FROM_1)?,
+        Some(FORMAT | FORMAT_2) => {}
         _ => return Ok(()),
     }
 
@@ -458,21 +456,11 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
     Ok(())
 }
 
-fn upgrade(conn: &Connection, from: i64) -> Result<(), StorageError> {
-    let mut format = from;
-
-    while format < FORMAT {
-        let step = match format {
-            1 => UPGRADE_FROM_1,
-            2 => UPGRADE_FROM_2,
-            _ => {
-                return Err(StorageError::Data(format!(
-                    "change tracking format {format} has no upgrade step"
-                )));
-            }
-        };
-        conn.execute_batch(step)?;
-        format += 1;
+/// Creates the table for choice records of later kinds and moves the shared
+/// one from `syn_meta`. Must be called inside the transaction that needs it.
+pub(crate) fn upgrade_to_3(conn: &Connection) -> Result<(), StorageError> {
+    if stored_format(conn)? == Some(FORMAT_2) {
+        conn.execute_batch(UPGRADE_FROM_2)?;
     }
 
     Ok(())
@@ -519,7 +507,7 @@ fn is_on(conn: &Connection) -> Result<bool, StorageError> {
 pub(crate) fn tracks(conn: &Connection, collection: SyncCollection) -> Result<bool, StorageError> {
     match stored_format(conn)? {
         None => Ok(false),
-        Some(FORMAT) => Ok(enabled_collections(conn)?
+        Some(format) if format == FORMAT || format == FORMAT_2 => Ok(enabled_collections(conn)?
             .iter()
             .any(|enabled| enabled.collection == collection)),
         Some(_) => Ok(true),

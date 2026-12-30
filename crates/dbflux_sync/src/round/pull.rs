@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::{RoundError, Run, again_for_keys, delete::known};
 use crate::body::PREFERENCES;
+use crate::choice::saved_records;
 use crate::plan::{Incoming, Local, Notice, plan_with_kinds};
 
 /// Unread records asked for together: all of them are held in memory.
@@ -189,8 +190,7 @@ impl<S: CopyStore> Run<'_, S> {
             if !apply {
                 as_renamed(&mut snapshot, renamed);
             }
-            let preferences = self.tracking.preferences()?;
-            let preference_records = self.preference_records()?;
+            let preferences = saved_records(self.tracking, &self.choice_kinds)?;
             let space_id = self.space_id.to_string();
             let choice_kinds = self.choice_kinds.clone();
             let mut planned = plan_with_kinds(
@@ -204,8 +204,7 @@ impl<S: CopyStore> Run<'_, S> {
                 &Local {
                     snapshot: &snapshot,
                     enabled: &enabled,
-                    preferences: preferences.as_ref(),
-                    preference_records: &preference_records,
+                    preferences: &preferences,
                     device_name: self.device_name,
                 },
                 &choice_kinds,
