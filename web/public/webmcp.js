@@ -112,7 +112,11 @@
     // registerTool returns a promise. A rejection after our own abort is expected (the script
     // ran again); on any other failure, undo this run's registrations instead of leaving a partial set.
     new Promise((resolve) => {
-      resolve(Promise.all(tools.map((tool) => modelContext.registerTool(tool, { signal: controller.signal }))));
+      resolve(
+        Promise.all(
+          tools.map((tool) => modelContext.registerTool(tool, { signal: controller.signal })),
+        ),
+      );
     }).catch((error) => {
       if (controller.signal.aborted) return;
       controller.abort();
