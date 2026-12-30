@@ -113,7 +113,7 @@ las versiones menores se negocian de forma determinista dentro de esa línea
 mayor. Hasta v1.7 las versiones menores son aditivas; v1.8 es una corrección
 del formato de wire que cambia cómo se codifican algunos payloads existentes, y
 toda forma que se decodificaba antes es idéntica byte a byte (ver **Corrección
-del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo). v1.12 es aditiva: añade variantes a esos dos enums para el contenido de los objetos (ver **Contenido de objetos** más abajo).
+del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo). v1.12 es aditiva: añade variantes a esos dos enums para el contenido de los objetos (ver **Contenido de objetos** más abajo). v1.13 es aditiva: añade una variante de solicitud y una de respuesta para los almacenes de secretos (ver **Almacenes de secretos** más abajo).
 
 Solicitud del cliente:
 
@@ -443,6 +443,38 @@ El contenido son bytes crudos en el socket del driver y base64 donde los mensaje
 
 Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`object content requests require driver RPC protocol 1.12 or newer`). En una sesión así `IpcConnection` devuelve `NotSupported` para el contenido sin enviar ningún frame. `IpcConnection` envía `RangeReads` una vez al abrir la sesión, y lee y escribe él mismo los archivos locales: no se envía ninguna ruta.
 
+### Almacenes de secretos (v1.13+)
+
+`DriverRequestBody::SecretStore` y `DriverResponseBody::SecretStore` llevan las llamadas de `SecretStoreSource`. Cada una es la última variante de su enum, y las llamadas nuevas se añaden al final de los enums internos.
+
+| Solicitud | Respuesta |
+| --- | --- |
+| `OpenInRegion { region }` | `SessionOpened` |
+| `Stores` | `Stores { stores, region }` |
+| `Regions` | `Regions { regions }` |
+| `List { store_id, request }` | `Page { page }` |
+| `Describe { store_id, name }` | `Details { details }` |
+| `Versions { store_id, name }` | `Versions { versions }` |
+| `GetValue { store_id, name, version }` | `Value { version, payload }` |
+| `PutValue { store_id, name, payload, stage }` | `Written { version }` |
+| `Create { store_id, request }` | `Created { created }` |
+| `RollBack { store_id, request }` | `RolledBack { rollback }` |
+| `Delete { store_id, request }` | `Deleted { deletion }` |
+| `Restore { store_id, name }`, `UpdateTags { store_id, update }` | `Done` |
+| `RotateNow { store_id, name }` | `RotationStarted { start }` |
+| `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
+| `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
+
+Las operaciones despachadas al almacén informan de sus fracasos con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén. En un canal de máquina enlazada, una operación despachada cuyo túnel muere durante la solicitud, abrir una sesión en una región y los rechazos de política de la máquina pueden responder en cambio con errores externos del operador, como `connect_failed`, `invalid_request` o `read_only`.
+
+**Valores.** Un valor viaja solo en la respuesta de `GetValue` y en `PutValue` y `Create`, como `Text` (una cadena simple) o `Binary` (bytes sin codificar en el socket del driver, base64 donde los mensajes son JSON). Ambos lados lo guardan en tipos que `Debug` oculta y que se borran al liberarse. Una solicitud o respuesta lleva como máximo 1 MiB de valor. De los errores se eliminan los payloads, las descripciones y los valores de las etiquetas, no todo lo que envió la solicitud.
+
+**Límites.** Un listado contiene como máximo 10.000 entradas y subrutas, una lista de versiones 10.000 versiones y una de regiones 1.000; por encima de eso falla en lugar de recortarse.
+
+**Región.** Un cliente de un servidor que guarda el perfil envía `OpenInRegion` en lugar de `OpenSession`. El servidor mueve la copia de la sesión del perfil a esa región y conserva todo lo demás; el perfil guardado no cambia. La región debe ser un nombre de región que empiece con una letra minúscula y siga en la partición del perfil guardado (letras minúsculas, dígitos y guiones, 32 como máximo). Un host de driver externo no la atiende.
+
+Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). En una sesión así `IpcConnection` retira `SECRET_STORE` y `REGION_SWITCH` y no envía nada. `IpcConnection` envía `Stores` una vez al abrir la sesión si la sesión negoció el protocolo RPC de driver 1.13 o posterior y el driver declara `SECRET_STORE`; si no, no envía ninguno.
+
 ## Contrato RPC de auth-provider
 
 La familia activa de la API auth-provider RPC es `auth_provider_rpc` en `1.3`.
@@ -578,6 +610,7 @@ de nuevo los campos obligatorios del lado del servidor.
 | `ListDatabases` → `Databases`    | listado de bases de datos                       |
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | secciones raíz de la barra lateral |
 | `ObjectStore` → `ObjectStore` (v1.11+) | almacenamiento de objetos |
+| `SecretStore` → `SecretStore` (v1.13+) | almacenes de secretos |
 
 El protocolo también soporta operaciones de browse, CRUD, key-value y generación
 de código. Ver `crates/dbflux_ipc/src/driver_protocol.rs` para el conjunto

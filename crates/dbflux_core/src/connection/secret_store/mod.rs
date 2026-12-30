@@ -20,6 +20,7 @@
 use bitflags::bitflags;
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde::{Deserialize, Serialize};
 
 use crate::DbError;
 
@@ -87,11 +88,23 @@ bitflags! {
     }
 }
 
+impl Serialize for SecretStoreCapabilities {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(self.bits())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretStoreCapabilities {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        u32::deserialize(deserializer).map(Self::from_bits_truncate)
+    }
+}
+
 /// The value types and tiers a store accepts when it creates a secret, in the
 /// store's own names, so a create dialog renders them without knowing which
 /// store it talks to. The store still checks the request: this is what it
 /// offers, not what it enforces.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretCreateChoices {
     value_types: Vec<String>,
     default_value_type: String,
@@ -178,7 +191,7 @@ impl SecretCreateChoices {
 }
 
 /// One store a connection exposes, such as "Secrets Manager".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretStoreDescriptor {
     /// Stable identifier, unique within the connection. Used in sidebar node
     /// ids and document dedup keys.
@@ -258,7 +271,7 @@ impl SecretStoreDescriptor {
 }
 
 /// One page request against `SecretStoreSource::list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretListRequest {
     /// Hierarchical stores only: the path whose direct children are listed,
     /// ending in `/` (for example `/app/prod/`). `None` lists the root.
@@ -281,7 +294,7 @@ pub struct SecretListRequest {
 }
 
 /// One page of a listing. It holds metadata only, never a value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretListPage {
     pub entries: Vec<SecretSummary>,
 
@@ -295,7 +308,7 @@ pub struct SecretListPage {
 }
 
 /// Listing row for one secret.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretSummary {
     /// Full name, including any path.
     pub name: String,
@@ -347,7 +360,7 @@ impl SecretSummary {
 }
 
 /// Rotation configuration and state of one secret.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRotation {
     pub enabled: bool,
 
@@ -367,7 +380,7 @@ pub struct SecretRotation {
 }
 
 /// One `key = value` tag.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretTag {
     pub key: String,
     pub value: String,
@@ -384,7 +397,7 @@ impl SecretTag {
 
 /// Everything `SecretStoreSource::describe` reports about one secret, without its
 /// value.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretDetails {
     pub summary: SecretSummary,
 
@@ -426,7 +439,7 @@ pub struct SecretDetails {
 /// It has no value field and no payload type: a history row cannot hold a
 /// secret, so rendering or logging one can never leak it. A value is read
 /// only through `SecretStoreSource::get_value` with `id`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretVersionInfo {
     /// The selector `SecretStoreSource::get_value` accepts for this version:
     /// a version id in Secrets Manager, a version number in Parameter Store.
@@ -466,7 +479,7 @@ pub enum SecretPayload {
 /// value), and a store that versions by number has no staging labels and
 /// refuses a `Pending` write before any call, keeping the current value
 /// (Parameter Store).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SecretVersionStage {
     /// The new version becomes the current one.
     Current,

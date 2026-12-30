@@ -195,3 +195,87 @@ fn a_zeroizing_buffer_keeps_its_bytes_across_growth() {
     expected.push(b'\n');
     assert_eq!(buffer.as_slice(), expected.as_slice());
 }
+
+/// A reader that answers Interrupted once mid-frame.
+struct InterruptedRead {
+    data: Vec<u8>,
+    position: usize,
+    interrupted: bool,
+}
+
+impl tokio::io::AsyncRead for InterruptedRead {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.position > 0 && !this.interrupted {
+            this.interrupted = true;
+            return std::task::Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "a signal",
+            )));
+        }
+        let left = this.data.len().saturating_sub(this.position);
+        let take = left.min(buf.remaining()).min(5);
+        if let Some(slice) = this.data.get(this.position..this.position + take) {
+            buf.put_slice(slice);
+            this.position += take;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_read_in_a_frame_is_tried_again() {
+    let mut reader = FrameReader::new(InterruptedRead {
+        data: b"{\"id\":7}\n".to_vec(),
+        position: 0,
+        interrupted: false,
+    });
+
+    let frame = reader
+        .read_frame()
+        .await
+        .expect("a signal does not end the link")
+        .expect("open");
+    assert_eq!(frame.as_slice(), b"{\"id\":7}");
+}
+
+#[tokio::test]
+async fn compacting_moves_the_tail_out_of_the_old_allocation() {
+    let (client, daemon) = duplex(65_536);
+    let (client_read, mut client_write) = tokio::io::split(client);
+    drop(client_read);
+    let (daemon_read, _daemon_write) = tokio::io::split(daemon);
+    let mut reader = FrameReader::with_cap(daemon_read, 1_000_000);
+    let sentinel = b"SENTINEL-OLD-REMAINDER";
+    let long_frame = vec![b'a'; 9_000];
+    let mut written = long_frame.clone();
+    written.push(b'\n');
+    written.extend_from_slice(sentinel);
+    client_write
+        .write_all(&written)
+        .await
+        .expect("write a large frame");
+
+    let frame = reader.read_frame().await.expect("read").expect("open");
+    assert_eq!(frame.as_slice(), long_frame.as_slice());
+    let old_capacity = reader.buffered_capacity();
+    assert!(old_capacity >= 16_384, "the buffer grew: {old_capacity}");
+
+    reader.compact_now_for_test();
+
+    assert!(
+        reader.buffered_capacity() < old_capacity,
+        "the compacted buffer is a new allocation: {} vs {old_capacity}",
+        reader.buffered_capacity()
+    );
+    client_write
+        .write_all(b"\n")
+        .await
+        .expect("finish the tail frame");
+    let next = reader.read_frame().await.expect("read").expect("open");
+    assert_eq!(next.as_slice(), sentinel);
+}

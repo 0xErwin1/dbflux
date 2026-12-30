@@ -717,7 +717,7 @@ async fn the_tunnel_speaks_the_highest_protocol_both_sides_know() {
         }})
     };
 
-    for (offered, selected) in [(9, 9), (10, 10), (11, 11), (12, 12), (40, 12)] {
+    for (offered, selected) in [(9, 9), (10, 10), (11, 11), (12, 12), (13, 13), (40, 13)] {
         let answer = send(&mut peer, &session, hello(offered)).await;
         assert_eq!(
             answer["body"]["Hello"]["selected_version"]["minor"], selected,

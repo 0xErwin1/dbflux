@@ -1,6 +1,9 @@
 use std::sync::{Arc, OnceLock};
 
 use dbflux_core::ObjectStoreConnection;
+use dbflux_core::{DbDriver, SecretStoreSource};
+
+use crate::secret_store::IpcSecretStore;
 use dbflux_core::{
     CodeGenCapabilities, CodeGeneratorInfo, CollectionBrowseRequest, CollectionCountRequest,
     Connection, CrudResult, CustomTypeInfo, DatabaseInfo, DbError, DbKind, DbSchemaInfo,
@@ -20,6 +23,7 @@ use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, protocol_carries_cell_expressions,
     protocol_carries_object_content, protocol_carries_object_store,
     protocol_carries_request_row_limit, protocol_carries_root_sections,
+    protocol_carries_secret_store,
 };
 use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_ipc::{DRIVER_RPC_VERSION, ProtocolVersion};
@@ -29,11 +33,11 @@ use uuid::Uuid;
 
 /// IPC-proxied connection that delegates all operations to a remote driver-host.
 pub struct IpcConnection {
-    client: Arc<RpcClient>,
-    session_id: Uuid,
+    pub(crate) client: Arc<RpcClient>,
+    pub(crate) session_id: Uuid,
     kind: DbKind,
-    metadata: DriverMetadata,
-    capabilities: DriverCapabilities,
+    pub(crate) metadata: DriverMetadata,
+    pub(crate) capabilities: DriverCapabilities,
     schema_loading_strategy: SchemaLoadingStrategy,
     schema_features: SchemaFeatures,
     code_gen_capabilities: CodeGenCapabilities,
@@ -46,6 +50,12 @@ pub struct IpcConnection {
     /// carries the v1.11 object requests.
     exposes_object_store: bool,
     pub(crate) range_reads: bool,
+    /// Whether the remote driver declares secret stores on a session that
+    /// carries the v1.13 requests.
+    pub(crate) exposes_secret_stores: bool,
+    pub(crate) secret_stores: Vec<IpcSecretStore>,
+    pub(crate) region: Option<String>,
+    reopening_driver: Option<Arc<dyn DbDriver>>,
     /// The remote declaration, fetched on first use. A driver declares its
     /// sections once per connection, and the sidebar reads them on every
     /// rebuild, so a round trip per read would block it on the socket.
@@ -109,8 +119,17 @@ impl IpcConnection {
         let exposes_object_store = protocol_carries_object_store(client.selected_version())
             && metadata.supports(DriverCapabilities::OBJECT_STORAGE);
 
+        let carries_secret_stores = protocol_carries_secret_store(client.selected_version());
+        let exposes_secret_stores =
+            carries_secret_stores && metadata.supports(DriverCapabilities::SECRET_STORE);
+
         let mut metadata = without_uncertifiable_enforcement(metadata);
         let mut capabilities = without_request_row_limit(capabilities);
+        if !carries_secret_stores {
+            let unserved = DriverCapabilities::SECRET_STORE | DriverCapabilities::REGION_SWITCH;
+            metadata.capabilities.remove(unserved);
+            capabilities.remove(unserved);
+        }
         if !exposes_root_sections {
             metadata
                 .capabilities
@@ -143,10 +162,21 @@ impl IpcConnection {
             exposes_root_sections,
             exposes_object_store,
             range_reads: false,
+            exposes_secret_stores,
+            secret_stores: Vec::new(),
+            region: None,
+            reopening_driver: None,
             root_sections: OnceLock::new(),
             sql_services: SqlServices::default(),
             snapshot_authority: dbflux_core::SchemaSnapshotAuthority::Unknown,
         }
+    }
+
+    /// The driver that opens this connection's profile again, for a region
+    /// switch of a profile no registered driver serves.
+    pub fn with_reopening_driver(mut self, driver: Arc<dyn DbDriver>) -> Self {
+        self.reopening_driver = Some(driver);
+        self
     }
 
     /// Declares what `schema()` of the remote driver describes, for a host
@@ -483,6 +513,31 @@ impl Connection for IpcConnection {
         self.client
             .delete_document(self.session_id, delete.clone())
             .map_err(DbError::from)
+    }
+
+    fn secret_stores(&self) -> Vec<&dyn SecretStoreSource> {
+        self.secret_stores
+            .iter()
+            .map(|store| store as &dyn SecretStoreSource)
+            .collect()
+    }
+
+    fn current_region(&self) -> Option<String> {
+        self.region.clone()
+    }
+
+    fn available_regions(&self) -> Result<Vec<String>, DbError> {
+        // Without a region there is nothing to list, as the default says.
+        if self.region.is_none() {
+            return Err(DbError::NotSupported(
+                "region listing not supported".to_string(),
+            ));
+        }
+        self.remote_regions()
+    }
+
+    fn reopening_driver(&self) -> Option<Arc<dyn DbDriver>> {
+        self.reopening_driver.clone()
     }
 
     fn object_store_api(&self) -> Option<&dyn ObjectStoreConnection> {

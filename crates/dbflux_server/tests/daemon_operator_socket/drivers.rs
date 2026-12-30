@@ -875,3 +875,157 @@ fn a_daemon_stores_and_reads_the_content_of_an_s3_object_in_chunks() {
     let puts = seen.iter().filter(|head| head.starts_with("PUT ")).count();
     assert_eq!(puts, 1, "one upload of the whole object");
 }
+
+/// What the Secrets Manager fake answers to one request, by its target.
+fn secrets_manager_answer(request: &str) -> &'static str {
+    let target = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-amz-target")
+                .then(|| value.trim())
+        })
+        .unwrap_or_default();
+    match target {
+        "secretsmanager.ListSecrets" => r#"{"SecretList":[{"Name":"app/db"}]}"#,
+        "secretsmanager.GetSecretValue" => {
+            r#"{"Name":"app/db","VersionId":"v1-0000-0000-0000-000000000000","SecretString":"fake-stored-value"}"#
+        }
+        _ => "{}",
+    }
+}
+
+/// A JSON endpoint on this machine that records each request's headers.
+fn secrets_manager_endpoint() -> Endpoint {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind the fake endpoint");
+    let port = listener.local_addr().expect("its address").port();
+    let (sender, requests) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _bounded = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head = loop {
+                let Ok(read) = stream.read(&mut chunk) else {
+                    break None;
+                };
+                request.extend_from_slice(&chunk[..read]);
+                if let Some(end) = request.windows(4).position(|end| end == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+                if read == 0 {
+                    break None;
+                }
+            };
+            let Some(head) = head else { continue };
+            let text = String::from_utf8_lossy(&request[..head]).into_owned();
+            let length = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while request.len() < head + length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&chunk[..read]),
+                }
+            }
+            let body = secrets_manager_answer(&text);
+            if sender.send(text).is_err() {
+                return;
+            }
+            let _answered = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.1\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Endpoint { port, requests }
+}
+
+#[test]
+fn a_daemon_serves_an_aws_secrets_connection_in_the_region_asked_for() {
+    let scratch = tempfile::tempdir().expect("the store's directory");
+    let (_daemon, mut client) = start("relaxed", scratch.path());
+    let endpoint = secrets_manager_endpoint();
+    let id = copy_profile(
+        &mut client,
+        "aws_secrets",
+        &profile("aws_secrets", "http", "127.0.0.1", endpoint.port),
+    );
+
+    for (region, asked) in [("eu-west-1", true), ("us-east-1", false)] {
+        let session = client.open_session(&id);
+        let mut ask = |request: Value| {
+            let (answer, raw) = client.request(json!({
+                "op": "driver_request",
+                "session_id": session,
+                "body": {"SecretStore": request},
+            }));
+            assert_eq!(answer["type"], "driver_response", "{raw}");
+            answer["body"].clone()
+        };
+        if asked {
+            let opened = ask(json!({"OpenInRegion": {"region": region}}));
+            assert!(opened["SessionOpened"].is_object(), "{opened}");
+        }
+
+        let stores = ask(json!("Stores"));
+        let page = ask(json!({"List": {
+            "store_id": "secrets-manager", "request": {"recursive": false},
+        }}));
+        let value = ask(json!({"GetValue": {
+            "store_id": "secrets-manager", "name": "app/db", "version": null,
+        }}));
+
+        assert_eq!(
+            stores["SecretStore"]["Stores"]["region"], region,
+            "{stores}"
+        );
+        assert_eq!(
+            page["SecretStore"]["Page"]["page"]["entries"][0]["name"], "app/db",
+            "{page}"
+        );
+        assert_eq!(
+            value["SecretStore"]["Value"]["payload"]["Text"], "fake-stored-value",
+            "{value}"
+        );
+        // The endpoint and the key stay the stored profile's; only the region
+        // of the signature moves.
+        let seen: Vec<String> = endpoint.requests.try_iter().collect();
+        let scope = format!("/{region}/secretsmanager/aws4_request");
+        for target in [
+            "secretsmanager.ListSecrets",
+            "secretsmanager.GetSecretValue",
+        ] {
+            let request = seen
+                .iter()
+                .find(|head| {
+                    head.to_ascii_lowercase()
+                        .contains(&format!("x-amz-target: {}", target.to_ascii_lowercase()))
+                })
+                .unwrap_or_else(|| panic!("{target} reached the endpoint: {seen:?}"));
+            let authorization = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                })
+                .unwrap_or_default();
+            let key = format!("Credential={ACCESS_KEY}/");
+            assert!(
+                authorization.starts_with("AWS4-HMAC-SHA256")
+                    && authorization.contains(&key)
+                    && authorization.contains(&scope),
+                "{target} is signed with the key and region: {request}"
+            );
+        }
+    }
+}

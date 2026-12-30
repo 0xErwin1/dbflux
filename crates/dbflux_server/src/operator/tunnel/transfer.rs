@@ -100,9 +100,8 @@ impl OperatorServer {
                 failure.notice,
                 failure.recorded,
             ),
-            Err(error) => {
-                let failure = ChannelError::new(error_code::INTERNAL, error.to_string());
-                return (Err(failure), None, false);
+            Err(_) => {
+                return (Err(super::blocking_call_error()), None, false);
             }
         };
         (Ok(Answer { body, page: None }), notice, recorded)

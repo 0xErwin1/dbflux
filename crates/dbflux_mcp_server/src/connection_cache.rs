@@ -462,7 +462,7 @@ impl ConnectionCache {
 #[cfg(test)]
 mod tests {
     use super::{CachedConnection, ConnectionCache};
-    use dbflux_core::{ConnectionProfile, DbConfig, DbDriver, DbKind};
+    use dbflux_core::{Connection, ConnectionProfile, DbConfig, DbDriver, DbKind};
     use dbflux_test_support::FakeDriver;
     use std::sync::Arc;
 
@@ -566,5 +566,28 @@ mod tests {
         assert_eq!(drained.len(), 2);
         assert!(cache.get(&id).is_none());
         assert!(cache.get(&format!("{id}:analytics")).is_none());
+    }
+    #[test]
+    fn a_cached_connection_exposes_no_secret_stores() {
+        let driver = FakeDriver::new(DbKind::AwsSecrets);
+        let profile = ConnectionProfile::new(
+            "vault",
+            DbConfig::AwsSecrets {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: None,
+                endpoint: None,
+            },
+        );
+
+        let connection = driver.connect(&profile).expect("fake driver connects");
+        assert!(
+            !connection.secret_stores().is_empty(),
+            "the inner connection has stores to hide"
+        );
+        let cached = CachedConnection::new(Arc::from(connection), None);
+
+        assert!(cached.secret_stores().is_empty());
+        assert!(!cached.connection().secret_stores().is_empty());
     }
 }

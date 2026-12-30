@@ -31,14 +31,20 @@ computer.
   only the first page, which machine they came from) is noted on the result's
   `metadata_extra` for its footer.
 - Cancel and close of the session; a test connection reaches the database.
+- From protocol 1.11: the buckets and objects of an S3 connection; from 1.12
+  their content too; from 1.13 the secret stores of an AWS Secrets Manager
+  connection and the region switch. They use the same windows and calls as a
+  local connection of the same driver.
 - Server refusals and link failures keep the machine's wording, sanitized
   before they reach a toast or a dialog.
 
 ## Limitations
 
-- Dashboards, instance metrics and inspectors, metric catalogs, region
-  switching, bulk import and secret-store operations have no request in the
-  driver protocol, so a remote connection does not advertise them.
+- Dashboards, instance metrics and inspectors, metric catalogs and bulk import
+  have no request in the driver protocol, so a remote connection does not
+  advertise them. S3 buckets and objects need a machine that speaks protocol
+  1.11 or newer and their content 1.12; region switching and secret stores need
+  1.13. An older machine offers none of these.
 - A statement timeout and database-enforced read-only execution requested by
   the caller are refused, as for external drivers: the machine applies the
   profile's own rules instead.

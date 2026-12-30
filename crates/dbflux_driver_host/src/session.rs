@@ -7,7 +7,7 @@ use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, QueryResultDto, QueryResultSetsDto,
     protocol_carries_object_content, protocol_carries_object_store,
     protocol_carries_request_row_limit, protocol_carries_result_sets,
-    protocol_carries_root_sections,
+    protocol_carries_root_sections, protocol_carries_secret_store,
 };
 use dbflux_ipc::{ConnectionCallOptions, ObjectTransfers, call_connection};
 use uuid::Uuid;
@@ -116,6 +116,11 @@ pub(crate) fn dispatch(
 ) -> DriverResponseBody {
     let reports_truncation = protocol_carries_request_row_limit(negotiated_version);
     let carries_result_sets = protocol_carries_result_sets(negotiated_version);
+    // An older session never sends these requests, so one arriving on it is
+    // refused before the driver is reached.
+    if let Some(needed) = unnegotiated(negotiated_version, &body) {
+        return rpc_error(DriverRpcErrorCode::VersionMismatch, needed);
+    }
     match body {
         DriverRequestBody::Execute { request } => {
             let req = request.into();
@@ -184,26 +189,6 @@ pub(crate) fn dispatch(
             Err(e) => db_error_to_response(e),
         },
 
-        // An older session never sends the root section requests, so one
-        // arriving on it is refused before the driver is reached.
-        DriverRequestBody::RootSections
-        | DriverRequestBody::RootSectionItems { .. }
-        | DriverRequestBody::ExecuteRootSectionAction { .. }
-            if !protocol_carries_root_sections(negotiated_version) =>
-        {
-            rpc_error(
-                DriverRpcErrorCode::VersionMismatch,
-                "root section requests require driver RPC protocol 1.9 or newer",
-            )
-        }
-
-        DriverRequestBody::ObjectStore(_) if !protocol_carries_object_store(negotiated_version) => {
-            rpc_error(
-                DriverRpcErrorCode::VersionMismatch,
-                "object storage requests require driver RPC protocol 1.11 or newer",
-            )
-        }
-
         // Hello/OpenSession/CloseSession are handled by the main loop, not here.
         DriverRequestBody::Hello(_)
         | DriverRequestBody::OpenSession { .. }
@@ -223,6 +208,26 @@ pub(crate) fn dispatch(
                 error_response: db_error_to_response,
             },
         ),
+    }
+}
+
+/// What a request needs that the session did not negotiate.
+fn unnegotiated(version: ProtocolVersion, body: &DriverRequestBody) -> Option<&'static str> {
+    match body {
+        DriverRequestBody::RootSections
+        | DriverRequestBody::RootSectionItems { .. }
+        | DriverRequestBody::ExecuteRootSectionAction { .. }
+            if !protocol_carries_root_sections(version) =>
+        {
+            Some("root section requests require driver RPC protocol 1.9 or newer")
+        }
+        DriverRequestBody::ObjectStore(_) if !protocol_carries_object_store(version) => {
+            Some("object storage requests require driver RPC protocol 1.11 or newer")
+        }
+        DriverRequestBody::SecretStore(_) if !protocol_carries_secret_store(version) => {
+            Some("secret store requests require driver RPC protocol 1.13 or newer")
+        }
+        _ => None,
     }
 }
 

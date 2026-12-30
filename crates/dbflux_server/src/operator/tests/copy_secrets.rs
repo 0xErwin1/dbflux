@@ -58,7 +58,7 @@ fn with_inline_key_tunnel() -> ConnectionProfile {
     profile
 }
 
-static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(super) static RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct CapturingLogger;
 
@@ -79,7 +79,7 @@ impl log::Log for CapturingLogger {
 static LOGGER: CapturingLogger = CapturingLogger;
 static INSTALL: Once = Once::new();
 
-fn capture_logs() {
+pub(super) fn capture_logs() {
     INSTALL.call_once(|| {
         log::set_logger(&LOGGER).expect("no other test installs a logger");
         log::set_max_level(log::LevelFilter::Trace);

@@ -116,7 +116,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             self.compact_for_next_chunk();
 
             let mut chunk = [0u8; READ_CHUNK];
-            let read = self.inner.read(&mut chunk).await?;
+            let read = loop {
+                match self.inner.read(&mut chunk).await {
+                    Ok(read) => break read,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            };
             if read == 0 {
                 return if unread == 0 {
                     Ok(None)
@@ -134,6 +140,16 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn compact_now_for_test(&mut self) {
+        self.compact_for_next_chunk();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_capacity(&self) -> usize {
+        self.pending.capacity()
+    }
+
     /// Drops the consumed prefix once the tail cannot take another chunk, so
     /// the unread suffix is copied rarely instead of per served frame. The
     /// prefix was already zeroized when its frame was served.
@@ -145,7 +161,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         if !needs_room {
             return;
         }
-        self.pending.drain(..self.cursor);
+        let tail = self.pending.get(self.cursor..).unwrap_or_default();
+        let mut compacted = Zeroizing::new(Vec::with_capacity(
+            tail.len().next_power_of_two().max(READ_CHUNK),
+        ));
+        compacted.extend_from_slice(tail);
+        self.pending.zeroize();
+        self.pending = compacted;
         self.scanned = self.scanned.saturating_sub(self.cursor);
         self.cursor = 0;
     }

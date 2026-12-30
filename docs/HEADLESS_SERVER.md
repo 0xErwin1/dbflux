@@ -1650,7 +1650,8 @@ types (`DriverRequestBody` and `DriverResponseBody`, the types an external drive
 host speaks): statements, schema, browsing and counting tables and collections,
 explain and describe, row and document edits, key-value operations, code
 generation, the root sections of object stores with their item actions, and the
-buckets and objects of object stores (§ Buckets and objects). It is
+buckets and objects of object stores (§ Buckets and objects), and the stores of an
+AWS Secrets Manager connection (§ Secret stores of a connection). It is
 advertised as `driver_tunnel`, and a connection uses it only when its client
 declared the capability in its `hello`; a client that did not declare it gets
 `not_supported` and sees nothing else change. Everything that existed before is
@@ -1818,6 +1819,85 @@ The other changes hold their keys the same way until the store has answered. Whi
 copy, a deletion, a folder deletion or a new folder is under way, a save of a key it
 touches is refused, and so is another change that writes one of them. Deletions do not
 refuse each other, and neither do two copies of one source.
+
+#### Secret stores of a connection
+
+An AWS Secrets Manager connection of a linked machine opens in the same window as a
+local one, with its Secrets Manager and Parameter Store stores and its region picker.
+`SecretStore` carries the calls (see `docs/DRIVER_RPC_PROTOCOL.md`, § Secret stores).
+They run with the server's credentials, and both the server and the desktop need this
+version.
+
+| `SecretStore` request | Class | Audit row on the server |
+|---|---|---|
+| `Stores`, `Regions` | Metadata | none |
+| `List`, `Describe`, `Versions` | Read | `operator_driver_request` with the store and name |
+| `GetValue` | Read | `secret_value_retrieved`, or `secret_value_retrieve_failed`, with the version |
+| `PutValue`, `Create` | Write | `secret_value_written`, `secret_created` |
+| `RollBack`, `Restore`, `RotateNow`, `UpdateRotation`, `UpdateTags`, `UpdateDescription` | Write | the desktop's action of the same operation |
+| `Delete` with a recovery window | Destructive | `secret_delete_scheduled` |
+| `Delete` without recovery | AdminDestructive | `secret_deleted` |
+
+The rows of a value read and of a write are in the `secret_store` category, as on the
+desktop, and name the operator, the profile, the store, the name and the version.
+No row holds a value, a description, a tag value, or any text of a store, a driver or
+a panic.
+
+- A refusal recorded by the machine keeps its own words. A blank name is recorded as
+  `(blank name)`.
+- A failure the store answered is recorded with the generic fixed text.
+- A change that failed after reaching the store is `*_failed`, with the fixed text `the
+  request failed after it reached the store; the change may have been made`. A panic
+  or internal error there answers the desktop with that same fixed text as a
+  connection failure, never a panic's words.
+- A panic or internal error in a read after reaching the store answers the fixed text
+  `the store request failed after it reached the store`.
+- These guarantees cover replies, captured log records and audit rows. The default
+  Rust panic hook still writes a panic's payload to stderr, as for a local connection.
+- A dead hop, a required sign-in, a locked store or a challenge keeps its own error
+  code and words, for reads and changes.
+- A failed `GetValue` answers the desktop with the store's own message, detail, hint,
+  code and retriable flag, as a local connection shows it; its audit row keeps only
+  the generic text.
+
+The desktop's own write seam records its row on this computer as well. A change that
+needs no typed confirmation leaves one row on the machine: the change's own action
+(`secret_value_written`, `secret_deleted`, and so on), or its `*_refused` or
+`*_failed` action.
+
+A change under an environment rule that asks for a typed confirmation leaves two
+rows on the machine: the challenge first, as the operation's `*_refused` action with
+outcome `failure`, error `confirmation_required` and confirmation `challenge_issued`,
+and then, once confirmed and run, the change's own row. If the confirmation is
+declined or never sent, only the first row remains.
+
+A read-only profile reads values, as on the desktop, and refuses every change. The
+environment rules and typed confirmation apply as to any other change; a
+confirmation is bound to the exact request, so one asked for a name runs nothing
+else. The server also holds a write to the store's own rules before calling it:
+what the store supports, the recovery window, and the exact name for a deletion
+without recovery.
+
+**Values.** A value crosses only in `GetValue`'s answer, which the window asks for
+when you retrieve a value, and in `PutValue` and `Create`, when you save one. No
+listing, description, version list, confirmation or log line carries it. The
+server keeps none: the value, the base64 buffer made to encode it and the server's
+operator and driver-socket frame buffers are wiped once the answer is written, and
+each frame buffer wipes every allocation it releases when it grows. Memory the JSON
+decoder holds, the machine link client's read buffer and the SSH pipes the link
+travels through are not wiped. An error the store words itself reaches the desktop
+as on a local connection, while the audit row keeps only the generic fixed text.
+
+**Agents.** These requests exist only on the operator socket, which takes operator
+accounts. No MCP tool, agent session, approval or script of the server can reach
+them.
+
+**Region.** Switching the region opens another session with `OpenInRegion`. The
+server moves the session's copy of the profile to that region and keeps its
+endpoint, auth profile, access key and egress rules; the request carries nothing but
+a region name, and the saved profile does not change. The region starts with a
+lowercase letter and stays in the saved profile's partition. The regions offered
+are the ones the server's credentials can list.
 
 ### Granular schema calls
 

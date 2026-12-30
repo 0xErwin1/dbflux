@@ -330,6 +330,30 @@ impl RpcClient {
         }
     }
 
+    /// [`Self::open_session`] for a server that holds the profile, asking for
+    /// its connection in `region`.
+    pub fn open_session_in_region(&self, region: &str) -> Result<DriverResponseBody, RpcError> {
+        if !dbflux_ipc::protocol_carries_secret_store(self.selected_version()) {
+            return Err(RpcError::UnsupportedMethod(
+                "the server cannot open a connection in another region".to_string(),
+            ));
+        }
+        let body = self.call(
+            None,
+            DriverRequestBody::SecretStore(dbflux_ipc::SecretStoreRequest::OpenInRegion {
+                region: region.to_string(),
+            }),
+        )?;
+
+        match &body {
+            DriverResponseBody::SessionOpened { .. } => Ok(body),
+            DriverResponseBody::Error(e) => Err(RpcError::Driver(e.message.clone())),
+            _ => Err(RpcError::Protocol(
+                "Unexpected response to OpenInRegion".into(),
+            )),
+        }
+    }
+
     pub fn close_session(&self, session_id: Uuid) -> Result<(), RpcError> {
         self.expect_variant(
             Some(session_id),

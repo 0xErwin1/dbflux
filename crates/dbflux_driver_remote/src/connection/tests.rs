@@ -576,3 +576,347 @@ fn a_rate_limited_step_of_a_transfer_is_sent_again() {
     assert!(listed.is_err());
     assert_eq!(machine.tunnelled().len(), asked_before + 1);
 }
+
+fn secret_machine() -> std::sync::Arc<FakeMachine> {
+    use dbflux_core::{SecretStoreCapabilities, SecretStoreDescriptor};
+    use dbflux_ipc::daemon_socket::ConfirmationChallenge;
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+    use dbflux_ipc::secret_store::{SecretStoreRequest, SecretStoreResponse};
+
+    let mut declared = metadata();
+    declared.category = dbflux_core::DatabaseCategory::SecretStore;
+    declared.capabilities = DriverCapabilities::SECRET_STORE | DriverCapabilities::REGION_SWITCH;
+    let session = move |declared: &dbflux_core::DriverMetadata| DriverResponseBody::SessionOpened {
+        session_id: uuid::Uuid::from_u128(7),
+        kind: dbflux_core::DbKind::AwsSecrets,
+        metadata: declared.clone(),
+        schema_loading_strategy: dbflux_core::SchemaLoadingStrategy::SingleDatabase,
+        schema_features: dbflux_core::SchemaFeatures::empty(),
+        code_gen_capabilities: dbflux_core::CodeGenCapabilities::empty(),
+    };
+    let reported = declared.clone();
+    FakeMachine::describing(
+        declared,
+        dbflux_core::SchemaLoadingStrategy::SingleDatabase,
+        move |body, confirmation| {
+            let DriverRequestBody::SecretStore(request) = body else {
+                panic!("unexpected {body:?}");
+            };
+            let answer = match request {
+                SecretStoreRequest::OpenInRegion { .. } => {
+                    return driver_response(session(&reported), None);
+                }
+                SecretStoreRequest::Stores => SecretStoreResponse::Stores {
+                    stores: vec![SecretStoreDescriptor::new(
+                        "flat",
+                        "Flat",
+                        SecretStoreCapabilities::WRITE,
+                    )],
+                    region: Some("eu-west-1".to_string()),
+                },
+                SecretStoreRequest::PutValue { .. } if confirmation.is_none() => {
+                    return dbflux_ipc::daemon_socket::OperatorReply::Error {
+                        code: dbflux_ipc::daemon_socket::error_code::CONFIRMATION_REQUIRED
+                            .to_string(),
+                        message: "type the name".to_string(),
+                        file_kind: None,
+                        confirmation: Some(ConfirmationChallenge {
+                            token: "t".to_string(),
+                            phrase: "orders".to_string(),
+                            reasons: vec!["environment_confirm_typed".to_string()],
+                            expires_in_ms: 60_000,
+                        }),
+                    };
+                }
+                SecretStoreRequest::PutValue { .. } => SecretStoreResponse::Written {
+                    version: Some("v2".to_string()),
+                },
+                other => panic!("unexpected {other:?}"),
+            };
+            driver_response(DriverResponseBody::SecretStore(answer), None)
+        },
+    )
+}
+
+#[derive(Default)]
+struct Asked(std::sync::Mutex<Vec<String>>);
+
+impl crate::confirm::ConfirmationPrompter for Asked {
+    fn confirm(&self, request: crate::confirm::ConfirmationRequest) -> Option<String> {
+        self.0.lock().expect("asked").push(request.operation);
+        Some(request.phrase)
+    }
+}
+
+/// Whether the machine is asked to close a session, which happens off the
+/// calling thread.
+fn closes_a_session(machine: &FakeMachine) -> bool {
+    for _ in 0..200 {
+        let closed = machine.operations().iter().any(|op| {
+            matches!(
+                op,
+                dbflux_ipc::daemon_socket::OperatorOp::CloseSession { .. }
+            )
+        });
+        if closed {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// The switch the window makes: the driver rewrites the profile's config and
+/// connects it.
+#[test]
+fn a_region_switch_asks_the_machine_for_that_region_and_nothing_else() {
+    use dbflux_core::{DbConfig, DbDriver};
+    use dbflux_ipc::driver_protocol::DriverRequestBody;
+    use dbflux_ipc::secret_store::SecretStoreRequest;
+
+    let machine = secret_machine();
+    let declared = {
+        let mut declared = metadata();
+        declared.capabilities =
+            DriverCapabilities::SECRET_STORE | DriverCapabilities::REGION_SWITCH;
+        declared
+    };
+    let driver = crate::RemoteDriver::new(
+        machine.clone(),
+        "orders-box".to_string(),
+        dbflux_core::DbKind::AwsSecrets,
+        &declared,
+        None,
+        None,
+    );
+    let mut profile = remote_profile();
+    profile.config = driver
+        .with_region(&profile.config, "eu-west-1")
+        .expect("the machine's driver switches regions");
+    let DbConfig::External { values, .. } = &profile.config else {
+        panic!("a remote profile keeps its config shape");
+    };
+    assert_eq!(values.len(), 1);
+
+    let connection = driver
+        .connect_with_secrets(&profile, None, None)
+        .expect("opens in the region");
+
+    let first = machine.tunnelled().first().expect("asked").0.clone();
+    assert!(
+        matches!(
+            &first,
+            DriverRequestBody::SecretStore(SecretStoreRequest::OpenInRegion { region })
+                if region == "eu-west-1"
+        ),
+        "{first:?}"
+    );
+    assert_eq!(connection.current_region().as_deref(), Some("eu-west-1"));
+    assert!(connection.reopening_driver().is_some());
+
+    // The window lets the connection go without closing it.
+    drop(connection);
+    assert!(closes_a_session(&machine), "{:?}", machine.operations());
+}
+
+#[test]
+fn a_driver_without_regions_moves_no_profile() {
+    use dbflux_core::DbDriver;
+
+    let machine = FakeMachine::new(|body, _| panic!("unexpected {body:?}"));
+
+    assert!(
+        driver(&machine, None)
+            .with_region(&remote_profile().config, "eu-west-1")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_confirmation_of_a_value_write_names_it_without_the_value() {
+    use dbflux_core::{DbDriver, SecretPutRequest};
+
+    let machine = secret_machine();
+    let asked = std::sync::Arc::new(Asked::default());
+    let connection = driver(&machine, Some(asked.clone()))
+        .connect_with_secrets(&remote_profile(), None, None)
+        .expect("opens");
+
+    connection
+        .secret_store("flat")
+        .expect("the store")
+        .put_value(&SecretPutRequest::text("app/db", "marker-remote-value"))
+        .expect("written once confirmed");
+
+    assert_eq!(*asked.0.lock().expect("asked"), ["PutValue flat: app/db"]);
+}
+
+/// The session in the profile's own region is the one the first switch drops.
+#[test]
+fn a_switchable_connection_let_go_of_closes_its_session() {
+    use dbflux_core::DbDriver;
+
+    let machine = secret_machine();
+    let mut declared = metadata();
+    declared.capabilities = DriverCapabilities::SECRET_STORE | DriverCapabilities::REGION_SWITCH;
+    let driver = crate::RemoteDriver::new(
+        machine.clone(),
+        "orders-box".to_string(),
+        dbflux_core::DbKind::AwsSecrets,
+        &declared,
+        None,
+        None,
+    );
+
+    drop(
+        driver
+            .connect_with_secrets(&remote_profile(), None, None)
+            .expect("opens"),
+    );
+
+    assert!(closes_a_session(&machine), "{:?}", machine.operations());
+}
+
+/// The confirmation of a change names what it acts on, without the value.
+#[test]
+fn a_confirmation_names_the_fields_of_the_request() {
+    use dbflux_core::{SecretDeleteRequest, SecretStoreCapabilities, SecretStoreDescriptor};
+    use dbflux_ipc::daemon_socket::OperatorReply;
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+    use dbflux_ipc::secret_store::{SecretStoreRequest, SecretStoreResponse};
+
+    let asked = std::sync::Arc::new(Asked::default());
+    let mut declared = metadata();
+    declared.category = DatabaseCategory::SecretStore;
+    declared.capabilities = DriverCapabilities::SECRET_STORE | DriverCapabilities::REGION_SWITCH;
+    let reported = declared.clone();
+    let machine = FakeMachine::describing(
+        declared.clone(),
+        SchemaLoadingStrategy::SingleDatabase,
+        move |body, confirmation| {
+            let DriverRequestBody::SecretStore(request) = body else {
+                panic!("unexpected {body:?}");
+            };
+            match request {
+                SecretStoreRequest::OpenInRegion { .. } => driver_response(
+                    DriverResponseBody::SessionOpened {
+                        session_id: uuid::Uuid::from_u128(7),
+                        kind: dbflux_core::DbKind::AwsSecrets,
+                        metadata: reported.clone(),
+                        schema_loading_strategy: SchemaLoadingStrategy::SingleDatabase,
+                        schema_features: dbflux_core::SchemaFeatures::empty(),
+                        code_gen_capabilities: dbflux_core::CodeGenCapabilities::empty(),
+                    },
+                    None,
+                ),
+                SecretStoreRequest::Stores => driver_response(
+                    DriverResponseBody::SecretStore(SecretStoreResponse::Stores {
+                        stores: vec![SecretStoreDescriptor::new(
+                            "flat",
+                            "Flat",
+                            SecretStoreCapabilities::WRITE,
+                        )],
+                        region: Some("eu-west-1".to_string()),
+                    }),
+                    None,
+                ),
+                SecretStoreRequest::Delete { .. } | SecretStoreRequest::GetValue { .. }
+                    if confirmation.is_none() =>
+                {
+                    OperatorReply::Error {
+                        code: dbflux_ipc::daemon_socket::error_code::CONFIRMATION_REQUIRED
+                            .to_string(),
+                        message: "type".to_string(),
+                        file_kind: None,
+                        confirmation: Some(dbflux_ipc::daemon_socket::ConfirmationChallenge {
+                            token: "t".to_string(),
+                            phrase: "orders".to_string(),
+                            reasons: vec!["environment_confirm_typed".to_string()],
+                            expires_in_ms: 60_000,
+                        }),
+                    }
+                }
+                SecretStoreRequest::Delete { .. } => driver_response(
+                    DriverResponseBody::SecretStore(SecretStoreResponse::Deleted {
+                        deletion: Default::default(),
+                    }),
+                    None,
+                ),
+                _ => driver_response(
+                    DriverResponseBody::SecretStore(SecretStoreResponse::Value {
+                        version: None,
+                        payload: dbflux_ipc::secret_store::WirePayload(
+                            dbflux_core::SecretPayload::Text("fake".to_string().into()),
+                        ),
+                    }),
+                    None,
+                ),
+            }
+        },
+    );
+    let mut profile = remote_profile();
+    let driver = crate::RemoteDriver::new(
+        machine,
+        "orders-box".to_string(),
+        dbflux_core::DbKind::AwsSecrets,
+        &declared,
+        Some(asked.clone()),
+        None,
+    );
+    profile.config = driver
+        .with_region(&profile.config, "eu-west-1")
+        .expect("regions switch");
+    let connection = driver
+        .connect_with_secrets(&profile, None, None)
+        .expect("opens");
+    let store = connection.secret_store("flat").expect("the store");
+    store
+        .delete_secret(&SecretDeleteRequest::irreversible("n", "n"))
+        .expect("confirmed");
+
+    let operations = asked.0.lock().expect("asked").clone();
+    let joined = operations.join(";");
+    assert!(joined.contains("without recovery"), "{joined}");
+}
+
+/// A machine that cannot say what stores it has does not open.
+#[test]
+fn a_failed_store_probe_fails_the_connect() {
+    use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
+    use dbflux_ipc::secret_store::{SecretFailure, SecretStoreRequest, SecretStoreResponse};
+
+    let mut declared = metadata();
+    declared.category = DatabaseCategory::SecretStore;
+    declared.capabilities = DriverCapabilities::SECRET_STORE;
+    let reported = declared.clone();
+    let machine = FakeMachine::describing(
+        declared.clone(),
+        SchemaLoadingStrategy::SingleDatabase,
+        move |body, _| {
+            let DriverRequestBody::SecretStore(SecretStoreRequest::Stores) = body else {
+                panic!("unexpected {body:?}");
+            };
+            driver_response(
+                DriverResponseBody::SecretStore(SecretStoreResponse::Failed {
+                    failure: SecretFailure::from(&dbflux_core::DbError::permission_denied(
+                        "the credentials cannot list secrets",
+                    )),
+                    refused: false,
+                }),
+                None,
+            )
+        },
+    );
+
+    let error = match driver(&machine, None).connect_with_secrets(&remote_profile(), None, None) {
+        Ok(_) => panic!("the probe must fail the connect"),
+        Err(error) => error,
+    };
+
+    assert!(
+        matches!(error, dbflux_core::DbError::PermissionDenied(_)),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("cannot list secrets"));
+    let _ = reported;
+}

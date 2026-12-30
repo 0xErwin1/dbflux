@@ -63,6 +63,8 @@ pub(super) struct FakeDatabase {
     /// calls, by the name of the call.
     pub(super) calls: Mutex<Vec<String>>,
     pub(super) bucket: super::objects::Bucket,
+    #[cfg(feature = "aws_secrets")]
+    pub(super) vault: super::vault::Vault,
     /// The read-only enforcement each raw-SQL read call carried, by the name
     /// of the call, in order.
     pub(super) enforcements: Mutex<Vec<(String, ReadOnlyEnforcement)>>,
@@ -124,6 +126,8 @@ impl FakeDatabase {
             dialect: None,
             calls: Mutex::new(Vec::new()),
             bucket: Default::default(),
+            #[cfg(feature = "aws_secrets")]
+            vault: Default::default(),
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
             own_logins: Mutex::new(Vec::new()),
@@ -301,6 +305,10 @@ impl DbDriver for FakeDriver {
 
     fn uri_only_options(&self, values: &FormValues) -> Vec<&'static str> {
         self.real.uri_only_options(values)
+    }
+
+    fn with_region(&self, config: &DbConfig, region: &str) -> Option<DbConfig> {
+        self.real.with_region(config, region)
     }
 
     fn connect_with_secrets(
@@ -746,6 +754,21 @@ impl Connection for FakeConnection {
         Some(self)
     }
 
+    #[cfg(feature = "aws_secrets")]
+    fn secret_stores(&self) -> Vec<&dyn dbflux_core::SecretStoreSource> {
+        self.database.vault.stores()
+    }
+
+    #[cfg(feature = "aws_secrets")]
+    fn current_region(&self) -> Option<String> {
+        self.database.vault.region()
+    }
+
+    #[cfg(feature = "aws_secrets")]
+    fn available_regions(&self) -> Result<Vec<String>, DbError> {
+        Ok(self.database.vault.regions())
+    }
+
     fn language_service(&self) -> &dyn dbflux_core::LanguageService {
         match self.database.dialect {
             Some(dialect) => dialect.service(),
@@ -853,6 +876,8 @@ pub(super) struct ProfileSetup {
     pub(super) name: Option<&'static str>,
     pub(super) read_only: bool,
     pub(super) environment_rule: Option<EnvironmentRule>,
+    /// Literal value references the profile carries.
+    pub(super) value_refs: Vec<(&'static str, &'static str)>,
     /// The built-in environment the profile belongs to, if any.
     pub(super) environment: Option<dbflux_core::ConnectionEnvironment>,
     /// How long a result cursor lives; the server's default when `None`.
@@ -892,6 +917,9 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon has its AWS auth providers, which read the config of
     /// the process's `HOME`, and the DynamoDB driver.
     pub(super) aws: bool,
+    /// Whether the profile is an AWS Secrets Manager one, served by the fake
+    /// with that driver's own declarations; needs `aws`.
+    pub(super) aws_stores: bool,
     /// Whether the real PostgreSQL and MongoDB drivers replace the fake.
     pub(super) real_drivers: bool,
     /// How long an AWS SSO login waits for its code, when not the daemon's own.
@@ -1001,7 +1029,18 @@ impl Harness {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let database = Arc::new(database);
 
-        let config = if setup.mongodb {
+        #[cfg(feature = "aws_secrets")]
+        if setup.aws_stores {
+            database.vault.enable("us-east-1");
+        }
+        let config = if setup.aws_stores {
+            DbConfig::AwsSecrets {
+                region: "us-east-1".to_string(),
+                profile: None,
+                access_key_id: None,
+                endpoint: Some("https://127.0.0.1:9".to_string()),
+            }
+        } else if setup.mongodb {
             DbConfig::default_mongodb()
         } else {
             DbConfig::default_postgres()
@@ -1010,6 +1049,14 @@ impl Harness {
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
         profile.environment = setup.environment;
+        for (field, value) in &setup.value_refs {
+            profile.value_refs.insert(
+                (*field).to_string(),
+                dbflux_core::ValueRef::Literal {
+                    value: (*value).to_string(),
+                },
+            );
+        }
         if setup.via_store {
             profile.value_refs.insert(
                 "password".to_string(),
@@ -1116,7 +1163,15 @@ impl Harness {
         );
 
         let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
-        let real: Box<dyn DbDriver> = if setup.mongodb {
+        #[cfg(feature = "aws_secrets")]
+        let secret_driver: Option<Box<dyn DbDriver>> = setup.aws_stores.then(|| {
+            Box::new(dbflux_driver_aws_secrets::AwsSecretsDriver::new()) as Box<dyn DbDriver>
+        });
+        #[cfg(not(feature = "aws_secrets"))]
+        let secret_driver: Option<Box<dyn DbDriver>> = None;
+        let real: Box<dyn DbDriver> = if let Some(driver) = secret_driver {
+            driver
+        } else if setup.mongodb {
             Box::new(dbflux_driver_mongodb::MongoDriver::new())
         } else {
             Box::new(dbflux_driver_postgres::PostgresDriver::new())
@@ -1389,6 +1444,11 @@ impl Harness {
 
     /// Where the daemon's audit rows live, for the tests that make writing one
     /// fail.
+    /// Every file the daemon of this harness wrote under.
+    pub(super) fn scratch_path(&self) -> &std::path::Path {
+        self._scratch.path()
+    }
+
     pub(super) fn audit_path(&self) -> std::path::PathBuf {
         self._scratch.path().join("audit.sqlite")
     }
@@ -1573,10 +1633,8 @@ impl Peer {
             return self.unclaimed.remove(position);
         }
         loop {
-            let frame = self
-                .read_line()
-                .await
-                .expect("the connection stays open until the answer");
+            let line = self.read_line().await;
+            let frame = line.expect("the connection stays open until the answer");
             if frame["id"] == json!(id) {
                 return frame;
             }

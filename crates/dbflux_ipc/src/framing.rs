@@ -1,11 +1,65 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::{self, Read, Write};
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_MSG_SIZE: u32 = 16 * 1024 * 1024;
 
+const READ_CHUNK: usize = 8 * 1024;
+
+/// The bounded first allocation on receive: a forged length never reserves
+/// more than this at once.
+const FIRST_ALLOCATION: usize = 64 * 1024;
+
+/// A serialized frame, kept in a buffer that wipes every allocation it
+/// releases when it grows.
+struct FrameBuffer(Zeroizing<Vec<u8>>);
+
+impl FrameBuffer {
+    fn new() -> Self {
+        Self(Zeroizing::new(Vec::new()))
+    }
+
+    fn append(&mut self, chunk: &[u8]) {
+        append_zeroized(&mut self.0, chunk);
+    }
+}
+
+impl Write for FrameBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.append(chunk);
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Appends to a zeroizing vector without releasing an unwiped allocation when
+/// it grows: the new buffer is allocated first, filled, then the old one is
+/// wiped before it is freed.
+fn append_zeroized(pending: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) {
+    if pending.len() + chunk.len() <= pending.capacity() {
+        pending.extend_from_slice(chunk);
+        return;
+    }
+    let capacity = (pending.len() + chunk.len())
+        .next_power_of_two()
+        .max(READ_CHUNK);
+    let mut grown = Zeroizing::new(Vec::with_capacity(capacity));
+    grown.extend_from_slice(pending);
+    pending.zeroize();
+    *pending = grown;
+    pending.extend_from_slice(chunk);
+}
+
 pub fn send_msg<W: Write, T: Serialize>(mut writer: W, msg: &T) -> io::Result<()> {
-    let bytes = postcard::to_allocvec(msg).map_err(io::Error::other)?;
+    // A frame can carry a secret value or a login, so it is wiped when done
+    // and every growth wipes the buffer it releases.
+    let bytes = postcard::to_io(msg, FrameBuffer::new())
+        .map_err(io::Error::other)?
+        .0;
     let len = bytes.len() as u32;
 
     if len > MAX_MSG_SIZE {
@@ -27,13 +81,33 @@ pub fn recv_msg<R: Read, T: DeserializeOwned>(mut reader: R) -> io::Result<T> {
         return Err(io::Error::other("message too large"));
     }
 
-    let mut buf = Vec::with_capacity(len.min(64 * 1024));
-    reader.take(len as u64).read_to_end(&mut buf)?;
-    if buf.len() != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "framed message body shorter than announced length",
-        ));
+    let mut buf = Zeroizing::new(Vec::with_capacity(len.min(FIRST_ALLOCATION)));
+    let mut chunk = Zeroizing::new([0u8; READ_CHUNK]);
+    let mut remaining = len;
+    while remaining > 0 {
+        let wanted = remaining.min(READ_CHUNK);
+        let Some(slice) = chunk.get_mut(..wanted) else {
+            break;
+        };
+        let read = loop {
+            match reader.read(slice) {
+                Ok(read) => break read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "framed message body shorter than announced length",
+            ));
+        }
+        let got = chunk.get(..read).unwrap_or_default();
+        append_zeroized(&mut buf, got);
+        if let Some(slice) = chunk.get_mut(..read) {
+            slice.zeroize();
+        }
+        remaining -= read;
     }
 
     postcard::from_bytes(&buf).map_err(io::Error::other)
@@ -142,6 +216,48 @@ mod tests {
         let mut buf = Vec::new();
         send_msg(&mut buf, &payload).unwrap();
         let decoded: Vec<u8> = recv_msg(Cursor::new(buf)).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    /// A reader that interrupts once after the header, mid-body.
+    struct InterruptedOnce {
+        data: Vec<u8>,
+        position: usize,
+        interrupted: bool,
+    }
+
+    impl Read for InterruptedOnce {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.position >= 4 && !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "a signal"));
+            }
+            let left = self.data.len().saturating_sub(self.position);
+            let take = left.min(buf.len());
+            if let (Some(source), Some(target)) = (
+                self.data.get(self.position..self.position + take),
+                buf.get_mut(..take),
+            ) {
+                target.copy_from_slice(source);
+            }
+            self.position += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn recv_msg_retries_an_interrupted_read() {
+        let payload = b"a signal in the middle of a frame".to_vec();
+        let mut framed = Vec::new();
+        send_msg(&mut framed, &payload).unwrap();
+        let reader = InterruptedOnce {
+            data: framed,
+            position: 0,
+            interrupted: false,
+        };
+
+        let decoded: Vec<u8> = recv_msg(reader).expect("the whole message arrives");
+
         assert_eq!(decoded, payload);
     }
 

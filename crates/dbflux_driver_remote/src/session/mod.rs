@@ -60,7 +60,14 @@ const MAX_CHALLENGES: usize = 3;
 const RATE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RATE_WAITS: usize = 300;
 
+/// How a dropped session's close retries when the machine is rate limiting:
+/// a few short waits with a small backoff, so the thread ends soon.
+const CLOSE_RATE_WAITS: usize = 4;
+const CLOSE_RATE_FIRST: std::time::Duration = std::time::Duration::from_millis(25);
+
 pub(crate) struct Tunnel {
+    /// Set while the session on the machine is to be closed with this tunnel.
+    close_on_drop: std::sync::atomic::AtomicBool,
     transport: Arc<dyn RemoteTransport>,
     machine: String,
     profile_name: String,
@@ -81,6 +88,7 @@ impl Tunnel {
         audit_notices: Option<Arc<dyn AuditNoticeSink>>,
     ) -> Self {
         Self {
+            close_on_drop: std::sync::atomic::AtomicBool::new(false),
             transport,
             machine,
             profile_name,
@@ -130,6 +138,13 @@ impl Tunnel {
         ))
     }
 
+    /// Closes the session on the machine when the last handle on this tunnel
+    /// goes without having closed it.
+    pub(crate) fn closing_when_dropped(mut self) -> Self {
+        *self.close_on_drop.get_mut() = true;
+        self
+    }
+
     fn close(&self) -> Result<DriverResponseBody, RpcError> {
         let mut notices = Vec::new();
         let closed = self.ask(
@@ -141,8 +156,18 @@ impl Tunnel {
         self.report(notices);
 
         match closed? {
-            OperatorReply::SessionClosed { .. } => Ok(DriverResponseBody::SessionClosed),
-            OperatorReply::Error { code, message, .. } => Err(self.refusal(&code, &message)),
+            OperatorReply::SessionClosed { .. } => {
+                self.close_on_drop
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(DriverResponseBody::SessionClosed)
+            }
+            OperatorReply::Error { code, message, .. } => {
+                if code == error_code::SESSION_NOT_FOUND {
+                    self.close_on_drop
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(self.refusal(&code, &message))
+            }
             _ => Err(self.unexpected("a close")),
         }
     }
@@ -397,6 +422,66 @@ impl Tunnel {
             || page.cursor_unavailable.is_some();
 
         Ok((body, notes))
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if !*self.close_on_drop.get_mut() {
+            return;
+        }
+        let transport = self.transport.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        // Asking the machine blocks, and the last handle can go on the UI
+        // thread.
+        let spawned = std::thread::Builder::new()
+            .name("close-region-session".to_string())
+            .spawn(move || close_dropped_session(transport, &session_id));
+        if let Err(error) = spawned {
+            log::warn!("could not start the close of a session a region switch left: {error}");
+        }
+    }
+}
+
+/// Closes the session a dropped connection left. A rate-limited reply is sent
+/// again after a short bounded wait; a session already gone is closed; any
+/// other answer is logged.
+fn close_dropped_session(transport: Arc<dyn RemoteTransport>, session_id: &str) {
+    let mut wait = CLOSE_RATE_FIRST;
+    for attempt in 0..=CLOSE_RATE_WAITS {
+        let reply = transport.request(OperatorOp::CloseSession {
+            session_id: session_id.to_string(),
+        });
+        match reply {
+            Ok(OperatorReply::SessionClosed { .. }) => return,
+            Ok(OperatorReply::Error { code, .. }) if code == error_code::SESSION_NOT_FOUND => {
+                return;
+            }
+            Ok(OperatorReply::Error { code, message, .. }) if code == error_code::RATE_LIMITED => {
+                if attempt == CLOSE_RATE_WAITS {
+                    log::warn!(
+                        "closing a session a region switch left stayed rate limited: {message}"
+                    );
+                    return;
+                }
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(200));
+            }
+            Ok(OperatorReply::Error { code, message, .. }) => {
+                log::warn!(
+                    "closing a session a region switch left was refused ({code}): {message}"
+                );
+                return;
+            }
+            Ok(_) => {
+                log::warn!("closing a session a region switch left got an unexpected reply");
+                return;
+            }
+            Err(error) => {
+                log::debug!("could not close a session a region switch left: {error}");
+                return;
+            }
+        }
     }
 }
 

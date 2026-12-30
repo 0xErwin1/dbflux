@@ -79,6 +79,8 @@ mod reads;
 mod relaxed;
 #[cfg(feature = "postgres")]
 mod schema;
+#[cfg(all(feature = "postgres", feature = "aws_secrets"))]
+mod secret_store;
 #[cfg(feature = "postgres")]
 mod server_identity;
 #[cfg(all(
@@ -111,6 +113,8 @@ mod tasks;
 mod tunnel;
 #[cfg(feature = "postgres")]
 mod tunnel_policy;
+#[cfg(all(feature = "postgres", feature = "aws_secrets"))]
+mod vault;
 
 #[test]
 fn a_peer_supplied_name_cannot_forge_a_log_line() {
