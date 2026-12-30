@@ -334,6 +334,7 @@ impl SshTunnelProfileRepository {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
 
+        let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
         changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()])?;
 
         if let Some(auth) = auth {
@@ -349,7 +350,7 @@ impl SshTunnelProfileRepository {
                     Value::from(auth.passphrase_secret_ref.clone()),
                 ),
             ];
-            changed_rows::dating(self.conn(), &ROWS, &profile.id, || {
+            changed_rows::dating(self.conn(), &ROWS, &profile.id, existed, || {
                 changed_rows::store(self.conn(), &AUTH_ROWS, &profile.id, &[row])
             })?;
         }

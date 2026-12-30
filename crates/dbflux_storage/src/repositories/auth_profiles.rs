@@ -87,10 +87,11 @@ impl AuthProfileRepository {
                 Value::from(profile.dangling_origin.clone()),
             ),
         ];
+        let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
         changed_rows::store(self.conn(), &ROWS, &profile.id, &[row])?;
 
         // The field statements run on the connection the transaction owns.
-        changed_rows::dating(self.conn(), &ROWS, &profile.id, || {
+        changed_rows::dating(self.conn(), &ROWS, &profile.id, existed, || {
             self.set_fields_and_secrets(&profile.id, fields, secret_refs)
         })?;
 

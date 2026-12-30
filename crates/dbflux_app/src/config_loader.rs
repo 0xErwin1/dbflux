@@ -528,9 +528,12 @@ fn write_profile_rows(
             .map(|rule| rule.as_str().to_string()),
     };
 
+    let existed = repo.exists(&dto.id)?;
     repo.upsert(&dto)?;
 
-    repo.dating(&dto.id, || write_profile_children(repo, &dto.id, profile))
+    repo.dating(&dto.id, existed, || {
+        write_profile_children(repo, &dto.id, profile)
+    })
 }
 
 fn write_profile_children(

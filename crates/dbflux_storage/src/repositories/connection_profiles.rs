@@ -83,14 +83,21 @@ impl ConnectionProfileRepository {
         Ok(value)
     }
 
+    /// Whether the profile `id` is already stored.
+    pub fn exists(&self, id: &str) -> Result<bool, StorageError> {
+        changed_rows::exists(self.conn(), &ROWS, id)
+    }
+
     /// Runs `write`, which stores the child rows of the profile `id`, and
-    /// dates the profile when it changed any.
+    /// dates the profile when it changed any. `existed` says whether the
+    /// profile was stored before this save, read with [`Self::exists`].
     pub fn dating<T>(
         &self,
         id: &str,
+        existed: bool,
         write: impl FnOnce() -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        changed_rows::dating(self.conn(), &ROWS, id, write)
+        changed_rows::dating(self.conn(), &ROWS, id, existed, write)
     }
 
     /// Returns a configs repository for this profile.

@@ -469,6 +469,24 @@ fn one_changed_auth_proxy_or_tunnel_is_the_only_one_written() {
 }
 
 #[test]
+fn a_new_tunnel_with_its_auth_writes_its_row_once() {
+    let (runtime, mut everything) = seeded();
+    let mut tunnel = tunnels()[0].clone();
+    tunnel.id = Uuid::new_v4();
+    everything.tunnels.push(tunnel.clone());
+
+    everything.save(&runtime);
+
+    assert_eq!(
+        writes(&runtime),
+        expected(&[
+            ("cfg_ssh_tunnel_auth", "insert", tunnel.id),
+            ("cfg_ssh_tunnel_profiles", "insert", tunnel.id),
+        ])
+    );
+}
+
+#[test]
 fn a_failed_profile_save_leaves_what_was_stored() {
     let (runtime, mut everything) = seeded();
     let id = everything.profiles[0].id;

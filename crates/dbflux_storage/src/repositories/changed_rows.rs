@@ -225,17 +225,31 @@ pub(crate) fn store(
     changes.write(conn)
 }
 
+/// Whether the row `owner` of `table` is already stored.
+pub(crate) fn exists(conn: &Connection, table: &Table, owner: &str) -> Result<bool, StorageError> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM {} WHERE {})",
+        table.name, table.owned_by
+    );
+    conn.query_row(&sql, [owner], |row| row.get::<_, i64>(0))
+        .map(|found| found != 0)
+        .map_err(sqlite_error)
+}
+
 /// Runs `write`, which stores rows that belong to the row `id` of `table`, and
-/// dates that row when it changed any.
+/// dates that row when it changed any, unless the row was created just before
+/// by the same save (`parent_existed` is false): its date is already now, and
+/// dating it again would be a second write of the same row.
 pub(crate) fn dating<T>(
     conn: &Connection,
     table: &Table,
     id: &str,
+    parent_existed: bool,
     write: impl FnOnce() -> Result<T, StorageError>,
 ) -> Result<T, StorageError> {
     let before = conn.total_changes();
     let value = write()?;
-    if conn.total_changes() != before {
+    if parent_existed && conn.total_changes() != before {
         let sql = format!(
             "UPDATE {} SET updated_at = datetime('now') WHERE id = ?1",
             table.name
