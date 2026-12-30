@@ -168,7 +168,11 @@ impl ObjectTransfers {
         transfer: &Transfer,
     ) -> Result<Arc<Job>, TransferFailure> {
         let Work::Write(write) = &transfer.work else {
-            return Err(not_running().into());
+            return Err(TransferFailure {
+                error: not_running(),
+                notice: None,
+                recorded: true,
+            });
         };
         // Read before the state is locked: a chunk holds this while it writes
         // to disk.
@@ -176,7 +180,11 @@ impl ObjectTransfers {
         let prepared = {
             let state = lock(&self.state);
             if !state.transfers.contains_key(&id) || transfer.abandoned() {
-                return Err(not_running().into());
+                return Err(TransferFailure {
+                    error: not_running(),
+                    notice: None,
+                    recorded: true,
+                });
             }
             if let Some(job) = lock(&write.commit).as_ref() {
                 return Ok(Arc::clone(job));

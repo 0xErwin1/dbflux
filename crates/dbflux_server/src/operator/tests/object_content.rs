@@ -304,6 +304,36 @@ async fn a_store_that_cannot_read_ranges_is_read_from_one_copy() {
 }
 
 #[tokio::test]
+async fn the_ranges_of_a_copied_object_are_one_row_with_the_objects_size() {
+    for (no_ranges, no_version) in [(true, false), (false, true)] {
+        let mut machine = Machine::start().await;
+        let key = format!("copy-{no_ranges}-{no_version}");
+        machine.put(&key, b"0123456789abcdef");
+        machine
+            .harness
+            .database
+            .bucket
+            .no_ranges
+            .store(no_ranges, Ordering::SeqCst);
+        machine
+            .harness
+            .database
+            .bucket
+            .no_version
+            .store(no_version, Ordering::SeqCst);
+
+        for range in [(0, 3), (4, 16), (2, 4)] {
+            let bytes = machine.read(&key, Some(range)).await.expect("read");
+            assert_eq!(bytes.len() as u64, range.1 - range.0, "{range:?}");
+        }
+
+        let rows = machine.rows(&key).await;
+        assert_eq!(rows.len(), 1, "{key}: {rows:?}");
+        assert!(rows[0].contains("\\\"size\\\":16"), "{key}: {rows:?}");
+    }
+}
+
+#[tokio::test]
 async fn nothing_is_stored_before_the_commit() {
     let mut machine = Machine::start().await;
     machine.put("k", b"old");

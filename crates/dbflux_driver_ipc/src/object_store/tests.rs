@@ -222,6 +222,31 @@ fn a_download_that_cannot_start_leaves_the_destination_alone() {
 }
 
 #[test]
+fn a_bounded_download_default_enforces_the_limit_and_removes_the_file() {
+    let directory = tempfile::tempdir().expect("directory");
+    let destination = directory.path().join("out");
+
+    let (_machine, first) = connection(vec![started(Some(TRANSFER), 6, b"abc"), data(b"def")]);
+    let store = first.object_store_api().expect("store");
+    let failure = store
+        .download_object_bounded("b", "k", &destination, 5)
+        .expect_err("more than the limit");
+
+    assert!(failure.to_string().contains("changed"), "{failure}");
+    assert!(!destination.exists(), "the oversized copy stayed");
+
+    let (_machine, connection) = connection(vec![started(Some(TRANSFER), 6, b"abc"), data(b"def")]);
+    let store = connection.object_store_api().expect("store");
+    assert_eq!(
+        store
+            .download_object_bounded("b", "k", &destination, 6)
+            .expect("fits"),
+        6
+    );
+    assert_eq!(std::fs::read(&destination).expect("read"), b"abcdef");
+}
+
+#[test]
 fn a_download_that_fails_half_way_fails_and_gives_the_transfer_up() {
     let directory = tempfile::tempdir().expect("directory");
     let destination = directory.path().join("out");

@@ -139,9 +139,9 @@ pub struct ObjectTransfers {
 #[derive(Default)]
 struct State {
     transfers: HashMap<Uuid, Arc<Transfer>>,
-    /// The versions whose ranged reads are already recorded, so the many
-    /// ranges of one opened object make one record.
-    recorded: HashSet<RangedRead>,
+    /// The objects whose ranges are already recorded, so the many ranges of
+    /// one opened read make one record.
+    recorded: HashSet<RecordedRead>,
     sweeping: bool,
     /// What the changes under way claim, besides the uploads.
     reserved: HashMap<Uuid, Claims>,
@@ -151,11 +151,13 @@ struct State {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RangedRead {
+struct RecordedRead {
     owner: String,
     bucket: String,
     key: String,
-    version: String,
+    /// The version reported by the store, or the digest of the content copied
+    /// when it reports neither an ETag nor a date.
+    identity: String,
 }
 
 /// The object one transfer moves and who records it.
@@ -567,16 +569,19 @@ impl ObjectTransfers {
 
     /// Ends the transfer `id` with `error`, which its record and the caller
     /// get. A write the store already has goes on and records its own end.
+    ///
+    /// Every caller knows the transfer was admitted: its recorder owns the
+    /// end row even when a close, a stop, a cancel or the sweep already took
+    /// it. Failures before admission and unknown ids never reach here.
     fn fail(&self, id: Uuid, error: DbError) -> TransferFailure {
-        let ended = self
+        let notice = self
             .take(|held, transfer| held == id && !transfer.committing())
-            .pop();
-        let recorded = ended.is_some();
-        let notice = ended.and_then(|transfer| transfer.finish(error.to_string()));
+            .pop()
+            .and_then(|transfer| transfer.finish(error.to_string()));
         TransferFailure {
             error,
             notice,
-            recorded,
+            recorded: true,
         }
     }
 

@@ -1,7 +1,7 @@
 //! Reading an object chunk by chunk.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbflux_core::{Connection, DbError, ObjectMetadata, object_changed_while_read};
@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::spool::SpoolFile;
 use super::{
-    Handled, Job, ObjectTransfers, RangedRead, Running, Subject, Transfer, TransferFailure, Work,
+    Handled, Job, ObjectTransfers, RecordedRead, Running, Subject, Transfer, TransferFailure, Work,
     lock, not_running, size_text, store_of,
 };
 use crate::object_store::{Content, ObjectStoreResponse};
@@ -20,7 +20,7 @@ pub(super) struct Ranged {
     /// The version the read started with, and stays with.
     version: ObjectMetadata,
     start: u64,
-    record_once: Option<RangedRead>,
+    record_once: Option<RecordedRead>,
 }
 
 /// A read from a copy of the whole object.
@@ -29,6 +29,7 @@ pub(super) struct Copied {
     file: Arc<SpoolFile>,
     size: u64,
     start: u64,
+    record_once: Arc<Mutex<Option<RecordedRead>>>,
 }
 
 impl Copied {
@@ -64,6 +65,13 @@ fn range_of(
     Ok(bytes)
 }
 
+fn version_identity(version: &ObjectMetadata) -> String {
+    format!(
+        "{:?} {:?} {}",
+        version.etag, version.last_modified, version.size_bytes
+    )
+}
+
 #[allow(clippy::result_large_err)]
 impl ObjectTransfers {
     pub(super) fn begin_read(
@@ -79,25 +87,31 @@ impl ObjectTransfers {
         let end = end.min(version.size_bytes);
         let start = start.min(end);
         subject.size = end - start;
+        subject.object_size = range.map(|_| version.size_bytes);
 
         // Nothing to read needs no copy: it is answered, and over, at once.
         // A store that cannot name the version it read cannot be pinned to it
         // across chunks either, so the whole object is copied first.
         let pinned = version.etag.is_some() || version.last_modified.is_some();
-        if (!store.supports_range_reads() || !pinned) && subject.size > 0 {
-            return self.begin_copy(connection, subject, &version, start);
-        }
-
-        subject.object_size = range.map(|_| version.size_bytes);
-        let record_once = range.map(|_| RangedRead {
-            owner: subject.owner.clone(),
-            bucket: subject.bucket.clone(),
-            key: subject.key.clone(),
-            version: format!(
-                "{:?} {:?} {}",
-                version.etag, version.last_modified, version.size_bytes
-            ),
+        let record_once = range.and_then(|_| {
+            pinned.then(|| RecordedRead {
+                owner: subject.owner.clone(),
+                bucket: subject.bucket.clone(),
+                key: subject.key.clone(),
+                identity: version_identity(&version),
+            })
         });
+        if (!store.supports_range_reads() || !pinned) && subject.size > 0 {
+            let digest_needed = range.is_some() && !pinned;
+            return self.begin_copy(
+                connection,
+                subject,
+                &version,
+                start,
+                record_once,
+                digest_needed,
+            );
+        }
         let size = subject.size;
         let first = size.min(self.limits.chunk_bytes);
         let data = Content(range_of(
@@ -136,7 +150,7 @@ impl ObjectTransfers {
 
     /// Records a read that reached its end. The one row of an object's ranges
     /// is tried again by the next range when it could not be written.
-    fn record_read(&self, subject: &Subject, once: Option<RangedRead>) -> Option<String> {
+    fn record_read(&self, subject: &Subject, once: Option<RecordedRead>) -> Option<String> {
         if let Some(read) = &once
             && !lock(&self.state).recorded.insert(read.clone())
         {
@@ -159,6 +173,8 @@ impl ObjectTransfers {
         subject: Subject,
         version: &ObjectMetadata,
         start: u64,
+        record_once: Option<RecordedRead>,
+        digest_needed: bool,
     ) -> Result<Handled, TransferFailure> {
         let object_size = version.size_bytes;
         if object_size > self.limits.max_object_bytes {
@@ -173,12 +189,15 @@ impl ObjectTransfers {
         let size = subject.size;
         let file = Arc::new(SpoolFile::create(&self.directory)?.0);
         let job = Arc::new(Job::default());
+        let record_once = Arc::new(Mutex::new(record_once));
         let copied = Copied {
             job: Arc::clone(&job),
             file: Arc::clone(&file),
             size: object_size,
             start,
+            record_once: Arc::clone(&record_once),
         };
+        let owner = subject.owner.clone();
         let (bucket, key) = (subject.bucket.clone(), subject.key.clone());
         let id = self.admit(Transfer::new(subject, object_size, Work::Copy(copied)))?;
 
@@ -193,19 +212,25 @@ impl ObjectTransfers {
         let unstarted = "the server could not start a thread to copy the object";
 
         self.run_store_call(running, unstarted, move |running| {
-            let outcome = store_of(connection.as_ref())
-                .and_then(|store| store.download_object(&bucket, &key, file.path()));
+            let outcome = store_of(connection.as_ref()).and_then(|store| {
+                let written =
+                    store.download_object_bounded(&bucket, &key, file.path(), object_size)?;
+                if written != object_size {
+                    return Err(object_changed_while_read());
+                }
+                if digest_needed {
+                    let digest = store.digest_downloaded_file(file.path())?;
+                    *lock(&record_once) = Some(RecordedRead {
+                        owner,
+                        bucket: bucket.clone(),
+                        key: key.clone(),
+                        identity: format!("sha256:{digest} size:{object_size}"),
+                    });
+                }
+                Ok(())
+            });
             drop(file);
-            running.finish(
-                outcome.and_then(|written| {
-                    if written == object_size {
-                        Ok(())
-                    } else {
-                        Err(object_changed_while_read())
-                    }
-                }),
-                None,
-            );
+            running.finish(outcome, None);
         });
         // A copy that could not start is known by now, and ends the read here.
         if let Some(Err(error)) = job.wait(Duration::ZERO) {
@@ -262,7 +287,8 @@ impl ObjectTransfers {
             }
             let once = match &transfer.work {
                 Work::Ranged(ranged) => ranged.record_once.clone(),
-                _ => None,
+                Work::Copy(copied) => lock(&copied.record_once).clone(),
+                Work::Write(_) => None,
             };
             notice = self.record_read(&transfer.subject, once);
         }

@@ -1783,9 +1783,9 @@ table or spreadsheet work as on a local connection. Content travels in chunks of
 the desktop reads and writes its own files. An upload or an edit is rated once, as a
 write, when it begins, so a typed confirmation is asked once and names the object.
 Each object has one audit row, written when its transfer ends, with the bucket, key,
-size and outcome, never the content. The many ranges read from one version of an open
-table are one row. A successful `DeletePrefix` row also holds the number of objects
-deleted.
+size and outcome, never the content. The many ranges read from one object are one row;
+an object without an ETag or date is grouped by a digest of its copied content. A
+successful `DeletePrefix` row also holds the number of objects deleted.
 
 What waits on the server:
 
@@ -1796,7 +1796,7 @@ What waits on the server:
   readable by the server's user only, and is sent to the store with one `PutObject`
   when it is complete. That needs as much free disk as the object.
 - A store that cannot read ranges, or reports neither an ETag nor a date, is copied there
-  first.
+  first, at most the size `HeadObject` announced; an object that grows fails as changed.
 
 An object written, or copied for reading, is at most 5 GiB, the largest a local upload
 takes too; a larger one is refused before anything is sent. A connection may have 8

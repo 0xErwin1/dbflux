@@ -1218,6 +1218,64 @@ pub trait ObjectStoreConnection: Send + Sync {
         dest: &std::path::Path,
     ) -> Result<u64, DbError>;
 
+    /// Stream an object's body to `dest`, refusing more than `limit` bytes.
+    /// The default keeps existing implementations working and enforces the
+    /// limit after `download_object`; a streaming driver stops before writing
+    /// past it and removes what it wrote.
+    fn download_object_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        dest: &std::path::Path,
+        limit: u64,
+    ) -> Result<u64, DbError> {
+        let written = self.download_object(bucket, key, dest)?;
+        if written > limit {
+            if let Err(error) = std::fs::remove_file(dest)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Failed to remove the oversized copy {}: {error}",
+                    dest.display()
+                );
+            }
+            return Err(object_changed_while_read());
+        }
+        Ok(written)
+    }
+
+    /// Hex SHA-256 digest of a local file this store wrote, used to identify
+    /// the content of a copied object that reports no version.
+    fn digest_downloaded_file(&self, path: &std::path::Path) -> Result<String, DbError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            DbError::query_failed(format!(
+                "Failed to read the copied object {}: {error}",
+                path.display()
+            ))
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).map_err(|error| {
+                DbError::query_failed(format!(
+                    "Failed to read the copied object {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            let Some(bytes) = buffer.get(..read) else {
+                break;
+            };
+            hasher.update(bytes);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+
     /// Overwrite (or create) an object with the given bytes, e.g. from the
     /// inline text editor's save-back action.
     fn put_object(

@@ -20,14 +20,55 @@ use super::{Handled, ObjectTransfers, TransferEnd, TransferLimits, TransferRecor
 use crate::object_store::{Content, ObjectStoreRequest as Request, ObjectStoreResponse};
 
 const OBJECT: &[u8] = b"0123456789abcdef";
+const CHANGED: &[u8] = b"ABCDEFGHIJKLMNOP";
+const GROWN: &[u8] = b"0123456789abcdefX";
 
 #[derive(Default)]
 struct Store {
     uploads: Mutex<usize>,
     downloads: AtomicUsize,
+    bounded_limits: Mutex<Vec<u64>>,
     panics: AtomicBool,
     no_ranges: AtomicBool,
     no_version: AtomicBool,
+    object_grew: AtomicBool,
+    replaced: AtomicBool,
+    head_entered: Mutex<Option<mpsc::Sender<()>>>,
+    head_release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+impl Store {
+    fn content(&self) -> &'static [u8] {
+        if self.object_grew.load(Ordering::SeqCst) {
+            GROWN
+        } else if self.replaced.load(Ordering::SeqCst) {
+            CHANGED
+        } else {
+            OBJECT
+        }
+    }
+
+    fn head_size(&self) -> u64 {
+        if self.object_grew.load(Ordering::SeqCst) {
+            OBJECT.len() as u64
+        } else {
+            self.content().len() as u64
+        }
+    }
+
+    fn hold_head(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *self
+            .head_entered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(entered_tx);
+        *self
+            .head_release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(release_rx);
+        (entered_rx, release_tx)
+    }
 }
 
 fn not_here<T>() -> Result<T, DbError> {
@@ -80,10 +121,32 @@ impl ObjectStoreConnection for Store {
         not_here()
     }
     fn head_object(&self, _bucket: &str, key: &str) -> Result<ObjectMetadata, DbError> {
+        let entered = self
+            .head_entered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(entered) = entered
+            && entered.send(()).is_err()
+        {
+            return Err(DbError::query_failed("the head observer vanished"));
+        }
+        let release = self
+            .head_release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(release) = release
+            && let Err(error) = release.recv_timeout(Duration::from_secs(5))
+        {
+            return Err(DbError::query_failed(format!(
+                "the head was not released: {error}"
+            )));
+        }
         let no_version = self.no_version.load(Ordering::SeqCst);
         Ok(ObjectMetadata {
             key: key.to_string(),
-            size_bytes: OBJECT.len() as u64,
+            size_bytes: self.head_size(),
             content_type: None,
             last_modified: None,
             etag: (!no_version).then(|| "1".to_string()),
@@ -93,7 +156,7 @@ impl ObjectStoreConnection for Store {
         })
     }
     fn get_object(&self, _bucket: &str, _key: &str) -> Result<Vec<u8>, DbError> {
-        Ok(OBJECT.to_vec())
+        Ok(self.content().to_vec())
     }
     fn supports_range_reads(&self) -> bool {
         !self.no_ranges.load(Ordering::SeqCst)
@@ -104,13 +167,34 @@ impl ObjectStoreConnection for Store {
         _key: &str,
         range: std::ops::Range<u64>,
     ) -> Result<Vec<u8>, DbError> {
-        Ok(OBJECT[range.start as usize..range.end as usize].to_vec())
+        Ok(self.content()[range.start as usize..range.end as usize].to_vec())
     }
     fn download_object(&self, _bucket: &str, _key: &str, dest: &Path) -> Result<u64, DbError> {
         self.downloads.fetch_add(1, Ordering::SeqCst);
-        std::fs::write(dest, OBJECT)
+        let content = self.content();
+        std::fs::write(dest, content)
             .map_err(|error| DbError::query_failed(format!("could not write: {error}")))?;
-        Ok(OBJECT.len() as u64)
+        Ok(content.len() as u64)
+    }
+    fn download_object_bounded(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        dest: &Path,
+        limit: u64,
+    ) -> Result<u64, DbError> {
+        self.bounded_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(limit);
+        let content = self.content();
+        if content.len() as u64 > limit {
+            return Err(dbflux_core::object_changed_while_read());
+        }
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(dest, content)
+            .map_err(|error| DbError::query_failed(format!("could not write: {error}")))?;
+        Ok(content.len() as u64)
     }
     fn put_object(
         &self,
@@ -294,6 +378,43 @@ impl Fixture {
             },
             None,
         )
+    }
+
+    fn read(&self, range: Option<(u64, u64)>) -> Result<Vec<u8>, super::TransferFailure> {
+        let begun = self.ask(
+            Request::ReadBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                range,
+            },
+            None,
+        )?;
+        let (transfer_id, size, mut bytes) = match begun.response {
+            ObjectStoreResponse::ReadStarted {
+                transfer_id,
+                size,
+                data,
+            } => (transfer_id, size, data.0),
+            ObjectStoreResponse::Preparing { transfer_id, size } => {
+                (Some(transfer_id), size, Vec::new())
+            }
+            other => panic!("{other:?}"),
+        };
+        while (bytes.len() as u64) < size {
+            let next = self.ask(
+                Request::ReadChunk {
+                    transfer_id: transfer_id.expect("a transfer id"),
+                    offset: bytes.len() as u64,
+                },
+                None,
+            )?;
+            match next.response {
+                ObjectStoreResponse::ReadData { data } => bytes.extend(data.0),
+                ObjectStoreResponse::Preparing { .. } => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        Ok(bytes)
     }
 }
 
@@ -858,6 +979,182 @@ fn an_empty_read_without_a_version_still_ends_at_once() {
     assert_eq!(fixture.store.downloads.load(Ordering::SeqCst), 0);
     assert_eq!(files(&fixture.directory), 0);
     assert_eq!(fixture.records().len(), 1);
+}
+
+/// A failure after the transfer was taken still belongs to its own row.
+#[test]
+fn a_failure_after_the_transfer_already_ended_says_it_was_recorded() {
+    for end in ["given up", "owner closed", "server stopped"] {
+        let fixture = Fixture::new();
+        let id = fixture.begin_write(None);
+        match end {
+            "given up" => {
+                fixture
+                    .ask(Request::EndTransfer { transfer_id: id }, None)
+                    .expect("ended");
+            }
+            "owner closed" => fixture.transfers.close_owner("session"),
+            "server stopped" => fixture.transfers.close_all(),
+            other => panic!("{other}"),
+        }
+        assert_eq!(fixture.records().len(), 1, "{end}");
+
+        let failure = fixture
+            .transfers
+            .fail(id, DbError::query_failed("too late"));
+        assert!(failure.recorded, "{end}");
+        assert_eq!(fixture.records().len(), 1, "{end}: a second row");
+    }
+}
+
+#[test]
+fn an_unknown_transfer_id_keeps_its_request_row() {
+    let fixture = Fixture::new();
+
+    let failure = match fixture.ask(
+        Request::ReadChunk {
+            transfer_id: Uuid::new_v4(),
+            offset: 0,
+        },
+        None,
+    ) {
+        Err(failure) => failure,
+        Ok(_) => panic!("an unknown transfer was served"),
+    };
+
+    assert!(!failure.recorded);
+}
+
+#[test]
+fn a_copied_range_carries_the_object_size_and_is_recorded_once() {
+    for (no_ranges, no_version) in [(true, false), (false, true)] {
+        let fixture = Fixture::new();
+        fixture.store.no_ranges.store(no_ranges, Ordering::SeqCst);
+        fixture.store.no_version.store(no_version, Ordering::SeqCst);
+
+        for range in [(0, 3), (4, 16), (2, 4)] {
+            let bytes = fixture.read(Some(range)).expect("read");
+            assert_eq!(bytes.len() as u64, range.1 - range.0, "{range:?}");
+        }
+
+        let records = fixture.records();
+        assert_eq!(records.len(), 1, "{no_ranges}/{no_version}: {records:?}");
+        assert_eq!(records[0].0.size, 16, "{no_ranges}/{no_version}");
+    }
+}
+
+#[test]
+fn ranges_of_a_versionless_object_are_grouped_by_its_content_not_its_size() {
+    let fixture = Fixture::new();
+    fixture.store.no_version.store(true, Ordering::SeqCst);
+
+    fixture.read(Some((0, 3))).expect("first read");
+    fixture.store.replaced.store(true, Ordering::SeqCst);
+    fixture.read(Some((0, 3))).expect("second read");
+
+    let records = fixture.records();
+    assert_eq!(
+        records.len(),
+        2,
+        "different content of the same size: {records:?}"
+    );
+    assert!(records.iter().all(|(end, _)| end.size == 16));
+}
+
+#[test]
+fn a_copy_uses_the_size_it_reserved_as_the_download_limit() {
+    let fixture = Fixture::new();
+    fixture.store.no_ranges.store(true, Ordering::SeqCst);
+    fixture.store.object_grew.store(true, Ordering::SeqCst);
+
+    let failure = match fixture.ask(
+        Request::ReadBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            range: None,
+        },
+        None,
+    ) {
+        Err(failure) => failure,
+        Ok(handled) => match handled.response {
+            ObjectStoreResponse::Preparing { transfer_id, .. } => {
+                match fixture.ask(
+                    Request::ReadChunk {
+                        transfer_id,
+                        offset: 0,
+                    },
+                    None,
+                ) {
+                    Err(failure) => failure,
+                    Ok(_) => panic!("the grown object was refused"),
+                }
+            }
+            other => panic!("{other:?}"),
+        },
+    };
+
+    assert!(
+        failure.error.to_string().contains("changed"),
+        "{}",
+        failure.error
+    );
+    assert_eq!(
+        *fixture
+            .store
+            .bounded_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![16]
+    );
+    assert_eq!(fixture.records().len(), 1);
+    assert_eq!(files(&fixture.directory), 0);
+}
+
+#[test]
+fn a_begin_that_resumes_after_its_owner_closed_is_refused() {
+    let fixture = Fixture::new();
+    fixture.store.no_ranges.store(true, Ordering::SeqCst);
+    let (head_entered, head_release) = fixture.store.hold_head();
+    let transfers = Arc::clone(&fixture.transfers);
+    let connection = fixture.connection.clone();
+    let reader = std::thread::spawn(move || {
+        transfers
+            .handle(
+                "session",
+                &connection,
+                Request::ReadBegin {
+                    bucket: "b".to_string(),
+                    key: "k".to_string(),
+                    range: None,
+                },
+                Box::new(|_| None),
+            )
+            .map(|handled| handled.response)
+    });
+    head_entered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("head entered");
+    fixture.transfers.close_owner("session");
+    head_release.send(()).expect("resume");
+
+    let outcome = reader.join().expect("joined");
+
+    assert!(
+        outcome.is_err(),
+        "a begin after its owner closed was admitted: {outcome:?}"
+    );
+    assert_eq!(files(&fixture.directory), 0);
+    assert!(fixture.records().is_empty());
+    assert!(
+        fixture
+            .transfers
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .transfers
+            .is_empty(),
+        "a transfer was left behind"
+    );
 }
 
 /// The handles of files still open in `directory`, where the platform shows them.

@@ -27,6 +27,7 @@ pub(super) struct Bucket {
     objects: Mutex<BTreeMap<String, (Vec<u8>, u64)>>,
     replacement: Mutex<Option<(usize, Vec<u8>)>>,
     pub(super) no_ranges: AtomicBool,
+    pub(super) no_version: AtomicBool,
     pub(super) refuse_upload: AtomicBool,
     pub(super) refuse_download: AtomicBool,
     pub(super) panic_in_transfer: AtomicBool,
@@ -151,12 +152,15 @@ impl ObjectStoreConnection for FakeConnection {
     fn head_object(&self, _bucket: &str, key: &str) -> Result<ObjectMetadata, DbError> {
         self.database.record("head_object");
         let stored = self.database.bucket.revision(key);
+        let no_version = self.database.bucket.no_version.load(Ordering::SeqCst);
         Ok(ObjectMetadata {
             key: key.to_string(),
             size_bytes: stored.map_or(7, |(size, _)| size),
             content_type: None,
             last_modified: None,
-            etag: stored.map(|(_, revision)| revision.to_string()),
+            etag: (!no_version)
+                .then(|| stored.map(|(_, revision)| revision.to_string()))
+                .flatten(),
             storage_class: None,
             encryption: None,
             version_count: None,
