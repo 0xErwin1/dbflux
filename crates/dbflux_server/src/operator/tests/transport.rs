@@ -272,4 +272,10 @@ async fn compacting_moves_the_tail_out_of_the_old_allocation() {
         "the compacted buffer is a new allocation: {} vs {old_capacity}",
         reader.buffered_capacity()
     );
+    client_write
+        .write_all(b"\n")
+        .await
+        .expect("finish the tail frame");
+    let next = reader.read_frame().await.expect("read").expect("open");
+    assert_eq!(next.as_slice(), sentinel);
 }

@@ -146,8 +146,6 @@ impl Tunnel {
     }
 
     fn close(&self) -> Result<DriverResponseBody, RpcError> {
-        self.close_on_drop
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         let mut notices = Vec::new();
         let closed = self.ask(
             OperatorOp::CloseSession {
@@ -158,8 +156,18 @@ impl Tunnel {
         self.report(notices);
 
         match closed? {
-            OperatorReply::SessionClosed { .. } => Ok(DriverResponseBody::SessionClosed),
-            OperatorReply::Error { code, message, .. } => Err(self.refusal(&code, &message)),
+            OperatorReply::SessionClosed { .. } => {
+                self.close_on_drop
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(DriverResponseBody::SessionClosed)
+            }
+            OperatorReply::Error { code, message, .. } => {
+                if code == error_code::SESSION_NOT_FOUND {
+                    self.close_on_drop
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(self.refusal(&code, &message))
+            }
             _ => Err(self.unexpected("a close")),
         }
     }

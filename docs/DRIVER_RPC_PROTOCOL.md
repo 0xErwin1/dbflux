@@ -323,7 +323,7 @@ A host refuses these requests on a session that negotiated an older minor with `
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-A request that fails is answered with `Failed { failure, refused }`: `failure` holds the kind of the error, its message and whether it may be retried, and `refused` says a rule turned it down before the store was called.
+A dispatched store request that fails is answered with `Failed { failure, refused }`: `failure` holds the kind of the error, its message and whether it may be retried, and `refused` says a rule turned it down before the store was called. On a linked-machine channel, opening a session in a region and machine policy refusals can instead return outer operator errors such as `invalid_request` or `read_only`.
 
 **Values.** A value travels only in `GetValue`'s answer and in `PutValue` and `Create`, as `Text` (a plain string) or `Binary` (raw bytes on the driver socket, base64 where the messages are JSON). Both sides hold it in types that are redacted from `Debug` and wiped on drop. A request or answer carries at most 1 MiB of value. Errors are scrubbed of payloads, descriptions and tag values, not of everything the request sent.
 
@@ -331,7 +331,7 @@ A request that fails is answered with `Failed { failure, refused }`: `failure` h
 
 **Region.** `OpenInRegion` is sent instead of `OpenSession` by a client of a server that holds the profile. The server moves the session's copy of the profile to the region and keeps everything else; the saved profile does not change. The region must be a region name that starts with a lowercase letter and stays in the saved profile's partition (lowercase letters, digits and hyphens, at most 32). An external driver host does not serve it.
 
-A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). On such a session `IpcConnection` clears `SECRET_STORE` and `REGION_SWITCH` and sends nothing. `IpcConnection` sends `Stores` once when the session opens.
+A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). On such a session `IpcConnection` clears `SECRET_STORE` and `REGION_SWITCH` and sends nothing. `IpcConnection` sends `Stores` once when the session opens if the session negotiated driver RPC protocol 1.13 or newer and the driver declares `SECRET_STORE`; otherwise it sends none.
 
 ## Auth-provider RPC contract
 

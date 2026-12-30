@@ -10,7 +10,10 @@ use dbflux_ipc::daemon_socket::{
 };
 use dbflux_ipc::driver_protocol::{DriverRequestBody, DriverResponseBody};
 
-use super::{CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY, Tunnel};
+use super::{
+    CLOSE_RATE_WAITS, CURSOR_UNAVAILABLE_KEY, HARD_CAP_CAUSE_KEY, HARD_CAP_ROWS_KEY, MACHINE_KEY,
+    Tunnel, close_dropped_session,
+};
 use crate::test_support::replies::{challenge, driver_response, error, executed, page, rows};
 use crate::test_support::{
     FakeMachine, FakePrompter, FakeSink, driver, driver_noticing, remote_profile,
@@ -813,22 +816,59 @@ fn a_rate_limited_close_of_a_dropped_session_is_sent_again() {
 }
 
 #[test]
-fn a_close_of_a_dropped_session_never_waits_long_on_rate_limits() {
+fn a_close_of_a_dropped_session_finishes_after_the_bounded_retries() {
     let transport = CloseTransport::new(vec![error(error_code::RATE_LIMITED, "slow down"); 50]);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker_transport = transport.clone();
+    std::thread::spawn(move || {
+        close_dropped_session(worker_transport, "s-1");
+        done_tx.send(()).expect("the test listens");
+    });
 
-    drop(dropped_tunnel(transport.clone()));
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the close worker finishes within its bound");
+    assert_eq!(transport.closes(), CLOSE_RATE_WAITS + 1);
+}
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        if transport.closes() > 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+#[test]
+fn an_explicit_rate_limited_close_keeps_drop_cleanup_enabled() {
+    let transport = CloseTransport::new(vec![
+        error(error_code::RATE_LIMITED, "slow down"),
+        OperatorReply::SessionClosed {
+            session_id: "s-1".to_string(),
+        },
+    ]);
+    let tunnel = dropped_tunnel(transport.clone());
+
+    assert!(tunnel.close().is_err(), "the first close is rate limited");
+    drop(tunnel);
+
+    wait_for_closes(&transport, 2);
+}
+
+#[test]
+fn an_explicit_close_that_finished_or_is_gone_does_not_close_on_drop() {
+    for reply in [
+        OperatorReply::SessionClosed {
+            session_id: "s-1".to_string(),
+        },
+        error(error_code::SESSION_NOT_FOUND, "gone"),
+    ] {
+        let transport = CloseTransport::new(vec![
+            reply,
+            OperatorReply::SessionClosed {
+                session_id: "s-1".to_string(),
+            },
+        ]);
+        let tunnel = dropped_tunnel(transport.clone());
+
+        let _closed = tunnel.close();
+        drop(tunnel);
+
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(transport.closes(), 1);
     }
-    // It retries a bounded few times, then gives the session up.
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(transport.closes() > 1, "rate limits are retried");
-    assert!(transport.closes() <= 10, "the retry is bounded");
 }
 
 #[test]

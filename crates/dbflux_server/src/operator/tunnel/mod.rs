@@ -660,7 +660,7 @@ impl OperatorServer {
         let failed = !matches!(
             &outcome,
             Ok(Answer { body, .. }) if !matches!(body, DriverResponseBody::Error(_))
-                && secret_store::failure_of(body).is_none()
+                && secret_store::failure_of(body).is_none_or(|(_, refused)| refused)
         );
         let outcome = match (failed.then(|| end_failed_hop(&session)).flatten(), outcome) {
             (Some(_), Err(challenge)) if challenge.confirmation.is_some() => Err(challenge),

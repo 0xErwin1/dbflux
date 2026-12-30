@@ -614,6 +614,23 @@ impl dbflux_core::StreamDialer for DyingHop {
 }
 
 /// Makes the session's hop report dead once the store call toggles it.
+fn arm_dead_hop(harness: &Harness, session: &str) {
+    let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let operator = harness
+        .server
+        .sessions
+        .lock()
+        .expect("sessions")
+        .get(session)
+        .cloned()
+        .expect("the session exists");
+    *operator
+        .lease
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(std::sync::Arc::new(DyingHop(dead)));
+}
+
 fn arm_dying_hop(harness: &Harness, session: &str) {
     let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     harness
@@ -889,8 +906,9 @@ async fn a_failed_read_keeps_the_store_fields_in_its_reply_alone() {
 }
 
 /// No row of a store request holds words of a store, its driver or a panic:
-/// only the fixed texts. A value submitted by a write never appears in an
-/// error, a log line or an audit row.
+/// only the fixed texts. A value submitted by a write never appears in a
+/// reply, a captured log record or an audit row. The default Rust panic hook
+/// writes a panic's payload to stderr, which this test does not capture.
 #[tokio::test]
 async fn a_store_error_or_panic_never_puts_its_words_in_a_row_or_a_reply() {
     capture_logs();
@@ -955,6 +973,31 @@ async fn a_store_error_or_panic_never_puts_its_words_in_a_row_or_a_reply() {
     for row in harness.audit_rows().await {
         assert!(!format!("{row:?}").contains(MARKER), "{row:?}");
     }
+}
+
+/// A store refusal is not replaced by a dead hop: the store did not change
+/// anything, so the reply and the row stay a refusal.
+#[tokio::test]
+async fn a_refused_store_reply_survives_a_dead_hop() {
+    let (harness, mut peer, session) = open(setup()).await;
+    arm_dead_hop(&harness, &session);
+
+    let request = json!({"Delete": {"store_id": FLAT, "request": {
+        "Irreversible": {"name": "app/db", "confirmation": "app/db"},
+    }}});
+    let answer = send(&mut peer, &session, request).await;
+
+    assert_eq!(answer["type"], "driver_response", "{answer}");
+    assert_eq!(
+        answer["body"]["SecretStore"]["Failed"]["refused"], true,
+        "{answer}"
+    );
+    let row = last_row(&harness).await;
+    assert_eq!(
+        row.action.as_deref(),
+        Some("secret_delete_refused"),
+        "{row:?}"
+    );
 }
 
 /// A hop that died during a read or a change keeps the tunnel's own error,

@@ -1852,6 +1852,8 @@ a panic.
   connection failure, never a panic's words.
 - A panic or internal error in a read after reaching the store answers the fixed text
   `the store request failed after it reached the store`.
+- These guarantees cover replies, captured log records and audit rows. The default
+  Rust panic hook still writes a panic's payload to stderr, as for a local connection.
 - A dead hop, a required sign-in, a locked store or a challenge keeps its own error
   code and words, for reads and changes.
 - A failed `GetValue` answers the desktop with the store's own message, detail, hint,

@@ -465,7 +465,7 @@ Un host rechaza estas solicitudes en una sesión que negoció una versión menor
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-Una solicitud que falla se responde con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén.
+Una solicitud despachada al almacén que falla se responde con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén. En un canal de máquina enlazada, abrir una sesión en una región y los rechazos de política de la máquina pueden responder en cambio con errores externos del operador, como `invalid_request` o `read_only`.
 
 **Valores.** Un valor viaja solo en la respuesta de `GetValue` y en `PutValue` y `Create`, como `Text` (una cadena simple) o `Binary` (bytes sin codificar en el socket del driver, base64 donde los mensajes son JSON). Ambos lados lo guardan en tipos que `Debug` oculta y que se borran al liberarse. Una solicitud o respuesta lleva como máximo 1 MiB de valor. De los errores se eliminan los payloads, las descripciones y los valores de las etiquetas, no todo lo que envió la solicitud.
 
@@ -473,7 +473,7 @@ Una solicitud que falla se responde con `Failed { failure, refused }`: `failure`
 
 **Región.** Un cliente de un servidor que guarda el perfil envía `OpenInRegion` en lugar de `OpenSession`. El servidor mueve la copia de la sesión del perfil a esa región y conserva todo lo demás; el perfil guardado no cambia. La región debe ser un nombre de región que empiece con una letra minúscula y siga en la partición del perfil guardado (letras minúsculas, dígitos y guiones, 32 como máximo). Un host de driver externo no la atiende.
 
-Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). En una sesión así `IpcConnection` retira `SECRET_STORE` y `REGION_SWITCH` y no envía nada. `IpcConnection` envía `Stores` una vez al abrir la sesión.
+Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). En una sesión así `IpcConnection` retira `SECRET_STORE` y `REGION_SWITCH` y no envía nada. `IpcConnection` envía `Stores` una vez al abrir la sesión si la sesión negoció el protocolo RPC de driver 1.13 o posterior y el driver declara `SECRET_STORE`; si no, no envía ninguno.
 
 ## Contrato RPC de auth-provider
 

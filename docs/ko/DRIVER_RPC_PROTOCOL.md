@@ -323,7 +323,7 @@ v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` �
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-실패한 요청은 `Failed { failure, refused }`로 응답합니다. `failure`에는 오류의 종류, 메시지, 재시도 가능 여부가 담기고, `refused`는 저장소를 호출하기 전에 규칙이 요청을 거부했음을 뜻합니다.
+디스패치된 저장소 요청이 실패하면 `Failed { failure, refused }`로 응답합니다. `failure`에는 오류의 종류, 메시지, 재시도 가능 여부가 담기고, `refused`는 저장소를 호출하기 전에 규칙이 요청을 거부했음을 뜻합니다. 연결된 머신 채널에서는 리전에서 세션을 여는 요청과 머신 정책 거부가 대신 `invalid_request` 또는 `read_only` 같은 외부 오퍼레이터 오류로 응답할 수 있습니다.
 
 **값.** 값은 `GetValue`의 응답과 `PutValue`, `Create`에서만 `Text`(일반 문자열) 또는 `Binary`(드라이버 소켓에서는 원시 바이트, 메시지가 JSON인 곳에서는 base64)로 전달됩니다. 양쪽 모두 `Debug`에서 가려지고 해제될 때 지워지는 타입에 값을 보관합니다. 요청이나 응답에 담기는 값은 최대 1 MiB입니다. 오류에서는 페이로드, 설명, 태그 값을 제거하며 요청이 보낸 모든 내용을 제거하지는 않습니다.
 
@@ -331,7 +331,7 @@ v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` �
 
 **리전.** 프로필을 보관하는 서버의 클라이언트는 `OpenSession` 대신 `OpenInRegion`을 보냅니다. 서버는 세션의 프로필 사본을 해당 리전으로 옮기고 나머지는 모두 유지하며 저장된 프로필은 바뀌지 않습니다. 리전은 소문자로 시작하는 리전 이름이어야 하고 저장된 프로필과 같은 파티션에 있어야 합니다(소문자, 숫자, 하이픈, 최대 32자). 외부 드라이버 호스트는 이를 처리하지 않습니다.
 
-더 낮은 마이너 버전을 협상한 세션에서 호스트는 이 요청을 `VersionMismatch`(`secret store requests require driver RPC protocol 1.13 or newer`)로 거부합니다. 그런 세션에서 `IpcConnection`은 `SECRET_STORE`와 `REGION_SWITCH`를 지우고 아무것도 보내지 않습니다. `IpcConnection`은 세션을 열 때 `Stores`를 한 번 보냅니다.
+더 낮은 마이너 버전을 협상한 세션에서 호스트는 이 요청을 `VersionMismatch`(`secret store requests require driver RPC protocol 1.13 or newer`)로 거부합니다. 그런 세션에서 `IpcConnection`은 `SECRET_STORE`와 `REGION_SWITCH`를 지우고 아무것도 보내지 않습니다. `IpcConnection`은 세션이 드라이버 RPC 1.13 이상을 협상하고 드라이버가 `SECRET_STORE`를 선언한 경우에만 세션을 열 때 `Stores`를 한 번 보냅니다. 그렇지 않으면 보내지 않습니다.
 
 ## 인증 프로바이더 RPC 계약
 
