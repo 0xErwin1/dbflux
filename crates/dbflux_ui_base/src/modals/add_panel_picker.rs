@@ -3,7 +3,7 @@ use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::actions::{ScrollDown, ScrollToBottom, ScrollToTop, ScrollUp};
 use dbflux_components::chart::ChartKind;
 use dbflux_components::composites::{inline_tab, inline_tab_bar};
-use dbflux_components::controls::{Button, GpuiInput as Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, FieldFrame, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal::{Modal, ModalFocus};
 use dbflux_components::primitives::Text;
@@ -1082,7 +1082,6 @@ impl ModalAddPanelPicker {
             .child(Input::new(&self.query_name_input))
             .into_any_element();
 
-        let theme = cx.theme();
         let query_row = div()
             .flex()
             .flex_col()
@@ -1092,24 +1091,23 @@ impl ModalAddPanelPicker {
                     .into_any_element(),
             )
             .child(
-                query_container
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(Radii::SM)
-                    .bg(theme.background)
-                    .h(px(320.0))
-                    .p(Spacing::SM)
-                    .overflow_hidden()
-                    .child(
-                        self.query_vim
-                            .editor(false)
-                            .w_full()
-                            .h_full()
-                            .font_family(dbflux_components::fonts::editor_family(cx))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(FontSizes::BASE),
-                    )
-                    .into_any_element(),
+                query_container.h(px(320.0)).child(
+                    FieldFrame::area()
+                        .focus_within(&self.query_vim.input().read(cx).focus_handle(cx))
+                        .size_full()
+                        .p(Spacing::SM)
+                        .overflow_hidden()
+                        .child(
+                            self.query_vim
+                                .editor(false)
+                                .appearance(false)
+                                .w_full()
+                                .h_full()
+                                .font_family(dbflux_components::fonts::editor_family(cx))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(FontSizes::BASE),
+                        ),
+                ),
             )
             .children(self.query_vim.render_indicator(cx))
             .into_any_element();

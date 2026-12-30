@@ -20,7 +20,6 @@ pub(crate) fn render_group_by(
     use crate::labels::agg_fn_display;
     use crate::query_builder::panel::AGG_FN_ORDER;
     use dbflux_components::controls::{Button, Input};
-    use dbflux_components::tokens::{Heights, Radii};
     use dbflux_core::AggFn;
     use gpui::prelude::*;
     use gpui_component::ActiveTheme;
@@ -103,7 +102,6 @@ pub(crate) fn render_group_by(
 
     for (i, row) in aggregate_rows.iter().enumerate() {
         let is_count_star = row.function == AggFn::CountStar;
-        let theme = cx.theme().clone();
 
         let aggregate_row = row_id::aggregate(i);
         let mut row_div = mark
@@ -117,13 +115,8 @@ pub(crate) fn render_group_by(
             row_div = row_div.child(
                 mark.ring(&aggregate_row, "function", div())
                     .w(gpui::px(110.0))
-                    .h(Heights::BUTTON)
                     .flex_shrink_0()
-                    .rounded(Radii::SM)
-                    .border_1()
-                    .border_color(theme.input)
-                    .bg(theme.background)
-                    .child(fn_dd),
+                    .child(super::compact_select(fn_dd, cx)),
             );
         }
 

@@ -3,6 +3,7 @@
 mod button;
 mod checkbox;
 mod dropdown;
+mod field_frame;
 mod input;
 mod input_decorations;
 mod key_capture;
@@ -21,6 +22,8 @@ pub use checkbox::Checkbox;
 pub use dropdown::{
     BadgeLabel, Dropdown, DropdownDismissed, DropdownItem, DropdownSelectionChanged, LabelSegment,
 };
+pub use field_frame::FieldFrame;
+pub(crate) use input::field_shape;
 pub use input::{
     CodeActionProvider, CompletionProvider, GpuiInput, INPUT_CONTEXT, Input, InputContentType,
     InputEnter, InputEscape, InputEvent, InputIndentInline, InputMoveDown, InputMoveUp,

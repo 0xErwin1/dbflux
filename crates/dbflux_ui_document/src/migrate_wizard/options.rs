@@ -7,13 +7,12 @@
 //! never sees the control, it is not an error state. Per-table mapping mode
 //! lives in the Tables Mapping grid (`mapping.rs`), not here.
 
-use dbflux_components::controls::{Checkbox, GpuiInput as Input, InputEvent, InputState};
+use dbflux_components::controls::{Checkbox, Input, InputEvent, InputState};
 use dbflux_components::primitives::{FocusShape, Text, focus_ring};
 use dbflux_components::tokens::{ChamferCut, Spacing};
 use dbflux_core::keymap_types::Command;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::Sizable;
 
 const DEFAULT_SEGMENT_SIZE: u32 = 500;
 const SEGMENT_SIZE_INPUT_WIDTH: Pixels = px(160.0);

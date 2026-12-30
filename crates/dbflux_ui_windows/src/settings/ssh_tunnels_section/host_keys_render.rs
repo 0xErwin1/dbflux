@@ -5,8 +5,9 @@
 
 use super::*;
 use crate::settings::ssh_tunnels::host_key_filter::highlight_ranges;
-use dbflux_components::primitives::{Chamfer, ChamferRing, Kbd};
-use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields};
+use dbflux_components::controls::FieldFrame;
+use dbflux_components::primitives::Kbd;
+use dbflux_components::tokens::ChromeColors;
 use gpui_component::scroll::ScrollableElement;
 use std::ops::Range;
 
@@ -122,25 +123,8 @@ impl SshTunnelsSection {
                 && self.ssh_form_field == SshFormField::HostKeySearch);
         let has_query = !self.host_key_query.is_empty();
 
-        let mut shape = Chamfer::new(ChamferCut::CONTROL)
-            .fill(theme.background)
-            .border(theme.border);
-        if focused {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
-
-        div()
-            .id("ssh-host-keys-search")
-            .relative()
-            .flex()
-            .items_center()
-            .gap(Fields::GAP)
-            .h(Fields::HEIGHT)
-            .px(Fields::PADDING_X)
-            .mt(Spacing::XXS)
-            .mb(Spacing::SM)
-            .text_size(Fields::TEXT)
-            .child(shape)
+        let field = FieldFrame::row()
+            .focused(focused)
             .child(
                 Icon::new(AppIcon::Search)
                     .size(SettingsMetrics::NAV_SEARCH_ICON)
@@ -172,7 +156,13 @@ impl SshTunnelsSection {
                         .on_click(cx.listener(|this, _, _, cx| this.clear_host_key_filter(cx))),
                     )
                     .child(Kbd::new("Esc"))
-            })
+            });
+
+        div()
+            .id("ssh-host-keys-search")
+            .mt(Spacing::XXS)
+            .mb(Spacing::SM)
+            .child(field)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

@@ -14,7 +14,7 @@ use crate::secret_store::view::{
     dialog_modal, new_tag_row,
 };
 use crate::secret_store::{SecretRowKey, SecretStoreDocument};
-use dbflux_components::controls::{Button, Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, FieldFrame, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::parts::modal_field;
 use dbflux_components::primitives::Text;
@@ -764,22 +764,23 @@ impl SecretStoreDocument {
 /// automation reads, so neither the typed value nor its length leaves the
 /// dialog.
 fn render_value_input(value: &Entity<TextareaState>, locked: bool, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-
     div()
         .id("secret-create-value")
         .aria_hidden(true)
         .frame_redacted(true)
-        .p(Spacing::SM)
-        .border_1()
-        .border_color(theme.border)
         .child(
-            Textarea::new(value)
+            FieldFrame::area()
+                .focus_within(&value.read(cx).focus_handle(cx))
                 .disabled(locked)
-                .redacted(true)
-                .appearance(false)
-                .bordered(false)
-                .w_full(),
+                .p(Spacing::SM)
+                .child(
+                    Textarea::new(value)
+                        .disabled(locked)
+                        .redacted(true)
+                        .appearance(false)
+                        .bordered(false)
+                        .w_full(),
+                ),
         )
 }
 

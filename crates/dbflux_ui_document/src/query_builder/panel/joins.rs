@@ -179,6 +179,7 @@ impl QueryBuilderPanel {
                         .items(kind_items)
                         .selected_index(kind_selected)
                         .toolbar_style(true)
+                        .framed_trigger(dbflux_components::tokens::Heights::ROW_COMPACT)
                 });
 
                 let idx_for_kind = i;
@@ -514,6 +515,7 @@ impl QueryBuilderPanel {
                     .items(items)
                     .selected_index(selected)
                     .toolbar_style(true)
+                    .framed_trigger(dbflux_components::tokens::Heights::ROW_COMPACT)
             });
             let id_for_sub = node_id;
             let sub = cx.subscribe(

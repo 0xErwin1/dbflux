@@ -450,8 +450,8 @@ The signature shape is a 45° cut on the **top-left and bottom-right** corners (
 | Cut | Token | Applies to |
 |---|---|---|
 | 4 px | `ChamferCut::KEYCAP` | keycaps, badges, env tags, counters, checkboxes, segmented thumb |
-| 6 px | `ChamferCut::CONTROL` | 24–30 px controls: buttons, inputs, selects, icon buttons, segmented track, command search, document tab chips, status chips |
-| 8 px | `ChamferCut::INPUT` | result tabs (top-left only), banners, the 34 px filter field, modal code blocks |
+| 6 px | `ChamferCut::CONTROL` | 24–34 px controls: buttons, inputs and every other field (`FieldFrame`), selects, icon buttons, segmented track, command search, document tab chips, status chips |
+| 8 px | `ChamferCut::INPUT` | result tabs (top-left only), banners, modal code blocks |
 | 10 px | `ChamferCut::LARGE_CONTROL` | 44 px buttons |
 | 12 px | `ChamferCut::OVERLAY` | menus, popovers, dropdown lists, toasts |
 | 14 px | `ChamferCut::CARD` | cards, islands |

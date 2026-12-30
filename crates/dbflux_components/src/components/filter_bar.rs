@@ -24,7 +24,7 @@
 //! 3. Call `state.dispatch()` from `dispatch_command` when toolbar is active.
 //! 4. In render, build the element with `FilterBar::new(&state).render(cx)`.
 
-use crate::controls::{Dropdown, InputState};
+use crate::controls::{Dropdown, FieldFrame, InputState};
 use crate::icons::AppIcon;
 use crate::primitives::{Chamfer, ChamferRing, FOCUS_RING_SELECTOR, Icon, WhenFocusVisible};
 use crate::tokens::{ChamferCut, ChromeColors, Fields, FontSizes, Heights, Radii, Spacing};
@@ -372,11 +372,10 @@ impl<'a> FilterBar<'a> {
 /// filter keyword and its editor, and on its right, past a divider, the limit
 /// keyword and its value.
 ///
-/// Layout from the table screen: `Fields::FILTER_HEIGHT` tall, cut
-/// `ChamferCut::INPUT`, ground fill with a 1 px `theme.input` line, the data
-/// face at `FontSizes::BASE`, keywords bold in the tint. The editor and the
-/// limit value are frameless children supplied by the host, which owns their
-/// state and events.
+/// Layout from the table screen: `Fields::FILTER_HEIGHT` tall, the
+/// [`FieldFrame`] shape, the data face at `FontSizes::BASE`, keywords bold in
+/// the tint. The editor and the limit value are frameless children supplied by
+/// the host, which owns their state and events.
 ///
 /// Focus: the field's ring (inset tint) marks the filter part; a ring around
 /// the limit value marks the limit part; an error replaces the field's ring
@@ -449,15 +448,12 @@ impl RenderOnce for FilterField {
         let tint = ChromeColors::tint(theme);
         let has_filter = self.filter.is_some();
 
-        let mut shape = Chamfer::new(ChamferCut::INPUT)
-            .fill(theme.background)
-            .border(theme.input);
-
-        if self.error {
-            shape = shape.ring(ChamferRing::outline(theme.danger));
-        } else if self.filter_focused {
-            shape = shape.ring(ChamferRing::focus(tint));
-        }
+        let frame = FieldFrame::new()
+            .error(self.error)
+            .ringed_errors()
+            .focused(self.filter_focused)
+            .absolute()
+            .inset_0();
 
         let keyword = |text: SharedString| {
             div()
@@ -479,7 +475,7 @@ impl RenderOnce for FilterField {
             .font_family(crate::fonts::editor_family(cx))
             .text_size(FontSizes::BASE)
             .text_color(theme.accent_foreground)
-            .child(shape)
+            .child(frame)
             .when_some(self.filter, |this, (filter_keyword, editor)| {
                 this.child(
                     Icon::new(AppIcon::ListFilter)
@@ -537,9 +533,9 @@ fn render_item(
     item: &FilterBarItem,
     ring_active: bool,
     theme: &gpui_component::theme::Theme,
-    _cx: &App,
+    cx: &App,
 ) -> AnyElement {
-    use crate::controls::Input;
+    use crate::controls::{Input, date_field};
     use crate::primitives::Text;
 
     match item {
@@ -591,7 +587,14 @@ fn render_item(
                     .min_w(px(220.0))
                     .rounded(Radii::SM)
                     .relative()
-                    .child(gpui_component::date_picker::DatePicker::new(date_picker).small())
+                    .child(
+                        date_field(
+                            date_picker,
+                            gpui_component::date_picker::DatePicker::new(date_picker).small(),
+                            cx,
+                        )
+                        .w_full(),
+                    )
                     .when(ring_active, |d| d.child(focus_frame(theme))),
             )
             .into_any_element(),

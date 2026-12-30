@@ -9,7 +9,7 @@
 //! accessible via accessors so that embedders (e.g. `AuditDocument`) can
 //! still reference them in `FilterBarItem` lists for keyboard navigation.
 
-use crate::controls::{Dropdown, DropdownItem, DropdownSelectionChanged};
+use crate::controls::{Dropdown, DropdownItem, DropdownSelectionChanged, date_field};
 use crate::primitives::Text;
 use gpui::prelude::*;
 use gpui::{App, Entity, EventEmitter, Subscription, Window};
@@ -413,21 +413,23 @@ impl TimeRangePanel {
     pub fn custom_picker_slots(
         &self,
         date_picker_width: gpui::Pixels,
-        _cx: &gpui::App,
+        cx: &gpui::App,
     ) -> CustomPickerSlots {
         use gpui::{div, px};
 
         CustomPickerSlots {
             date_picker: div()
                 .w(date_picker_width)
-                .child(
+                .child(date_field(
+                    &self.custom_date_range_picker,
                     DatePicker::new(&self.custom_date_range_picker)
                         .small()
                         .placeholder(dbflux_i18n::t!(
                             "common.time_range.picker.date_range_placeholder"
                         ))
                         .number_of_months(2),
-                )
+                    cx,
+                ))
                 .into_any_element(),
             from_label: Text::caption(dbflux_i18n::t!("common.time_range.picker.from"))
                 .into_any_element(),

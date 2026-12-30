@@ -1,5 +1,6 @@
 use crate::app_state_entity::AppStateEntity;
 use dbflux_components::actions as component_actions;
+use dbflux_components::controls::FieldFrame;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
 use dbflux_components::primitives::{Icon, Text};
@@ -667,13 +668,20 @@ impl Render for SqlPreviewModal {
                     .max_h(px(300.0))
                     .overflow_hidden()
                     .child(
-                        self.sql_display_vim
-                            .editor(false)
-                            .w_full()
-                            .h_full()
-                            .font_family(dbflux_components::fonts::editor_family(cx))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(FontSizes::BASE),
+                        FieldFrame::area()
+                            .focus_within(&self.sql_display_vim.input().read(cx).focus_handle(cx))
+                            .size_full()
+                            .overflow_hidden()
+                            .child(
+                                self.sql_display_vim
+                                    .editor(false)
+                                    .appearance(false)
+                                    .w_full()
+                                    .h_full()
+                                    .font_family(dbflux_components::fonts::editor_family(cx))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(FontSizes::BASE),
+                            ),
                     ),
             )
             .top_offset(px(80.0));

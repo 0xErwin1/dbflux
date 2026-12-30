@@ -3,16 +3,16 @@ use super::{
 };
 use crate::settings::layout;
 use crate::tokens::{FormMetrics, SettingsMetrics};
-use dbflux_components::controls::{Button, Input, InputState};
+use dbflux_components::controls::{Button, FieldFrame, Input, InputState};
 use dbflux_components::icons::AppIcon;
-use dbflux_components::primitives::{Badge, BadgeTone, Chamfer, Icon, Text};
-use dbflux_components::tokens::{ChamferCut, Spacing, ui};
+use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
+use dbflux_components::tokens::{Spacing, ui};
 use dbflux_storage::SnippetRecord;
 use dbflux_ui_base::sync::{read_only_banner, read_only_line};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_component::ActiveTheme;
 use gpui_component::input::Editor;
-use gpui_component::{ActiveTheme, Theme};
 
 /// Height of the body editor: about eight lines of the editor font.
 const BODY_EDITOR_HEIGHT: Rems = ui(180.0);
@@ -274,27 +274,20 @@ impl SnippetsSection {
 
     /// The body editor with its error and hint: the frame turns danger-colored
     /// while the body has an error.
-    fn render_body_block(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    fn render_body_block(&self, cx: &mut Context<Self>) -> Div {
         let body_editor = self.field_press(
             SnippetFormField::Body,
             layout::cursor_ring(
                 self.is_cursor_on(SnippetFormField::Body),
-                div()
-                    .relative()
+                FieldFrame::area()
+                    .focus_within(&self.input_body.read(cx).focus_handle(cx))
+                    .error(self.errors.body.is_some())
                     .w_full()
                     .h(BODY_EDITOR_HEIGHT)
                     .font_family(dbflux_components::fonts::editor_family(cx))
                     .child(
-                        Chamfer::new(ChamferCut::CONTROL)
-                            .fill(theme.background)
-                            .border(if self.errors.body.is_some() {
-                                theme.danger
-                            } else {
-                                theme.border
-                            }),
-                    )
-                    .child(
                         Editor::new(&self.input_body)
+                            .appearance(false)
                             .bordered(false)
                             .disabled(self.form_read_only(cx).is_some())
                             .size_full(),
@@ -378,7 +371,7 @@ impl SnippetsSection {
             cx,
         );
 
-        let body_block = self.render_body_block(&theme, cx);
+        let body_block = self.render_body_block(cx);
 
         // Said for a built-in too: it is why no new snippet can be made.
         let notice = self.read_only_reason(cx).and_then(|reason| {

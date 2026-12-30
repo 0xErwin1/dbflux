@@ -6,7 +6,7 @@
 use dbflux_components::composites::{
     Breadcrumb, BreadcrumbSegment, MenuItem, menu_frame, menu_row,
 };
-use dbflux_components::controls::{Button, Input};
+use dbflux_components::controls::{Button, FieldFrame, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Chamfer, Icon, Kbd, SegmentedControl, SegmentedItem};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, CollectionMetrics, Spacing, ui};
@@ -98,11 +98,7 @@ impl DataGridPanel {
                 Some(width) => slot.w(width).flex_shrink_0(),
                 None => slot.flex_1().min_w(FILTER_SLOT_MIN_WIDTH),
             })
-            .child(
-                Chamfer::new(ChamferCut::CONTROL)
-                    .fill(theme.background)
-                    .border(theme.input),
-            )
+            .child(FieldFrame::new().absolute().inset_0())
             .child(
                 div()
                     .id(SharedString::from(format!("{id}-label")))

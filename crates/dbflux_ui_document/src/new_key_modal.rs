@@ -4,7 +4,7 @@ use dbflux_components::components::form_navigation::{
 };
 use dbflux_components::controls::Button;
 use dbflux_components::controls::{Dropdown, DropdownItem, DropdownSelectionChanged};
-use dbflux_components::controls::{GpuiInput as Input, InputState};
+use dbflux_components::controls::{Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
 use dbflux_components::primitives::{FocusShape, focus_ring};
@@ -13,7 +13,7 @@ use dbflux_components::tokens::ChamferCut;
 use dbflux_components::tokens::{FontSizes, Heights, Radii, Spacing};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::ActiveTheme;
 
 // ---------------------------------------------------------------------------
 // Public types

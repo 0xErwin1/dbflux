@@ -1,7 +1,9 @@
+use dbflux_components::controls::FieldFrame;
 use dbflux_components::fonts::ui_px;
-use dbflux_components::tokens::{self, Borders, FontSizes, Heights};
+use dbflux_components::tokens::{self, FontSizes, Heights};
 use gpui::{
-    AbsoluteLength, App, Context, Entity, FontWeight, Pixels, Styled as _, Subscription, px,
+    AbsoluteLength, App, Context, Entity, Focusable as _, FontWeight, ParentElement as _, Pixels,
+    Styled as _, Subscription, px,
 };
 use gpui_component::input::EditorState;
 use lsp_types::{
@@ -189,45 +191,25 @@ pub(crate) fn new_single_line_completion_state(
         .placeholder(placeholder)
 }
 
-/// Renders a single-line completion input as a one-row `Editor`.
+/// Renders a single-line completion input as a one-row framed `Editor`.
 ///
-/// Pairs with [`new_single_line_completion_state`]: same visual contract as
-/// the old `.small()` single-line input (24 px, DBFlux data font) while the
-/// underlying state is the `EditorState` the completion engine requires.
-pub(crate) fn single_line_completion_editor(
-    state: &Entity<EditorState>,
-    cx: &App,
-) -> gpui_component::input::Editor {
-    // gpui-component builds every `Editor` frame as `Size::Medium` and gives a
-    // multi-line code editor `Size::Medium::input_py()` of padding inside it.
-    // The frame exposes no size setter, so in a `ROW_COMPACT` row that padding
-    // pushes the single line of text past the bottom edge. A negative vertical
-    // padding cancels all but the leading the line box needs, plus the frame's
-    // border, which offsets the content box as well. That moves the content —
-    // text, caret, selection — back to the middle of the row while the frame's
-    // border and background stay on the row.
-    //
-    // The same negative padding grows the editor's hitbox past the visible row,
-    // so a click just above or below the field still focuses it. The controls
-    // sharing these rows sit beside the field, never over it, so the reachable
-    // area stays inside the toolbar.
-    let row_height = ui_px(cx, Heights::ROW_COMPACT);
-    let leading = (row_height - ui_px(cx, FontSizes::SM) * EDITOR_LINE_HEIGHT) / 2.0;
-
-    gpui_component::input::Editor::new(state)
-        .h(row_height)
-        .py(leading - EDITOR_INPUT_PADDING_Y - Borders::THIN)
-        .font_family(dbflux_components::fonts::editor_family(cx))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_size(FontSizes::SM)
+/// Pairs with [`new_single_line_completion_state`]: a `Heights::ROW_COMPACT`
+/// field shape in the data font, while the underlying state is the
+/// `EditorState` the completion engine requires.
+pub(crate) fn single_line_completion_editor(state: &Entity<EditorState>, cx: &App) -> FieldFrame {
+    FieldFrame::new()
+        .focus_within(&state.read(cx).focus_handle(cx))
+        .h(ui_px(cx, Heights::ROW_COMPACT))
+        .child(
+            frameless_single_line_completion_editor_sized(state, FontSizes::SM, cx)
+                .font_weight(gpui::FontWeight::MEDIUM),
+        )
 }
 
 /// Renders a single-line completion input as a frameless one-row `Editor`,
 /// for hosts that draw the field shape themselves (the table filter field).
 ///
-/// Same geometry as [`single_line_completion_editor`] minus the frame: no
-/// background, no border, so the vertical padding does not offset a border.
-/// Text is regular weight at `FontSizes::BASE`; the host sets the color.
+/// No background and no border. Text is regular weight at `FontSizes::BASE`; the host sets the color.
 pub(crate) fn frameless_single_line_completion_editor(
     state: &Entity<EditorState>,
     cx: &App,
@@ -240,6 +222,17 @@ pub(crate) fn frameless_single_line_completion_editor(
 ///
 /// Rem sizes resolve at the current interface size, because the vertical
 /// padding mixes them with gpui-component's fixed pixel input padding.
+///
+/// gpui-component builds every `Editor` frame as `Size::Medium` and gives a
+/// multi-line code editor `Size::Medium::input_py()` of padding inside it. The
+/// frame exposes no size setter, so in a `ROW_COMPACT` row that padding pushes
+/// the single line of text past the bottom edge. A negative vertical padding
+/// cancels all but the leading the line box needs, which moves the content
+/// (text, caret, selection) back to the middle of the row.
+///
+/// The same negative padding grows the editor's hitbox past the visible row,
+/// so a click just above or below the field still focuses it. The controls
+/// sharing these rows sit beside the field, never over it.
 pub(crate) fn frameless_single_line_completion_editor_sized(
     state: &Entity<EditorState>,
     text_size: impl Into<AbsoluteLength>,

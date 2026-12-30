@@ -6,7 +6,7 @@
 //! editor and Find or Run pipeline.
 
 use dbflux_components::composites::menu_frame;
-use dbflux_components::controls::{Button, Input};
+use dbflux_components::controls::{Button, FieldFrame, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
     Badge, BadgeTone, Chamfer, Icon, SegmentedControl, SegmentedItem, Text,
@@ -968,11 +968,7 @@ fn render_field_button(
         .h(Heights::ROW_COMPACT)
         .px(Spacing::SM)
         .cursor_pointer()
-        .child(
-            Chamfer::new(ChamferCut::CONTROL)
-                .fill(theme.background)
-                .border(theme.input),
-        )
+        .child(FieldFrame::new().select().absolute().inset_0())
         .child(
             div()
                 .flex_1()
@@ -1027,11 +1023,7 @@ fn render_operator_select(
         .h(Heights::ROW_COMPACT)
         .px(Spacing::SM)
         .cursor_pointer()
-        .child(
-            Chamfer::new(ChamferCut::CONTROL)
-                .fill(theme.background)
-                .border(theme.input),
-        )
+        .child(FieldFrame::new().select().absolute().inset_0())
         .child(
             div()
                 .flex_1()
@@ -2147,11 +2139,7 @@ fn render_accumulator_field(
         .h(Heights::ROW_COMPACT)
         .px(Spacing::SM)
         .cursor_pointer()
-        .child(
-            Chamfer::new(ChamferCut::CONTROL)
-                .fill(theme.background)
-                .border(theme.input),
-        )
+        .child(FieldFrame::new().select().absolute().inset_0())
         .child(
             div()
                 .flex_1()
