@@ -148,6 +148,10 @@ pub enum OperatorCapability {
     /// (with `cancel_profile_test`) and `list_drivers`. One capability, since
     /// the same window needs both and no build has one without the other.
     ConnectionForm,
+    /// `agent_session`: the connection may, once, turn into an MCP stream
+    /// served by the machine's agent engine for the named trusted client.
+    /// Advertised only when the daemon has an agent engine.
+    AgentSession,
     /// A capability this build does not know. A peer newer than this build
     /// can list capabilities this one lacks; reading them as this variant
     /// keeps its hello parseable instead of refusing the handshake. It is
@@ -157,7 +161,7 @@ pub enum OperatorCapability {
 }
 
 /// Every capability this build advertises.
-pub const ALL_CAPABILITIES: [OperatorCapability; 21] = [
+pub const ALL_CAPABILITIES: [OperatorCapability; 22] = [
     OperatorCapability::Sessions,
     OperatorCapability::CopyProfile,
     OperatorCapability::Approvals,
@@ -179,6 +183,7 @@ pub const ALL_CAPABILITIES: [OperatorCapability; 21] = [
     OperatorCapability::CopyManagedAccess,
     OperatorCapability::ProfileEdit,
     OperatorCapability::ConnectionForm,
+    OperatorCapability::AgentSession,
 ];
 
 /// The most rows one page of a statement's result holds; a request's `limit`
@@ -908,6 +913,15 @@ pub enum OperatorOp {
     CancelSsoLogin {
         auth_profile: String,
     },
+    /// Turns this connection, for good, into an MCP stream served by the
+    /// machine's existing agent engine as `client`, a trusted client. It is
+    /// accepted only when nothing of this connection is open; after its reply
+    /// every frame on the stream belongs to the MCP server and no later frame
+    /// is read as an operator request. Needs
+    /// [`OperatorCapability::AgentSession`].
+    AgentSession {
+        client: String,
+    },
 }
 
 fn default_audit_limit() -> u32 {
@@ -942,6 +956,7 @@ impl OperatorOp {
             Self::StartSsoLogin { .. } | Self::CancelSsoLogin { .. } => {
                 Some(OperatorCapability::SsoLogin)
             }
+            Self::AgentSession { .. } => Some(OperatorCapability::AgentSession),
             // Named first: a daemon with it has all the copy capabilities.
             Self::CopyProfile { profile, .. } if carries_managed_access(profile) => {
                 Some(OperatorCapability::CopyManagedAccess)
@@ -1147,6 +1162,12 @@ pub enum OperatorReply {
     /// The answer to `cancel_sso_login`.
     SsoLoginCancelled {
         auth_profile: String,
+    },
+    /// The answer to `agent_session`: the connection is now an MCP stream for
+    /// this client. The next line the daemon reads is MCP JSON-RPC, never an
+    /// operator request.
+    AgentSessionStarted {
+        client: String,
     },
     /// The answer to `get_pending_approval`.
     PendingApprovalDetail {
@@ -1492,6 +1513,9 @@ pub mod error_code {
     /// The connection's auth profile has no session the daemon can use; the
     /// operator has to sign in. The reply names the profile.
     pub const LOGIN_REQUIRED: &str = "login_required";
+    /// `agent_session` named a client the machine does not trust (the same
+    /// code the agent socket's governance answers for an untrusted client).
+    pub const UNTRUSTED_CLIENT: &str = "untrusted_client";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -2924,5 +2948,31 @@ mod tests {
         .expect("serialize");
         assert_eq!(refused["type"], "removal_refused");
         assert_eq!(refused["code"], "approvals_pending");
+    }
+
+    #[test]
+    fn agent_session_wire_op_needs_its_capability_and_parses_its_client() {
+        assert!(ALL_CAPABILITIES.contains(&OperatorCapability::AgentSession));
+        let op = OperatorOp::AgentSession {
+            client: "claude".to_string(),
+        };
+        assert_eq!(
+            op.required_capability(),
+            Some(OperatorCapability::AgentSession)
+        );
+        let encoded = serde_json::to_value(&op).expect("serialize");
+        assert_eq!(encoded["op"], "agent_session");
+        assert_eq!(encoded["client"], "claude");
+        let parsed: OperatorOp = serde_json::from_value(encoded).expect("parse");
+        assert!(matches!(parsed, OperatorOp::AgentSession { client } if client == "claude"));
+
+        let response = OperatorResponse {
+            id: 4,
+            reply: OperatorReply::AgentSessionStarted {
+                client: "claude".to_string(),
+            },
+        };
+        let wire = serde_json::to_string(&response).expect("serialize reply");
+        assert!(wire.contains("agent_session_started"), "{wire}");
     }
 }

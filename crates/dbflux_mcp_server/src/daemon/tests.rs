@@ -388,7 +388,7 @@ fn other_uid() -> u32 {
 
 /// The state a daemon test serves from: one audit service of the test's choosing
 /// and nothing else configured.
-fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerState {
+pub(super) fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerState {
     ServerState {
         client_id: "daemon-test".to_string(),
         runtime: Arc::new(RwLock::new(McpRuntime::new(
@@ -854,6 +854,14 @@ async fn the_request_bucket_does_not_overflow_on_extreme_values() {
 }
 
 #[test]
+fn the_mcp_tracing_filter_silences_only_the_mcp_transport() {
+    assert!(super::is_mcp_tracing_target("rmcp"));
+    assert!(super::is_mcp_tracing_target("rmcp::service"));
+    assert!(!super::is_mcp_tracing_target("rmcp_macros"));
+    assert!(!super::is_mcp_tracing_target("dbflux_mcp_server::daemon"));
+}
+
+#[test]
 fn the_production_request_rate_is_documented_and_bounded() {
     assert_eq!(DEFAULT_REQUEST_BURST, 100);
     assert_eq!(DEFAULT_REQUEST_REFILL_PER_SECOND, 50);
@@ -1267,10 +1275,7 @@ fn daemon_with_burst(burst: u32, file: &str) -> DaemonServer {
 #[tokio::test]
 async fn a_partial_frame_cut_off_by_a_read_error_is_not_charged() {
     let daemon = daemon_with_burst(1, "daemon_partial_frame.sqlite");
-    let scope = super::request_rate::PeerScope {
-        uid: 4242,
-        socket_path: "/run/dbflux/agent.sock".into(),
-    };
+    let scope = super::request_rate::PeerScope::agent_socket(4242, "/run/dbflux/agent.sock".into());
     let (refusals, mut refused) = super::request_rate::refusal_channel();
     let peer = ReadsThenFails {
         prefix: Some(br#"{"jsonrpc":"2.0","id":1,"meth"#.to_vec()),
@@ -1567,10 +1572,7 @@ async fn queued_refusals_are_bounded_by_bytes_and_oversized_ones_are_not_queued(
 #[tokio::test]
 async fn a_refused_request_with_an_id_larger_than_the_budget_closes_the_connection() {
     let daemon = daemon_with_burst(0, "daemon_oversized_refusal.sqlite");
-    let scope = super::request_rate::PeerScope {
-        uid: 4343,
-        socket_path: "/run/dbflux/agent.sock".into(),
-    };
+    let scope = super::request_rate::PeerScope::agent_socket(4343, "/run/dbflux/agent.sock".into());
     let (refusals, mut refused) = super::request_rate::refusal_channel_with(256);
     let frame = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"ping\"}}\n",

@@ -20,10 +20,10 @@ use std::time::Duration;
 use dbflux_core::{
     ColumnInfo, Connection, ConnectionProfile, CrudResult, DatabaseInfo, DbConfig, DbDriver,
     DbError, DbKind, DbSchemaInfo, DocumentDelete, DocumentInsert, DocumentUpdate, DriverFormDef,
-    DriverKey, DriverMetadata, EnvironmentRule, ExecutionClassification, FormValues, QueryHandle,
-    QueryRequest, QueryResult, ReadOnlyEnforcement, RootSectionAction, RootSectionDef,
-    RootSectionPage, RowDelete, RowInsert, RowPatch, SchemaLoadingStrategy, SchemaSnapshot,
-    TableBrowseRequest, TableInfo,
+    DriverKey, DriverMetadata, EnvironmentRule, ExecutionClassification, ExecutionSession,
+    ExecutionSessionFactory, FormValues, QueryHandle, QueryRequest, QueryResult,
+    ReadOnlyEnforcement, RootSectionAction, RootSectionDef, RootSectionPage, RowDelete, RowInsert,
+    RowPatch, SchemaLoadingStrategy, SchemaSnapshot, TableBrowseRequest, TableInfo,
 };
 use dbflux_mcp::McpRuntime;
 use dbflux_mcp_server::connection_cache::ConnectionCache;
@@ -91,6 +91,20 @@ pub(super) struct FakeDatabase {
     /// Set to make the driver's cancel block until this is sent to or closed,
     /// for at most 30 seconds.
     pub(super) cancel_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// How many driver connections were dropped.
+    pub(super) dropped: AtomicUsize,
+    /// Sent once when a driver connection is dropped, for teardown tests.
+    pub(super) dropped_notify: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Sent once when the driver's cancel_active is called.
+    pub(super) cancel_notify: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Whether connections offer an isolated execution session.
+    pub(super) execution_sessions: bool,
+    /// Sent once when describe_table is entered.
+    pub(super) describe_started: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    /// Holds describe_table until the receiver is released.
+    pub(super) describe_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// Sent once when a direct connect begins, before its gate.
+    pub(super) own_connect_started: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 /// Keeps the parent's AWS endpoint overrides out of an isolated test.
@@ -139,7 +153,18 @@ impl FakeDatabase {
             stall_connect: false,
             own_ports: Mutex::new(Vec::new()),
             cancel_gate: None,
+            dropped: AtomicUsize::new(0),
+            dropped_notify: None,
+            cancel_notify: None,
+            execution_sessions: false,
+            describe_started: None,
+            describe_gate: None,
+            own_connect_started: None,
         }
+    }
+
+    pub(super) fn dropped_connections(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
     }
 
     pub(super) fn with_executor(
@@ -328,6 +353,11 @@ impl DbDriver for FakeDriver {
         {
             ports.push(port);
         }
+        if let Some(started) = &self.database.own_connect_started
+            && started.send(()).is_err()
+        {
+            // The test already stopped listening.
+        }
         if let Some(gate) = &self.database.own_connect_gate
             && let Ok(gate) = gate.lock()
         {
@@ -342,9 +372,7 @@ impl DbDriver for FakeDriver {
             }
             return Err(DbError::connection_failed(reason));
         }
-        Ok(Box::new(FakeConnection {
-            database: Arc::clone(&self.database),
-        }))
+        Ok(Box::new(FakeConnection::new(Arc::clone(&self.database))))
     }
 
     #[expect(
@@ -390,9 +418,7 @@ impl DbDriver for FakeDriver {
             let _ended = std::io::Read::read(&mut stream, &mut [0_u8; 1]);
             return Err(DbError::connection_failed("the stream ended".to_string()));
         }
-        Ok(Box::new(FakeConnection {
-            database: Arc::clone(&self.database),
-        }))
+        Ok(Box::new(FakeConnection::new(Arc::clone(&self.database))))
     }
 
     fn test_connection(&self, _profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -523,15 +549,79 @@ impl dbflux_core::LanguageService for OwnLanguage {
 
 pub(super) struct FakeConnection {
     pub(super) database: Arc<FakeDatabase>,
+    factory: Option<FakeSessionFactory>,
 }
 
 impl FakeConnection {
+    fn new(database: Arc<FakeDatabase>) -> Self {
+        let factory = database.execution_sessions.then(|| FakeSessionFactory {
+            database: Arc::clone(&database),
+        });
+        Self { database, factory }
+    }
+
     /// Counts the call and reports why it must fail, if it must.
     fn catalog_refusal(&self) -> Option<DbError> {
         self.database.catalog_calls.fetch_add(1, Ordering::SeqCst);
         self.database
             .catalog_unsupported
             .then(|| DbError::NotSupported("the fake has no catalog".to_string()))
+    }
+}
+
+struct FakeSessionFactory {
+    database: Arc<FakeDatabase>,
+}
+
+impl ExecutionSessionFactory for FakeSessionFactory {
+    fn open(&self) -> Result<Arc<dyn ExecutionSession>, DbError> {
+        let connection: Arc<dyn Connection> = Arc::new(FakeConnection {
+            database: Arc::clone(&self.database),
+            factory: None,
+        });
+        Ok(Arc::new(FakeSession {
+            connection,
+            closed: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    fn shutdown(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+}
+
+struct FakeSession {
+    connection: Arc<dyn Connection>,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl ExecutionSession for FakeSession {
+    fn connection(&self) -> Arc<dyn Connection> {
+        Arc::clone(&self.connection)
+    }
+
+    fn close(&self) -> Result<(), DbError> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn finish_operation(&self) -> Result<(), DbError> {
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakeConnection {
+    fn drop(&mut self) {
+        self.database.dropped.fetch_add(1, Ordering::SeqCst);
+        if let Some(notify) = &self.database.dropped_notify
+            && notify.send(()).is_err()
+        {
+            // The test already stopped listening; the count remains.
+        }
     }
 }
 
@@ -560,6 +650,11 @@ impl Connection for FakeConnection {
     }
 
     fn cancel_active(&self) -> Result<(), DbError> {
+        if let Some(notify) = &self.database.cancel_notify
+            && notify.send(()).is_err()
+        {
+            // The test is gone; the cancel still ran.
+        }
         if let Some(gate) = &self.database.cancel_gate
             && let Ok(gate) = gate.lock()
             && gate.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout)
@@ -689,7 +784,23 @@ impl Connection for FakeConnection {
         _request: &dbflux_core::DescribeRequest,
     ) -> Result<QueryResult, DbError> {
         self.database.record("describe_table");
+        if let Some(started) = &self.database.describe_started
+            && started.send(()).is_err()
+        {
+            // The test already stopped listening.
+        }
+        if let Some(gate) = &self.database.describe_gate
+            && let Ok(gate) = gate.lock()
+        {
+            gate.recv_timeout(Duration::from_secs(30)).ok();
+        }
         Ok(QueryResult::empty())
+    }
+
+    fn execution_session_factory(&self) -> Option<&dyn ExecutionSessionFactory> {
+        self.factory
+            .as_ref()
+            .map(|factory| factory as &dyn ExecutionSessionFactory)
     }
 
     fn schema_types(
@@ -909,6 +1020,10 @@ pub(super) struct ProfileSetup {
     /// Whether the daemon never installs its egress transport, as a wiring
     /// mistake would leave it.
     pub(super) without_egress_transport: bool,
+    /// Whether the harness registers the store as the MCP layer's secret
+    /// provider, the way the daemon does at startup: a profile that keeps its
+    /// password in the store then resolves on the agent engine too.
+    pub(super) store_provider: bool,
     /// The daemon's egress mode.
     pub(super) egress_mode: dbflux_core::DaemonEgressMode,
     /// Whether the profile is a MongoDB one, served by the fake with the
@@ -932,6 +1047,19 @@ pub(super) struct ProfileSetup {
     pub(super) ssm_ready_limit: Option<Duration>,
     /// An auth provider that replaces the daemon's one with the same id.
     pub(super) auth_provider: Option<Arc<dyn dbflux_core::auth::DynAuthProvider>>,
+    /// Whether the server has the agent engine behind `agent_session`.
+    pub(super) agent_engine: bool,
+    /// An agent engine replacing the built-in one: for the tests of the seam
+    /// itself, which must behave the same whichever side of it panics.
+    pub(super) agent_sessions: Option<Arc<dyn crate::operator::AgentSessions>>,
+    /// The cap of agent streams per uid, when not the daemon's default.
+    pub(super) agent_stream_cap: Option<usize>,
+    /// The cap of operator connections per uid, when not the harness default.
+    pub(super) operator_connection_cap: Option<usize>,
+    /// The idle timeout of the server, when not the harness default.
+    pub(super) idle_timeout: Option<Duration>,
+    /// The request rate of the agent engine (`burst`, `refill_per_second`).
+    pub(super) agent_request_rate: Option<(u32, u32)>,
 }
 
 /// A saved proxy the harness writes into the daemon's database, with its
@@ -975,7 +1103,7 @@ impl Default for ProxyRow {
 pub(super) const STORE_PASSPHRASE: &[u8] = b"a passphrase for the harness store";
 
 /// The operator uid every peer connects as.
-const PEER_UID: u32 = 4242;
+pub(super) const PEER_UID: u32 = 4242;
 
 const FULL_CAPABILITIES: &[&str] = &[
     "sessions",
@@ -998,11 +1126,13 @@ const FULL_CAPABILITIES: &[&str] = &[
     "copy_managed_access",
     "profile_edit",
     "connection_form",
+    "agent_session",
 ];
 
 /// An operator server with one profile and the fake database behind it.
 pub(super) struct Harness {
     pub(super) server: Arc<OperatorServer>,
+    pub(super) agent_engine: Option<Arc<dbflux_mcp_server::daemon::DaemonServer>>,
     pub(super) database: Arc<FakeDatabase>,
     pub(super) profile_id: String,
     /// What the daemon's shutdown ends its SSM tunnels with.
@@ -1314,6 +1444,10 @@ impl Harness {
                 .unlock(&crate::store::Passphrase::new(STORE_PASSPHRASE.to_vec()))
                 .expect("unlock the store");
         }
+        if setup.store_provider {
+            crate::store::register_store_provider(&mut state, store.clone())
+                .expect("register the store provider");
+        }
         let carried_directory = scratch.path().join("carried");
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1354,9 +1488,36 @@ impl Harness {
         if !setup.without_egress_transport {
             state.egress = dbflux_core::EgressMode::Daemon(Some(transports));
         }
+        let mut limits = DaemonLimits::new(
+            setup.operator_connection_cap.unwrap_or(8),
+            setup
+                .idle_timeout
+                .unwrap_or_else(|| Duration::from_secs(120)),
+        );
+        if let Some(cap) = setup.agent_stream_cap {
+            limits = limits.with_agent_streams_per_uid(cap);
+        }
+        let engine = setup.agent_engine.then(|| {
+            let mut engine_limits = limits.clone();
+            if let Some((burst, refill_per_second)) = setup.agent_request_rate {
+                engine_limits = engine_limits.with_request_rate(burst, refill_per_second);
+            }
+            Arc::new(dbflux_mcp_server::daemon::DaemonServer::new(
+                state.clone(),
+                engine_limits,
+            ))
+        });
         let mut server =
-            OperatorServer::new(state, store, DaemonLimits::new(8, Duration::from_secs(120)))
-                .with_egress_mode(setup.egress_mode);
+            OperatorServer::new(state, store, limits).with_egress_mode(setup.egress_mode);
+        let sessions: Option<Arc<dyn crate::operator::AgentSessions>> =
+            setup.agent_sessions.or_else(|| {
+                engine
+                    .clone()
+                    .map(|engine| engine as Arc<dyn crate::operator::AgentSessions>)
+            });
+        if let Some(sessions) = sessions {
+            server = server.with_agent_sessions(sessions);
+        }
         if let Some(limit) = setup.driver_connect_limit {
             server = server.with_driver_connect_limit(limit);
         }
@@ -1382,6 +1543,7 @@ impl Harness {
         let server = Arc::new(server);
         Self {
             server,
+            agent_engine: engine,
             database,
             profile_id,
             #[cfg(all(target_os = "linux", feature = "aws"))]
@@ -1481,10 +1643,21 @@ pub(super) struct Peer {
 impl Peer {
     async fn connect(server: &Arc<OperatorServer>, uid: u32, capabilities: &[&str]) -> Self {
         let (client, daemon) = UnixStream::pair().expect("socket pair");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let slot = loop {
+            if let Some(slot) = server.budget.acquire(uid) {
+                break slot;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no free operator connection slot within 5s"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         let serving = Arc::clone(server);
         let serving = tokio::spawn(async move {
             serving
-                .serve_connection(daemon, uid, fresh_connection_id())
+                .serve_connection(daemon, uid, fresh_connection_id(), slot)
                 .await;
         });
         let (read, write) = client.into_split();
@@ -1522,6 +1695,36 @@ impl Peer {
         line.push(b'\n');
         self.writer.write_all(&line).await.expect("write a frame");
         self.writer.flush().await.expect("flush a frame");
+    }
+
+    /// Writes bytes as they are: for a frame sent together with another in one
+    /// write, or an MCP line after the switch.
+    pub(super) async fn write_raw(&mut self, line: &str) {
+        self.writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("write raw bytes");
+        self.writer.flush().await.expect("flush raw bytes");
+    }
+
+    /// The two halves of this connection, after its last operator reply, for
+    /// an MCP client.
+    pub(super) fn into_halves(self) -> (OwnedReadHalf, OwnedWriteHalf) {
+        (self.reader.into_inner(), self.writer)
+    }
+
+    /// Reads one line with a short bound, `None` on close or timeout: for a
+    /// frame that must not be answered.
+    pub(super) async fn read_line_within(&mut self, bound: Duration) -> Option<Value> {
+        let mut line = String::new();
+        let read = tokio::time::timeout(bound, self.reader.read_line(&mut line))
+            .await
+            .ok()?
+            .ok()?;
+        if read == 0 {
+            return None;
+        }
+        Some(serde_json::from_str(&line).expect("the daemon sends valid JSON"))
     }
 
     /// The next frame, or `None` once the daemon closed the connection.

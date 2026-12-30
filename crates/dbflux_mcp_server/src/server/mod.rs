@@ -1207,7 +1207,9 @@ async fn record_hook_execution_failure(
     )
     .with_error("hook_execution_failed", "Connection hook failed");
 
-    if let Err(error) = audit_service.record(event) {
+    if let Err(error) =
+        audit_service.record(dbflux_mcp::server::request_context::with_operator_link_details(event))
+    {
         log::warn!("Unable to record MCP connection hook audit event: {error}");
     }
 }
@@ -1283,7 +1285,9 @@ async fn record_hook_executions(
             event.with_error("hook_execution_failed", "Connection hook failed")
         };
 
-        if let Err(error) = audit_service.record(event) {
+        if let Err(error) = audit_service
+            .record(dbflux_mcp::server::request_context::with_operator_link_details(event))
+        {
             log::warn!("Unable to record MCP connection hook audit event: {error}");
         }
     }
@@ -2603,6 +2607,26 @@ impl DbFluxServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DbFluxServer {
+    /// Lists the tools this connection offers; an agent stream on an
+    /// operator's link hides the approval tools, which it can never call.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.tool_router.list_all();
+        if self.state.is_operator_link() {
+            tools.retain(|tool| {
+                !matches!(tool.name.as_ref(), "approve_execution" | "reject_execution")
+            });
+        }
+        Ok(ListToolsResult {
+            tools,
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
     /// Dispatches a tool call with its arguments in scope, so governance can
     /// queue a call that needs approval and match it to an approval later.
     async fn call_tool(

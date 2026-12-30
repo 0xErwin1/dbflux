@@ -10,7 +10,7 @@ use dbflux_policy::{
 };
 use thiserror::Error;
 
-use crate::server::request_context::RequestIdentity;
+use crate::server::request_context::{RequestIdentity, policy_actor_id};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationRequest {
@@ -191,7 +191,9 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event.with_environment(request.environment.as_ref()))?;
+        audit_service.record(crate::server::request_context::with_operator_link_details(
+            event.with_environment(request.environment.as_ref()),
+        ))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -226,7 +228,9 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event.with_environment(request.environment.as_ref()))?;
+        audit_service.record(crate::server::request_context::with_operator_link_details(
+            event.with_environment(request.environment.as_ref()),
+        ))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -264,7 +268,9 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event.with_environment(request.environment.as_ref()))?;
+        audit_service.record(crate::server::request_context::with_operator_link_details(
+            event.with_environment(request.environment.as_ref()),
+        ))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -289,7 +295,7 @@ pub fn authorize_request_with_approval(
     }
 
     let identity = ClientIdentity {
-        client_id: request.identity.client_id.clone(),
+        client_id: policy_actor_id(&request.identity.client_id).to_string(),
         issuer: request.identity.issuer.clone(),
     };
 
@@ -313,7 +319,9 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(event.with_environment(request.environment.as_ref()))?;
+        audit_service.record(crate::server::request_context::with_operator_link_details(
+            event.with_environment(request.environment.as_ref()),
+        ))?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -327,7 +335,7 @@ pub fn authorize_request_with_approval(
     }
 
     let decision = policy_engine.evaluate(&PolicyEvaluationRequest {
-        actor_id: request.identity.client_id.clone(),
+        actor_id: policy_actor_id(&request.identity.client_id).to_string(),
         connection_id: request.connection_id.clone(),
         tool_id: request.tool_id.clone(),
         classification: request.classification,
@@ -367,7 +375,9 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(event.with_environment(request.environment.as_ref()))?;
+            audit_service.record(crate::server::request_context::with_operator_link_details(
+                event.with_environment(request.environment.as_ref()),
+            ))?;
 
             Ok(AuthorizationOutcome {
                 allowed: true,
@@ -408,7 +418,9 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(event.with_environment(request.environment.as_ref()))?;
+            audit_service.record(crate::server::request_context::with_operator_link_details(
+                event.with_environment(request.environment.as_ref()),
+            ))?;
 
             Ok(AuthorizationOutcome {
                 allowed: false,
@@ -494,7 +506,9 @@ fn deny_before_policy(
         .to_string(),
     );
 
-    audit_service.record(event.with_environment(request.environment.as_ref()))?;
+    audit_service.record(crate::server::request_context::with_operator_link_details(
+        event.with_environment(request.environment.as_ref()),
+    ))?;
 
     Ok(AuthorizationOutcome {
         allowed: false,
@@ -632,7 +646,9 @@ fn resolve_approval(
         event = event.with_error(code, reason);
     }
 
-    audit_service.record(event.with_environment(request.environment.as_ref()))?;
+    audit_service.record(crate::server::request_context::with_operator_link_details(
+        event.with_environment(request.environment.as_ref()),
+    ))?;
 
     Ok(outcome)
 }

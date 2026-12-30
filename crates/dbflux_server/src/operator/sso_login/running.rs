@@ -125,6 +125,14 @@ impl SsoLogins {
         active.login.outcome.subscribe()
     }
 
+    /// Whether `connection_id` is waiting for a login that is still running.
+    pub(crate) fn connection_has_pending(&self, connection_id: u64) -> bool {
+        lock_or_recover(&self.registry)
+            .active
+            .values()
+            .any(|active| active.waiters.contains_key(&connection_id))
+    }
+
     /// Takes `connection_id` out of every login and cancels those left with no
     /// waiter.
     pub(crate) fn leave(&self, connection_id: u64) {
@@ -347,7 +355,12 @@ impl OperatorServer {
         let connection_id = connection.identity.connection_id;
         let task = tokio::spawn(async move {
             let Waiting { login, delivers } = waiting;
-            let response = match prompt_of(&login).await {
+            let prompt = prompt_of(&login).await;
+            // The admission bounds the wait for the URL, not the person's, and
+            // is released before any reply is written so a switch right after
+            // the reply is not refused as busy.
+            drop(admission);
+            let response = match prompt {
                 Ok(None) => {
                     let reply = OperatorReply::SsoLoginSignedIn;
                     send_ended(&writer, OperatorResponse { id, reply }, &login).await;
@@ -371,8 +384,6 @@ impl OperatorServer {
                     return;
                 }
             };
-            // The admission bounds the wait for the URL, not the person's.
-            drop(admission);
             if !send(&writer, response).await || !delivers {
                 return;
             }

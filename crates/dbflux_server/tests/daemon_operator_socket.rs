@@ -581,6 +581,58 @@ fn a_hello_negotiates_the_protocol_and_answers_a_nonce_and_capabilities() {
 }
 
 #[test]
+fn an_agent_session_turns_the_bound_operator_socket_into_an_mcp_stream() {
+    let daemon = start_operator(support::seed_trusted_client, "");
+    let (mut client, hello) = OperatorClient::connect_declaring(
+        &daemon.operator_socket_path(),
+        &["sessions", "agent_session"],
+    );
+    let capabilities = hello["capabilities"].as_array().expect("capabilities");
+    assert!(
+        capabilities.contains(&json!("agent_session")),
+        "the daemon advertises agent_session: {hello}"
+    );
+
+    let (answer, raw) = client.request(json!({"op": "agent_session", "client": "test-agent"}));
+    assert_eq!(answer["type"], "agent_session_started", "{raw}");
+    assert_eq!(answer["client"], "test-agent", "{raw}");
+
+    client.send_raw(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"socket-link","version":"0"}}}"#,
+    );
+    let raw = client.read_line().expect("initialize is answered");
+    let initialized: Value = serde_json::from_str(&raw).expect("one JSON frame");
+    assert!(initialized.get("result").is_some(), "{raw}");
+    client.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    client.send_raw(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+    let raw = client.read_line().expect("tools/list is answered");
+    let listed: Value = serde_json::from_str(&raw).expect("one JSON frame");
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"list_connections"), "{names:?}");
+    assert!(!names.contains(&"approve_execution"), "{names:?}");
+    assert!(!names.contains(&"reject_execution"), "{names:?}");
+    drop(client);
+
+    let rows = wait_for_audit(&daemon, 1, |event| {
+        event.action.as_deref() == Some("operator_agent_session")
+    });
+    assert_eq!(rows.len(), 1, "the switch is audited once");
+    assert_eq!(rows[0].outcome.as_deref(), Some("success"), "{rows:?}");
+    assert!(
+        rows[0]
+            .details_json
+            .as_deref()
+            .is_some_and(|details| details.contains("\"client\":\"test-agent\"")),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn a_hello_with_an_unknown_version_is_refused_without_downgrading() {
     let daemon = start_operator(|_| {}, "");
     let mut client = OperatorClient {

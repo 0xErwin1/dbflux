@@ -13,6 +13,10 @@ const UNAVAILABLE: &str = "this daemon was built without AWS authentication";
 pub(crate) struct SsoLogins;
 
 impl SsoLogins {
+    pub(crate) fn connection_has_pending(&self, _connection_id: u64) -> bool {
+        false
+    }
+
     pub(crate) fn leave(&self, _connection_id: u64) {}
 
     pub(crate) async fn stop_all(&self, _timeout: Duration) -> Vec<String> {

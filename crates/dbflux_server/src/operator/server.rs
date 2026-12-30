@@ -13,7 +13,9 @@ use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{
     AcceptOutcome, DaemonListener, DaemonSocketError, Handshake, OperatorResponse, PeerPolicy,
 };
-use dbflux_mcp_server::daemon::{ConnectionBudget, DaemonLimits, IdleDeadline, IdleTimeout};
+use dbflux_mcp_server::daemon::{
+    ConnectionBudget, ConnectionSlot, DaemonLimits, IdleDeadline, IdleTimeout,
+};
 use dbflux_mcp_server::state::ServerState;
 use tokio::net::UnixStream;
 
@@ -41,6 +43,9 @@ pub struct OperatorServer {
     pub(super) store: SecretStoreHandle,
     pub(super) limits: DaemonLimits,
     pub(super) budget: ConnectionBudget,
+    /// The cap of agent streams served over the operator channel, per operator
+    /// uid, separate from the operator's own connections.
+    pub(super) agent_streams: ConnectionBudget,
     pub(super) refusals: Arc<StdMutex<RefusalAudit>>,
     /// The allowance for protocol violations, per uid and rule: a peer that
     /// reconnects in a loop to break the protocol writes a bounded number of
@@ -102,6 +107,7 @@ impl OperatorServer {
     pub fn new(state: ServerState, store: SecretStoreHandle, limits: DaemonLimits) -> Self {
         let max_connections = limits.max_connections_per_uid();
         let budget = ConnectionBudget::new(max_connections);
+        let agent_streams = ConnectionBudget::new(limits.max_agent_streams_per_uid());
         let server_id = super::server_identity::load(state.profile_store_path.as_deref());
         let transfers = dbflux_ipc::ObjectTransfers::new(
             transfer_directory(state.profile_store_path.as_deref()),
@@ -114,6 +120,7 @@ impl OperatorServer {
             store,
             limits,
             budget,
+            agent_streams,
             refusals: Arc::new(StdMutex::new(RefusalAudit::production())),
             violations: Arc::new(StdMutex::new(RefusalAudit::production())),
             connections: Arc::new(ConnectionTasks::default()),
@@ -211,6 +218,7 @@ impl OperatorServer {
             store: self.store.clone(),
             limits: self.limits.clone(),
             budget: self.budget.clone(),
+            agent_streams: self.agent_streams.clone(),
             refusals: Arc::clone(&self.refusals),
             violations: Arc::clone(&self.violations),
             connections: Arc::clone(&self.connections),
@@ -305,9 +313,8 @@ impl OperatorServer {
         let connection_id = fresh_connection_id();
         let server = Arc::new(self.clone_shallow());
         let task = tokio::spawn(async move {
-            let _slot = slot;
             server
-                .serve_connection(peer.into_stream(), uid, connection_id)
+                .serve_connection(peer.into_stream(), uid, connection_id, slot)
                 .await;
         });
         self.connections.remember(task);
@@ -320,6 +327,7 @@ impl OperatorServer {
         stream: UnixStream,
         uid: u32,
         connection_id: u64,
+        operator_slot: ConnectionSlot,
     ) {
         let (read_half, write_half) = tokio::io::split(stream);
         let deadline = IdleDeadline::new(self.limits.idle_timeout());
@@ -347,17 +355,68 @@ impl OperatorServer {
         // would run work whose replies nobody can match.
         let dispatch_ended = Arc::new(AtomicBool::new(false));
 
-        self.dispatch_loop(
-            &mut reader,
-            &writer,
-            Handshake::new(nonce),
-            &statements,
-            &dispatch_ended,
-            ConnectionIdentity { uid, connection_id },
-        )
-        .await;
+        let ending = self
+            .dispatch_loop(
+                &mut reader,
+                &writer,
+                Handshake::new(nonce),
+                &statements,
+                &dispatch_ended,
+                ConnectionIdentity { uid, connection_id },
+            )
+            .await;
 
         self.end_connection(&statements, connection_id).await;
+
+        match ending {
+            super::ConnectionEnding::Closed => {}
+            super::ConnectionEnding::Switched { client, slot } => {
+                drop(operator_slot);
+                self.serve_agent_stream(
+                    reader,
+                    writer,
+                    ConnectionIdentity { uid, connection_id },
+                    &client,
+                    slot,
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Hands the connection's halves and already-buffered bytes to the agent
+    /// engine and holds the agent stream slot for as long as it serves.
+    async fn serve_agent_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        &self,
+        reader: FrameReader<IdleTimeout<R>>,
+        writer: SharedWriter,
+        identity: ConnectionIdentity,
+        client: &str,
+        slot: ConnectionSlot,
+    ) {
+        let _slot = slot;
+        let Some(agent_engine) = self.agent_sessions.clone() else {
+            return;
+        };
+        let (read_half, unread) = reader.into_parts();
+        let already_read = unread.to_vec();
+        let Ok(write_mutex) = Arc::try_unwrap(writer) else {
+            log::warn!("an operator connection still held its writer on agent_session");
+            return;
+        };
+        let read_box: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
+            Box::new(read_half.into_inner());
+        let write_box: Box<dyn tokio::io::AsyncWrite + Unpin + Send> =
+            Box::new(write_mutex.into_inner().into_inner());
+        if let Err(error) = agent_engine
+            .serve_agent_stream(read_box, write_box, client, identity.uid, already_read)
+            .await
+        {
+            log::info!(
+                "operator connection {}: agent session for client '{client}' ended: {error}",
+                identity.connection_id
+            );
+        }
     }
 
     /// The connection ended: whatever it was still running is asked to stop —
@@ -365,7 +424,7 @@ impl OperatorServer {
     /// blocking driver call — then the tasks end and its sessions close with
     /// them.
     async fn end_connection(&self, statements: &StatementTasks, connection_id: u64) {
-        self.events.unsubscribe(connection_id);
+        self.events.close_subscription(connection_id);
         // Before the waits below, which a driver's cancel does not bound.
         self.sso_logins.leave(connection_id);
         self.end_tests(connection_id);

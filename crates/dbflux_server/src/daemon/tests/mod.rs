@@ -251,6 +251,27 @@ fn a_connection_cap_of_zero_is_refused() {
 }
 
 #[test]
+fn a_max_agent_streams_cap_of_zero_is_refused() {
+    let fixture = ConfigFixture::new();
+    let daemon = current_uid();
+    let body = format!(
+        "operator_uid = {}\n\n[limits]\nmax_agent_streams_per_uid = 0\n\n[[agents]]\nuid = {}\n\
+         client_id = \"agent\"\n",
+        other_uid(daemon),
+        other_uid(other_uid(daemon))
+    );
+
+    let error = fixture
+        .load(&body)
+        .expect_err("a cap of zero would refuse every agent stream");
+
+    assert!(
+        error.to_string().contains("max_agent_streams_per_uid"),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_idle_timeout_of_zero_is_refused() {
     let fixture = ConfigFixture::new();
     let daemon = current_uid();
@@ -500,6 +521,7 @@ fn hooks_are_off_and_the_limits_are_small_unless_the_operator_says_otherwise() {
         settings.limits().max_connections_per_uid(),
         DEFAULT_MAX_CONNECTIONS_PER_UID
     );
+    assert_eq!(settings.limits().max_agent_streams_per_uid(), 2);
     assert_eq!(
         settings.limits().idle_timeout(),
         std::time::Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECONDS)

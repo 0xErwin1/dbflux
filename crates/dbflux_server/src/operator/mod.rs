@@ -31,6 +31,7 @@
 //! `unlock` serve approvals and the store's lock, and `tasks`, `shutdown` and
 //! `refusals` bound and stop all of it.
 
+mod agent_session;
 mod approval_detail;
 mod audit;
 mod carry;
@@ -103,6 +104,15 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// and the statement tasks.
 type SharedWriter = Arc<tokio::sync::Mutex<IdleTimeout<WriteHalf<UnixStream>>>>;
 
+/// How a protocol connection ended: cleanly, or by becoming an MCP stream.
+pub(super) enum ConnectionEnding {
+    Closed,
+    Switched {
+        client: String,
+        slot: dbflux_mcp_server::daemon::ConnectionSlot,
+    },
+}
+
 /// What one protocol connection is: the operator it serves and its own id,
 /// handed to the helpers the connection's dispatch loop runs.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +141,7 @@ struct ClientFeatures {
     copy_managed_access: bool,
     profile_edit: bool,
     connection_form: bool,
+    agent_session: bool,
 }
 
 impl ClientFeatures {
@@ -151,6 +162,7 @@ impl ClientFeatures {
             copy_managed_access: capabilities.contains(&OperatorCapability::CopyManagedAccess),
             profile_edit: capabilities.contains(&OperatorCapability::ProfileEdit),
             connection_form: capabilities.contains(&OperatorCapability::ConnectionForm),
+            agent_session: capabilities.contains(&OperatorCapability::AgentSession),
         }
     }
 }

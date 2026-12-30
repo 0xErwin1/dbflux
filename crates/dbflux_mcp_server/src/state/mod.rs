@@ -346,6 +346,21 @@ impl ServerState {
         state
     }
 
+    /// The per-link view of a shared state for an agent reached through an
+    /// operator's link: the actor id names the operator's uid and the client,
+    /// and policy lookups use the client part.
+    pub fn for_operator_link(&self, operator_uid: u32, client_id: &str) -> Self {
+        self.for_client(dbflux_mcp::server::request_context::operator_link_actor(
+            operator_uid,
+            client_id,
+        ))
+    }
+
+    /// Whether this state serves an agent reached through an operator's link.
+    pub fn is_operator_link(&self) -> bool {
+        dbflux_mcp::server::request_context::is_operator_link(&self.client_id)
+    }
+
     /// Reads the AWS config again, so a profile written after startup is
     /// listed for every client of this state.
     pub async fn refresh_reflected_auth_profiles(&self) {

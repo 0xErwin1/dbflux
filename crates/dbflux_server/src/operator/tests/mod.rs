@@ -4,6 +4,8 @@
 //! `tests/daemon_operator_socket.rs`.
 
 #[cfg(feature = "postgres")]
+mod agent_session;
+#[cfg(feature = "postgres")]
 mod approval_detail;
 mod audit;
 #[cfg(feature = "postgres")]

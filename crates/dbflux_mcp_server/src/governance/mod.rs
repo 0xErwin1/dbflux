@@ -144,7 +144,8 @@ pub(crate) async fn hint_permissions(state: &ServerState, connection_id: &str) -
     let allowed = |tool_id: &str| {
         let decision = policy_engine
             .evaluate(&dbflux_policy::PolicyEvaluationRequest {
-                actor_id: state.client_id.clone(),
+                actor_id: dbflux_mcp::server::request_context::policy_actor_id(&state.client_id)
+                    .to_string(),
                 connection_id: connection_id.to_string(),
                 tool_id: tool_id.to_string(),
                 classification: ExecutionClassification::Metadata,
@@ -193,7 +194,8 @@ pub(crate) async fn may_list_root_section_items(state: &ServerState, connection_
 
         let registry = dbflux_policy::TrustedClientRegistry::new(clients);
         let identity = dbflux_policy::ClientIdentity {
-            client_id: state.client_id.clone(),
+            client_id: dbflux_mcp::server::request_context::policy_actor_id(&state.client_id)
+                .to_string(),
             issuer: None,
         };
 
@@ -396,7 +398,8 @@ impl GovernanceMiddleware {
         );
 
         let identity = dbflux_policy::ClientIdentity {
-            client_id: self.state.client_id.clone(),
+            client_id: dbflux_mcp::server::request_context::policy_actor_id(&self.state.client_id)
+                .to_string(),
             issuer: None,
         };
         let trusted = matches!(
@@ -412,7 +415,10 @@ impl GovernanceMiddleware {
             for classification in classifications {
                 let decision = policy_engine
                     .evaluate(&dbflux_policy::PolicyEvaluationRequest {
-                        actor_id: self.state.client_id.clone(),
+                        actor_id: dbflux_mcp::server::request_context::policy_actor_id(
+                            &self.state.client_id,
+                        )
+                        .to_string(),
                         connection_id: connection_id.to_string(),
                         tool_id: tool_id.to_string(),
                         classification: *classification,
@@ -659,11 +665,7 @@ impl GovernanceMiddleware {
                 }
                 event = event.with_details_json(serde_json::Value::Object(map).to_string());
 
-                audit_service
-                    .record(event.with_environment(environment.as_ref()))
-                    .map_err(|e| {
-                        McpError::internal_error(format!("Execution audit error: {}", e), None)
-                    })?;
+                record_execution_event(audit_service, event, environment.as_ref())?;
             }
             Ok(call_result) => {
                 // Handler returned an error-structured result (is_error == true)
@@ -684,11 +686,7 @@ impl GovernanceMiddleware {
 
                 event = with_target_details(event.with_error("handler_error", &error_msg), target);
 
-                audit_service
-                    .record(event.with_environment(environment.as_ref()))
-                    .map_err(|e| {
-                        McpError::internal_error(format!("Execution audit error: {}", e), None)
-                    })?;
+                record_execution_event(audit_service, event, environment.as_ref())?;
             }
             Err(mcp_error) => {
                 // Handler returned an error
@@ -711,11 +709,7 @@ impl GovernanceMiddleware {
                     target,
                 );
 
-                audit_service
-                    .record(event.with_environment(environment.as_ref()))
-                    .map_err(|e| {
-                        McpError::internal_error(format!("Execution audit error: {}", e), None)
-                    })?;
+                record_execution_event(audit_service, event, environment.as_ref())?;
             }
         }
 
@@ -944,6 +938,23 @@ fn is_query_tool(tool_id: &str) -> bool {
 /// Returns true if the tool is a script tool (execute_script).
 fn is_script_tool(tool_id: &str) -> bool {
     tool_id == "execute_script"
+}
+
+/// Records one MCP tool execution event, with the operator-link facts when the
+/// call came through an operator's link.
+fn record_execution_event(
+    audit_service: &dbflux_audit::AuditService,
+    event: EventRecord,
+    environment: Option<&dbflux_core::EnvironmentAudit>,
+) -> Result<(), McpError> {
+    audit_service
+        .record(
+            dbflux_mcp::server::request_context::with_operator_link_details(
+                event.with_environment(environment),
+            ),
+        )
+        .map(|_record| ())
+        .map_err(|error| McpError::internal_error(format!("Execution audit error: {error}"), None))
 }
 
 /// Builds a canonical MCP tool execution event (without context fields — apply those separately).

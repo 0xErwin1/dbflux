@@ -115,16 +115,21 @@ impl DaemonServer {
         let (uid, path) = (scope.uid, scope.socket_path.as_path());
         match self.refusal_record(uid, RATE_LIMITED) {
             RefusalRecord::Suppressed => {}
-            RefusalRecord::Row => self.record_rate_row(uid, path).await,
+            RefusalRecord::Row => self.record_rate_row(scope, path).await,
             RefusalRecord::RowAndSuppressed(closed) => {
                 self.record_suppressed(uid, path, &closed, RATE_LIMITED)
                     .await;
-                self.record_rate_row(uid, path).await;
+                self.record_rate_row(scope, path).await;
             }
         }
     }
 
-    pub(super) async fn record_rate_row(&self, uid: u32, socket_path: &Path) {
+    pub(super) async fn record_rate_row(&self, scope: &PeerScope, socket_path: &Path) {
+        if let Some(client) = scope.operator_link.as_deref() {
+            self.record_linked_rate_row(scope.uid, client).await;
+            return;
+        }
+        let uid = scope.uid;
         self.record_peer_event(
             uid,
             socket_path,
@@ -139,6 +144,42 @@ impl DaemonServer {
             RATE_LIMITED,
         )
         .await;
+    }
+
+    async fn record_linked_rate_row(&self, operator_uid: u32, client: &str) {
+        let actor = dbflux_mcp::server::request_context::operator_link_actor(operator_uid, client);
+        let event = EventRecord::new(
+            chrono::Utc::now().timestamp_millis(),
+            EventSeverity::Warn,
+            EventCategory::Mcp,
+            EventOutcome::Failure,
+        )
+        .with_typed_action(actions::MCP_AUTHORIZE)
+        .with_origin(EventOrigin::local())
+        .with_actor_id(actor)
+        .with_object_ref("operator_link", client.to_string())
+        .with_summary(format!(
+            "Refused a request from operator uid {operator_uid} on the operator link for client \
+             '{client}': it is over the rate of {} requests per second (burst {})",
+            self.request_rates.refill_per_second(),
+            self.request_rates.burst()
+        ))
+        .with_details_json(
+            serde_json::json!({
+                "reason": RATE_LIMITED,
+                "operator_uid": operator_uid,
+                "client": client,
+                "via": "operator_link",
+                "origin": "operator_link",
+            })
+            .to_string(),
+        )
+        .with_error(
+            RATE_LIMITED,
+            "the request was refused; the connection stays open",
+        );
+        self.emit_audit_row(event, "unable to record the refused agent link request")
+            .await;
     }
 
     /// Records a peer that was allowed but arrived above its per-uid cap (C11).

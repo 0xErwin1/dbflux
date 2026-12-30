@@ -288,6 +288,9 @@ impl DaemonSettings {
         if limits.max_connections_per_uid == 0 {
             return Err(DaemonStartupError::ZeroConnectionCap);
         }
+        if limits.max_agent_streams_per_uid == 0 {
+            return Err(DaemonStartupError::ZeroAgentStreamCap);
+        }
         if limits.idle_timeout_seconds == 0 {
             return Err(DaemonStartupError::ZeroIdleTimeout);
         }
@@ -298,7 +301,8 @@ impl DaemonSettings {
         Ok(Self {
             socket_directory,
             identities,
-            limits: DaemonLimits::new(max_connections_per_uid, idle_timeout),
+            limits: DaemonLimits::new(max_connections_per_uid, idle_timeout)
+                .with_agent_streams_per_uid(limits.max_agent_streams_per_uid),
             hooks_enabled: limits.hooks,
             store_path: PathBuf::from(crate::store::DEFAULT_STORE_PATH),
             carried_directory: PathBuf::from(DEFAULT_CARRIED_DIRECTORY),
@@ -572,6 +576,10 @@ struct RawDaemonLimits {
     max_connections_per_uid: usize,
     #[serde(default = "default_idle_timeout_seconds")]
     idle_timeout_seconds: u64,
+    /// How many agent streams one operator uid may hold over the operator
+    /// channel at once; separate from `max_connections_per_uid`.
+    #[serde(default = "default_max_agent_streams_per_uid")]
+    max_agent_streams_per_uid: usize,
     /// Hooks are commands, so they stay off unless the operator writes `true`
     /// (M7).
     #[serde(default)]
@@ -583,6 +591,7 @@ impl Default for RawDaemonLimits {
         Self {
             max_connections_per_uid: default_max_connections_per_uid(),
             idle_timeout_seconds: default_idle_timeout_seconds(),
+            max_agent_streams_per_uid: default_max_agent_streams_per_uid(),
             hooks: false,
         }
     }
@@ -650,6 +659,10 @@ fn default_max_connections_per_uid() -> usize {
 
 fn default_idle_timeout_seconds() -> u64 {
     DEFAULT_IDLE_TIMEOUT_SECONDS
+}
+
+fn default_max_agent_streams_per_uid() -> usize {
+    dbflux_mcp_server::daemon::DEFAULT_MAX_AGENT_STREAMS_PER_UID
 }
 
 /// One agent user and the single trusted client it stands for.

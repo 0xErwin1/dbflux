@@ -59,6 +59,10 @@ pub(super) struct Subscription {
     /// Whether the connection declared `profile_edit`: a client that did not
     /// is never sent `profile_updated`.
     profile_edit: bool,
+    /// Set when the connection stops wanting events (switch or close), so the
+    /// writer finishes its current frame and exits instead of being aborted
+    /// mid-frame.
+    closed: AtomicBool,
 }
 
 struct QueueState {
@@ -78,7 +82,14 @@ impl Subscription {
             ready: Notify::new(),
             cap: cap.max(1),
             profile_edit: false,
+            closed: AtomicBool::new(false),
         }
+    }
+
+    /// Stops the writer after the frame it is writing, if any.
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ready.notify_one();
     }
 
     /// Queues one event, dropping the oldest queued one when the queue is
@@ -108,12 +119,16 @@ impl Subscription {
             .collect()
     }
 
-    /// Waits until something is queued, then takes it.
-    async fn next_batch(&self) -> Vec<OperatorEventFrame> {
+    /// Waits until something is queued, then takes it; `None` once closed and
+    /// drained.
+    async fn next_batch(&self) -> Option<Vec<OperatorEventFrame>> {
         loop {
             let frames = self.take_all();
             if !frames.is_empty() {
-                return frames;
+                return Some(frames);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
             }
             self.ready.notified().await;
         }
@@ -216,8 +231,11 @@ impl EventHub {
         }
     }
 
-    pub(super) fn unsubscribe(&self, connection_id: u64) {
-        lock_or_recover(&self.subscribers).remove(&connection_id);
+    pub(super) fn close_subscription(&self, connection_id: u64) {
+        let subscription = lock_or_recover(&self.subscribers).remove(&connection_id);
+        if let Some(subscription) = subscription {
+            subscription.close();
+        }
     }
 }
 
@@ -263,7 +281,10 @@ impl OperatorServer {
         let dispatch_ended = Arc::clone(dispatch_ended);
         tokio::spawn(async move {
             loop {
-                for frame in subscription.next_batch().await {
+                let Some(frames) = subscription.next_batch().await else {
+                    return;
+                };
+                for frame in frames {
                     if !send_event(&writer, &frame).await {
                         dispatch_ended.store(true, Ordering::Relaxed);
                         return;
@@ -273,6 +294,22 @@ impl OperatorServer {
         })
     }
 
+    /// Owns a connection's event writer so dropping it on any exit aborts the
+    /// task, while a switch can finish the frame it is writing first.
+    pub(super) fn event_writer_guard(
+        subscription: Arc<Subscription>,
+        writer: &SharedWriter,
+        dispatch_ended: &Arc<AtomicBool>,
+    ) -> EventWriterGuard {
+        EventWriterGuard::new(Self::start_event_writer(
+            subscription,
+            writer,
+            dispatch_ended,
+        ))
+    }
+}
+
+impl OperatorServer {
     /// What is pending and what the store looks like now.
     async fn prime_events(&self) -> Primed {
         let mut tracked = HashSet::new();
@@ -339,6 +376,39 @@ impl OperatorServer {
                 self.events.publish(&store.event());
                 primed.store = store;
             }
+        }
+    }
+}
+
+/// A connection's event writer task; aborts on drop, or finishes gracefully
+/// when a switch waits for it.
+pub(super) struct EventWriterGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EventWriterGuard {
+    pub(super) fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    pub(super) async fn finish(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        if let Err(error) = handle.await
+            && !error.is_cancelled()
+        {
+            log::warn!("the operator event writer did not end cleanly: {error}");
+        }
+    }
+}
+
+impl Drop for EventWriterGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
         }
     }
 }

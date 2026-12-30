@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use dbflux_ipc::daemon_socket::error_code;
 use dbflux_ipc::daemon_socket::{
-    ALL_CAPABILITIES, Handshake, OPERATOR_PROTOCOL_VERSION, OperatorOp, OperatorReply,
-    OperatorRequest, OperatorResponse,
+    Handshake, OPERATOR_PROTOCOL_VERSION, OperatorOp, OperatorReply, OperatorRequest,
+    OperatorResponse,
 };
 use tokio::io::AsyncRead;
 
+use super::events::EventWriterGuard;
 use super::governance::PendingDecision;
 use super::limits::{
     CANCEL_BURST, CANCELS_PER_SECOND, REQUEST_BURST, REQUESTS_PER_SECOND, RequestKind, retry_millis,
@@ -20,8 +21,8 @@ use super::limits::{
 use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
-    Answered, ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS,
-    OperatorServer, SharedWriter, lock_or_recover, send, send_answered,
+    Answered, ChannelError, ClientFeatures, ConnectionEnding, ConnectionIdentity,
+    MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter, lock_or_recover, send, send_answered,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -59,6 +60,19 @@ enum Frame {
     End,
 }
 
+/// What an `agent_session` frame asks the dispatch loop to do next.
+enum SwitchStep {
+    Continue,
+    End(ConnectionEnding),
+}
+
+/// Whether the request may run or was refused by the request rate.
+enum Admission {
+    Proceed,
+    Continue,
+    End,
+}
+
 impl OperatorServer {
     /// Reads frames and answers them until the connection ends.
     pub(super) async fn dispatch_loop<R: AsyncRead + Unpin>(
@@ -69,27 +83,23 @@ impl OperatorServer {
         statements: &StatementTasks,
         dispatch_ended: &Arc<AtomicBool>,
         identity: ConnectionIdentity,
-    ) {
+    ) -> ConnectionEnding {
         let mut features = ClientFeatures::default();
+        let mut event_writer: Option<EventWriterGuard> = None;
         loop {
             let request = match self
                 .next_request(reader, writer, &mut handshake, dispatch_ended, identity)
                 .await
             {
                 Frame::Request(request) => *request,
-                Frame::End => break,
+                Frame::End => return ConnectionEnding::Closed,
             };
 
             let id = request.id;
-            let kind = RequestKind::of(&request.op);
-            if !matches!(request.op, OperatorOp::Hello { .. })
-                && let Err(wait) = self.take_request_token(identity.uid, kind)
-            {
-                let limited = rate_limited_reply(id, identity.uid, kind, wait);
-                if !send(writer, limited).await {
-                    break;
-                }
-                continue;
+            match self.admit_request(id, &request.op, writer, identity).await {
+                Admission::Proceed => {}
+                Admission::Continue => continue,
+                Admission::End => return ConnectionEnding::Closed,
             }
             let keep_going = match request.op {
                 OperatorOp::Hello {
@@ -117,17 +127,34 @@ impl OperatorServer {
                         HelloAbout {
                             server_id: self.server_id.map(|server_id| server_id.to_string()),
                             egress_mode: self.egress_mode,
+                            capabilities: self.advertised_capabilities(),
                         },
                     )
                     .await;
                     if answered && let Some(subscription) = subscription {
-                        statements.remember(Self::start_event_writer(
+                        event_writer = Some(Self::event_writer_guard(
                             subscription,
                             writer,
                             dispatch_ended,
                         ));
                     }
                     answered
+                }
+                OperatorOp::AgentSession { client } => {
+                    let connection = ConnectionRefs {
+                        writer,
+                        statements,
+                        dispatch_ended,
+                        identity,
+                        features,
+                    };
+                    match self
+                        .agent_session_op(&connection, id, client, &mut event_writer)
+                        .await
+                    {
+                        SwitchStep::Continue => true,
+                        SwitchStep::End(ending) => return ending,
+                    }
                 }
                 op @ (OperatorOp::ExecuteStatement { .. }
                 | OperatorOp::DriverRequest { .. }
@@ -152,7 +179,87 @@ impl OperatorServer {
                 }
             };
             if !keep_going {
-                break;
+                return ConnectionEnding::Closed;
+            }
+        }
+    }
+
+    async fn admit_request(
+        &self,
+        id: u64,
+        op: &OperatorOp,
+        writer: &SharedWriter,
+        identity: ConnectionIdentity,
+    ) -> Admission {
+        if matches!(op, OperatorOp::Hello { .. }) {
+            return Admission::Proceed;
+        }
+        let kind = RequestKind::of(op);
+        if let Err(wait) = self.take_request_token(identity.uid, kind) {
+            let limited = rate_limited_reply(id, identity.uid, kind, wait);
+            return if send(writer, limited).await {
+                Admission::Continue
+            } else {
+                Admission::End
+            };
+        }
+        Admission::Proceed
+    }
+
+    /// Answers one `agent_session` frame or accepts the switch. Returns what
+    /// the dispatch loop does next.
+    async fn agent_session_op(
+        &self,
+        connection: &ConnectionRefs<'_>,
+        id: u64,
+        client: String,
+        event_writer: &mut Option<EventWriterGuard>,
+    ) -> SwitchStep {
+        let identity = connection.identity;
+        let features = connection.features;
+        let writer = connection.writer;
+        if !features.agent_session {
+            self.record_agent_session_capability_refusal(identity, &client)
+                .await;
+            let refusal = ChannelError::new(
+                error_code::NOT_SUPPORTED,
+                "this connection did not declare the agent_session capability in its hello, so \
+                 the daemon does not serve an agent session on it",
+            );
+            if !send(writer, refusal.into_response_for(id, features)).await {
+                return SwitchStep::End(ConnectionEnding::Closed);
+            }
+            return SwitchStep::Continue;
+        }
+        match self
+            .begin_agent_session(identity, &client, connection.statements)
+            .await
+        {
+            Ok(slot) => {
+                self.events.close_subscription(identity.connection_id);
+                if let Some(mut writer_task) = event_writer.take() {
+                    writer_task.finish().await;
+                }
+                connection.statements.wait_all().await;
+                let reply = OperatorResponse {
+                    id,
+                    reply: OperatorReply::AgentSessionStarted {
+                        client: client.clone(),
+                    },
+                };
+                if send(writer, reply).await {
+                    SwitchStep::End(ConnectionEnding::Switched { client, slot })
+                } else {
+                    SwitchStep::End(ConnectionEnding::Closed)
+                }
+            }
+            Err((failure, close)) => {
+                let sent = send(writer, failure.into_response_for(id, features)).await;
+                if close || !sent {
+                    SwitchStep::End(ConnectionEnding::Closed)
+                } else {
+                    SwitchStep::Continue
+                }
             }
         }
     }
@@ -374,11 +481,14 @@ impl OperatorServer {
         let writer = Arc::clone(writer);
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
-            let _admission = admission;
+            let admission = admission;
             // Only the driver call and its audit row outlive this wrapper;
             // everything before the hand-off stops with the connection. The
             // connection's end sends the driver's own cancel first.
             let answered = work(server).await;
+            // Release the admission before writing the reply: a peer that
+            // reads the reply and immediately switches is not refused as busy.
+            drop(admission);
             if !send_answered(&writer, answered).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
@@ -671,6 +781,7 @@ pub(super) fn sanitize_for_log(text: &str) -> String {
 struct HelloAbout {
     server_id: Option<String>,
     egress_mode: dbflux_core::DaemonEgressMode,
+    capabilities: Vec<dbflux_ipc::daemon_socket::OperatorCapability>,
 }
 
 /// Answers the hello, or refuses a version this daemon does not speak.
@@ -711,7 +822,7 @@ async fn answer_hello(
                 protocol_version: OPERATOR_PROTOCOL_VERSION,
                 server_version: env!("CARGO_PKG_VERSION").to_string(),
                 session_nonce: handshake.nonce().to_string(),
-                capabilities: ALL_CAPABILITIES.to_vec(),
+                capabilities: about.capabilities,
                 server_id: about.server_id,
                 egress_mode: Some(about.egress_mode.as_str().to_string()),
             },
