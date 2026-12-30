@@ -124,6 +124,8 @@ embedded_icons! {
     Scale => "icons/ui/scale.svg",
     ArrowLeftRight => "icons/ui/arrow-left-right.svg",
     Clipboard => "icons/ui/clipboard.svg",
+    Scissors => "icons/ui/scissors.svg",
+    TextSelect => "icons/ui/text-select.svg",
     Pin => "icons/ui/pin.svg",
     Logs => "icons/ui/logs.svg",
     ChartSpline => "icons/ui/chart-spline.svg",

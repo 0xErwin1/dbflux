@@ -271,11 +271,44 @@ pub fn menu_row(
 ///
 /// The ring only paints while focus is visible in the window, so a row reached
 /// by the pointer never wears it.
+pub(crate) fn menu_row_with_ring(
+    id: impl Into<ElementId>,
+    item: &MenuItem,
+    is_selected: bool,
+    focus_ring: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let is_item = !item.is_header && !item.is_separator;
+
+    menu_row_visual(id, item, is_selected, focus_ring, cx)
+        // A header or a separator is not an item of the menu; the two have
+        // renderers of their own, and this keeps the role honest if one is ever
+        // drawn as a row.
+        .when(is_item, |row| match item.checked {
+            Some(checked) if item.is_radio => {
+                row.role(Role::MenuItemRadio).aria_toggled(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+            }
+            Some(checked) => row.role(Role::MenuItemCheckBox).aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            }),
+            None => row.role(Role::MenuItem),
+        })
+        .when(item.disabled, |row| row.aria_disabled(true))
+}
+
+/// [`menu_row_with_ring`] without a role, for a row drawn inside an element
+/// that already is the menu item.
 #[expect(
     clippy::too_many_lines,
     reason = "legacy; split into helpers before extending"
 )]
-pub(crate) fn menu_row_with_ring(
+pub(crate) fn menu_row_visual(
     id: impl Into<ElementId>,
     item: &MenuItem,
     is_selected: bool,
@@ -312,29 +345,9 @@ pub(crate) fn menu_row_with_ring(
     let id = id.into();
     let check_selector = format!("{id}-check");
     let key_id = format!("{id}-key");
-    let is_item = !item.is_header && !item.is_separator;
-
     div()
         .debug_selector(crate::selector::id_selector(&id))
         .id(id)
-        // A header or a separator is not an item of the menu; the two have
-        // renderers of their own, and this keeps the role honest if one is ever
-        // drawn as a row.
-        .when(is_item, |row| match item.checked {
-            Some(checked) if item.is_radio => {
-                row.role(Role::MenuItemRadio).aria_toggled(if checked {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-            }
-            Some(checked) => row.role(Role::MenuItemCheckBox).aria_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
-            }),
-            None => row.role(Role::MenuItem),
-        })
         .relative()
         .flex()
         .flex_shrink_0()
@@ -353,8 +366,7 @@ pub(crate) fn menu_row_with_ring(
         .text_color(text_color)
         .when(interaction_state.interactive, |row| row.cursor_pointer())
         .when(item.disabled, |row| {
-            row.aria_disabled(true)
-                .opacity(MenuMetrics::DISABLED_OPACITY)
+            row.opacity(MenuMetrics::DISABLED_OPACITY)
         })
         .child(shape)
         .child(match item.icon.clone() {
@@ -497,13 +509,9 @@ pub fn render_separator(cx: &App) -> Div {
 /// Hand-rolled menus and submenu flyouts use this so they share the frame of
 /// [`render_menu_container`]; size it with `.w(...)` or `.min_w(...)`.
 pub fn menu_frame(cx: &App) -> Div {
-    let theme = cx.theme();
-    let chrome = inspect_menu_chrome();
-
     let panel = div()
         .flex()
         .flex_col()
-        .py(MenuMetrics::PADDING_Y)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
         })
@@ -511,8 +519,16 @@ pub fn menu_frame(cx: &App) -> Div {
             cx.stop_propagation();
         });
 
+    menu_chrome(panel, cx)
+}
+
+/// Draws the frame of [`menu_frame`] on `panel`.
+pub(super) fn menu_chrome<E: Styled + ParentElement>(panel: E, cx: &App) -> E {
+    let theme = cx.theme();
+    let chrome = inspect_menu_chrome();
+
     floating_frame(
-        panel,
+        panel.py(MenuMetrics::PADDING_Y),
         chrome.cut,
         chrome.container_background.resolve(theme),
         chrome.container_edge.resolve(theme),

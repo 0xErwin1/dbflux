@@ -52,7 +52,7 @@ impl Kbd {
 
     /// The text this tag shows: its label, or its keystroke formatted for the
     /// platform.
-    fn text(&self) -> SharedString {
+    pub(crate) fn text(&self) -> SharedString {
         match &self.label {
             Some(label) => label.clone(),
             None => Self::format(&self.stroke).into(),

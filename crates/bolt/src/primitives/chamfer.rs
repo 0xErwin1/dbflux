@@ -85,6 +85,16 @@ impl ChamferRing {
         }
     }
 
+    /// A border: `thickness` wide, fully inside the bounds, always stroked.
+    fn border(color: Hsla, thickness: Pixels) -> Self {
+        Self {
+            color,
+            thickness,
+            offset: -thickness,
+            focus_visible: false,
+        }
+    }
+
     /// Keyboard focus ring for a control of the given fill kind: inside the
     /// bounds for surfaces, `Borders::MEDIUM` outside them for filled
     /// controls.
@@ -168,47 +178,6 @@ pub fn chamfer_points(
     corners: ChamferCorners,
 ) -> Vec<Point<Pixels>> {
     to_pixel_points(&shape_polygon(bounds, cut, corners))
-}
-
-/// Pieces of a 1 px-style inset border of `thickness` covering the straight
-/// sides of the shape only: the diagonal cuts get no border, which matches an
-/// inset box-shadow clipped by the shape. The four pieces do not overlap, so
-/// translucent border colors stay uniform.
-pub fn chamfer_border_polygons(
-    bounds: Bounds<Pixels>,
-    cut: Pixels,
-    corners: ChamferCorners,
-    thickness: Pixels,
-) -> Vec<Vec<Point<Pixels>>> {
-    let shape = shape_polygon(bounds, cut, corners);
-    let thickness = f32::from(thickness);
-
-    if shape.is_empty() || thickness <= 0.0 {
-        return Vec::new();
-    }
-
-    let (left, top, right, bottom) = edges_of(bounds);
-    let thickness = thickness
-        .min((right - left) / 2.0)
-        .min((bottom - top) / 2.0);
-
-    let bands = [
-        (left, top, right, top + thickness),
-        (left, bottom - thickness, right, bottom),
-        (left, top + thickness, left + thickness, bottom - thickness),
-        (
-            right - thickness,
-            top + thickness,
-            right,
-            bottom - thickness,
-        ),
-    ];
-
-    bands
-        .into_iter()
-        .filter_map(|band| clip_to_band(&shape, band))
-        .map(|polygon| to_pixel_points(&polygon))
-        .collect()
 }
 
 /// Region of the shape within `thickness` of its top side. It starts where the
@@ -557,7 +526,7 @@ impl Chamfer {
         self
     }
 
-    /// 1 px inset border on the straight sides; the cuts stay borderless.
+    /// 1 px inset border along the full outline, cuts included.
     pub fn border(mut self, color: impl Into<Hsla>) -> Self {
         self.colors.border = Some(color.into());
         self
@@ -631,9 +600,9 @@ impl Chamfer {
         if let Some(border) = self.colors.border {
             let thickness = snap_length_to_device(Borders::THIN, scale_factor);
 
-            for polygon in chamfer_border_polygons(bounds, cut, self.corners, thickness) {
-                paint_polygon(&polygon, border, window);
-            }
+            let ring = ChamferRing::border(border, thickness);
+            let outline = chamfer_ring_points(bounds, cut, self.corners, &ring);
+            stroke_closed_polygon(&outline, thickness, border, window);
         }
 
         if let Some(edge) = self.top_edge {
@@ -1281,15 +1250,6 @@ mod tests {
                 chamfer_points(bounds, ChamferCut::CONTROL, ChamferCorners::default()).is_empty()
             );
             assert!(
-                chamfer_border_polygons(
-                    bounds,
-                    ChamferCut::CONTROL,
-                    ChamferCorners::default(),
-                    Borders::THIN
-                )
-                .is_empty()
-            );
-            assert!(
                 chamfer_top_edge_polygon(
                     bounds,
                     ChamferCut::CONTROL,
@@ -1310,54 +1270,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn border_covers_straight_sides_but_not_the_diagonals() {
+    /// The sides of the border's centerline that run along a cut.
+    fn border_diagonals(corners: ChamferCorners) -> usize {
         let bounds = rect(0.0, 0.0, 100.0, 30.0);
-        let pieces = chamfer_border_polygons(
+        let ring = ChamferRing::border(gpui::white(), Borders::THIN);
+        let points = raw(&chamfer_ring_points(
             bounds,
             ChamferCut::CONTROL,
-            ChamferCorners::default(),
-            Borders::THIN,
-        );
+            corners,
+            &ring,
+        ));
 
-        assert_eq!(pieces.len(), 4);
-
-        let covered = |x: f32, y: f32| pieces.iter().any(|piece| contains(piece, x, y));
-
-        assert!(covered(50.0, 0.5), "top side");
-        assert!(covered(50.0, 29.5), "bottom side");
-        assert!(covered(0.5, 20.0), "left side");
-        assert!(covered(99.5, 10.0), "right side");
-
-        assert!(!covered(3.0, 3.0), "top-left diagonal must stay borderless");
+        assert!(!ring.focus_visible, "a border is always drawn");
         assert!(
-            !covered(97.0, 27.0),
-            "bottom-right diagonal must stay borderless"
+            points
+                .iter()
+                .all(|(x, y)| (0.5..=99.5).contains(x) && (0.5..=29.5).contains(y)),
+            "a 1 px stroke stays inside the bounds: {points:?}"
         );
-        assert!(!covered(0.5, 0.5), "cut-away corner is outside the shape");
-        assert!(!covered(50.0, 15.0), "interior is not border");
 
-        assert_eq!(
-            vertex_set(&pieces[0]),
-            sorted(vec![(6.0, 0.0), (100.0, 0.0), (100.0, 1.0), (5.0, 1.0)]),
-            "the top side starts where it meets the cut"
-        );
+        points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .filter(|(from, to)| (from.0 - to.0).abs() > 1.0 && (from.1 - to.1).abs() > 1.0)
+            .count()
     }
 
     #[test]
-    fn tab_border_keeps_the_square_corners() {
-        let bounds = rect(0.0, 0.0, 100.0, 30.0);
-        let pieces = chamfer_border_polygons(
-            bounds,
-            ChamferCut::INPUT,
-            ChamferCorners::TopLeft,
-            Borders::THIN,
-        );
-        let covered = |x: f32, y: f32| pieces.iter().any(|piece| contains(piece, x, y));
-
-        assert!(covered(99.5, 29.5), "bottom-right corner is square");
-        assert!(covered(99.5, 0.5), "top-right corner is square");
-        assert!(!covered(4.0, 4.0), "top-left diagonal must stay borderless");
+    fn border_joins_the_sides_along_every_cut() {
+        assert_eq!(border_diagonals(ChamferCorners::default()), 2);
+        assert_eq!(border_diagonals(ChamferCorners::TopLeft), 1);
     }
 
     #[test]

@@ -133,6 +133,8 @@ pub enum AppIcon {
 
     // Clipboard
     Clipboard,
+    Scissors,
+    TextSelect,
     Pin,
 
     // Generic non-database data sources
@@ -283,6 +285,8 @@ impl AppIcon {
             Self::Scale => "icons/ui/scale.svg",
             Self::ArrowLeftRight => "icons/ui/arrow-left-right.svg",
             Self::Clipboard => "icons/ui/clipboard.svg",
+            Self::Scissors => "icons/ui/scissors.svg",
+            Self::TextSelect => "icons/ui/text-select.svg",
             Self::Pin => "icons/ui/pin.svg",
             Self::Logs => "icons/ui/logs.svg",
             Self::ChartSpline => "icons/ui/chart-spline.svg",
