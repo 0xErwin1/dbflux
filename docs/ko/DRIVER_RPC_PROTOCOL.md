@@ -86,7 +86,7 @@ DBFlux는 `interprocess`를 통해 로컬 소켓을 사용합니다:
 
 DBFlux가 먼저 연결한 뒤 `Hello`를 보냅니다.
 
-현재 활성 드라이버 RPC API 패밀리는 `driver_rpc`입니다. 현재의 전용 드라이버 RPC 전송에서는 이 패밀리가 `Hello` 동안 와이어로 전송되는 대신 프로토콜 자체에 암묵적으로 포함됩니다. 호환성은 드라이버 RPC 엔드포인트와 선택된 프로토콜 메이저 버전으로 강제되며, 마이너 버전은 해당 메이저 라인 안에서 결정적으로 협상됩니다. v1.7까지의 마이너 버전은 추가 확장(additive)입니다. v1.8은 일부 기존 페이로드의 인코딩 방식을 바꾸는 와이어 형식 수정이며, 이전에 디코딩되던 모든 형태는 바이트 단위로 동일합니다(아래 **와이어 형식 수정** 참고). v1.9는 다시 추가 확장입니다. v1.10도 추가 확장입니다. 요청 변형 두 개를 덧붙이고 v1.9의 모든 페이로드는 바이트 단위로 그대로 둡니다(아래 **셀 SQL 표현식** 참고). v1.11은 추가 확장입니다. 객체 스토리지용 요청 변형 하나와 응답 변형 하나를 덧붙입니다(아래 **객체 스토리지** 참고). v1.12는 추가 확장입니다. 객체 내용을 위해 그 두 열거형에 변형을 덧붙입니다(아래 **객체 내용** 참고).
+현재 활성 드라이버 RPC API 패밀리는 `driver_rpc`입니다. 현재의 전용 드라이버 RPC 전송에서는 이 패밀리가 `Hello` 동안 와이어로 전송되는 대신 프로토콜 자체에 암묵적으로 포함됩니다. 호환성은 드라이버 RPC 엔드포인트와 선택된 프로토콜 메이저 버전으로 강제되며, 마이너 버전은 해당 메이저 라인 안에서 결정적으로 협상됩니다. v1.7까지의 마이너 버전은 추가 확장(additive)입니다. v1.8은 일부 기존 페이로드의 인코딩 방식을 바꾸는 와이어 형식 수정이며, 이전에 디코딩되던 모든 형태는 바이트 단위로 동일합니다(아래 **와이어 형식 수정** 참고). v1.9는 다시 추가 확장입니다. v1.10도 추가 확장입니다. 요청 변형 두 개를 덧붙이고 v1.9의 모든 페이로드는 바이트 단위로 그대로 둡니다(아래 **셀 SQL 표현식** 참고). v1.11은 추가 확장입니다. 객체 스토리지용 요청 변형 하나와 응답 변형 하나를 덧붙입니다(아래 **객체 스토리지** 참고). v1.12는 추가 확장입니다. 객체 내용을 위해 그 두 열거형에 변형을 덧붙입니다(아래 **객체 내용** 참고). v1.13은 추가 확장입니다. 시크릿 스토어를 위한 요청 변형 하나와 응답 변형 하나를 추가합니다(아래 **시크릿 스토어** 참조).
 
 클라이언트 요청:
 
@@ -301,6 +301,38 @@ v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` �
 
 더 낮은 마이너 버전을 협상한 세션에서 호스트는 이 요청을 `VersionMismatch`(`object content requests require driver RPC protocol 1.12 or newer`)로 거부합니다. 그런 세션에서 `IpcConnection`은 프레임을 보내지 않고 내용에 대해 `NotSupported`를 반환합니다. `IpcConnection`은 세션을 열 때 `RangeReads`를 한 번 보내며, 로컬 파일은 직접 읽고 씁니다. 경로는 전송되지 않습니다.
 
+### 시크릿 스토어 (v1.13+)
+
+`DriverRequestBody::SecretStore`와 `DriverResponseBody::SecretStore`는 `SecretStoreSource`의 호출을 전달합니다. 각각 해당 열거형의 마지막 변형이며, 새 호출은 내부 열거형의 끝에 추가됩니다.
+
+| 요청 | 응답 |
+| --- | --- |
+| `OpenInRegion { region }` | `SessionOpened` |
+| `Stores` | `Stores { stores, region }` |
+| `Regions` | `Regions { regions }` |
+| `List { store_id, request }` | `Page { page }` |
+| `Describe { store_id, name }` | `Details { details }` |
+| `Versions { store_id, name }` | `Versions { versions }` |
+| `GetValue { store_id, name, version }` | `Value { version, payload }` |
+| `PutValue { store_id, name, payload, stage }` | `Written { version }` |
+| `Create { store_id, request }` | `Created { created }` |
+| `RollBack { store_id, request }` | `RolledBack { rollback }` |
+| `Delete { store_id, request }` | `Deleted { deletion }` |
+| `Restore { store_id, name }`, `UpdateTags { store_id, update }` | `Done` |
+| `RotateNow { store_id, name }` | `RotationStarted { start }` |
+| `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
+| `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
+
+실패한 요청은 `Failed { failure, refused }`로 응답합니다. `failure`에는 오류의 종류, 메시지, 재시도 가능 여부가 담기고, `refused`는 저장소를 호출하기 전에 규칙이 요청을 거부했음을 뜻합니다.
+
+**값.** 값은 `GetValue`의 응답과 `PutValue`, `Create`에서만 `Text` 또는 `Binary`로 전달됩니다(드라이버 소켓에서는 원시 바이트, 메시지가 JSON인 곳에서는 base64). 양쪽 모두 `Debug`에서 가려지고 해제될 때 지워지는 타입에 값을 보관합니다. 요청이나 응답에 담기는 값은 최대 1 MiB입니다. 오류에서는 요청이 보낸 내용을 제거합니다.
+
+**상한.** 목록은 최대 10,000개의 항목과 하위 경로, 버전 목록은 10,000개의 버전, 리전 목록은 1,000개를 담으며, 이를 넘으면 잘라내지 않고 실패합니다.
+
+**리전.** 프로필을 보관하는 서버의 클라이언트는 `OpenSession` 대신 `OpenInRegion`을 보냅니다. 서버는 저장된 프로필을 해당 리전으로 옮기고 나머지는 모두 유지합니다. 리전은 리전 이름(소문자, 숫자, 하이픈, 최대 32자)이어야 합니다. 외부 드라이버 호스트는 이를 처리하지 않습니다.
+
+더 낮은 마이너 버전을 협상한 세션에서 호스트는 이 요청을 `VersionMismatch`(`secret store requests require driver RPC protocol 1.13 or newer`)로 거부합니다. 그런 세션에서 `IpcConnection`은 `SECRET_STORE`와 `REGION_SWITCH`를 지우고 아무것도 보내지 않습니다. `IpcConnection`은 세션을 열 때 `Stores`를 한 번 보냅니다.
+
 ## 인증 프로바이더 RPC 계약
 
 현재 활성 인증 프로바이더 RPC API 패밀리는 `1.3` 버전의 `auth_provider_rpc`입니다.
@@ -408,6 +440,7 @@ DbConfig::External {
 | `ListDatabases` → `Databases` | 데이터베이스 목록 |
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | 사이드바 루트 섹션 |
 | `ObjectStore` → `ObjectStore` (v1.11+) | 객체 스토리지 |
+| `SecretStore` → `SecretStore` (v1.13+) | 시크릿 스토어 |
 
 이 프로토콜은 탐색, CRUD, 키-값, 코드 생성 작업도 지원합니다. 전체 열거형 집합은 `crates/dbflux_ipc/src/driver_protocol.rs`를 참고하세요.
 

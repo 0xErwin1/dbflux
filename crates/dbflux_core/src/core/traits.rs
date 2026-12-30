@@ -1636,6 +1636,13 @@ pub trait Connection: Send + Sync {
         None
     }
 
+    /// The driver that opens this connection's profile again, for a
+    /// connection whose profile is not served by the driver registered under
+    /// its driver id, such as one that lives on a linked machine.
+    fn reopening_driver(&self) -> Option<std::sync::Arc<dyn DbDriver>> {
+        None
+    }
+
     /// Returns the cloud region this connection reaches, if it reaches one.
     ///
     /// Drivers that advertise `DriverCapabilities::REGION_SWITCH` report the

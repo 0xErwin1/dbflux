@@ -20,6 +20,7 @@ use crate::driver_protocol::{
     QueryResultSetsDto,
 };
 use crate::object_store::call_object_store;
+use crate::secret_store::call_secret_store;
 
 /// How a caller wants the mapping applied.
 #[derive(Clone, Copy)]
@@ -297,6 +298,10 @@ pub fn call_connection(
                 |()| DriverResponseBody::RootSectionActionDone,
             )
         }),
+
+        Body::SecretStore(request) => {
+            DriverResponseBody::SecretStore(call_secret_store(connection, request))
+        }
 
         Body::ObjectStore(request) => match connection.object_store_api() {
             Some(store) => call.answer(

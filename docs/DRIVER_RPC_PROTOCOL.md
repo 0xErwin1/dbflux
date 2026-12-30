@@ -86,7 +86,7 @@ Notes:
 
 DBFlux connects and sends `Hello` first.
 
-The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below). v1.12 is additive: it appends variants to those two enums for object content (see **Object content** below).
+The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below). v1.12 is additive: it appends variants to those two enums for object content (see **Object content** below). v1.13 is additive: it appends one request variant and one response variant for secret stores (see **Secret stores** below).
 
 Client request:
 
@@ -301,6 +301,38 @@ Content is raw bytes on the driver socket and base64 where the messages are JSON
 
 A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`object content requests require driver RPC protocol 1.12 or newer`). On such a session `IpcConnection` returns `NotSupported` for content without sending a frame. `IpcConnection` sends `RangeReads` once when the session opens, and reads and writes local files itself: no path is sent.
 
+### Secret stores (v1.13+)
+
+`DriverRequestBody::SecretStore` and `DriverResponseBody::SecretStore` carry the calls of `SecretStoreSource`. Each is the last variant of its enum, and new calls are appended to the inner enums.
+
+| Request | Response |
+| --- | --- |
+| `OpenInRegion { region }` | `SessionOpened` |
+| `Stores` | `Stores { stores, region }` |
+| `Regions` | `Regions { regions }` |
+| `List { store_id, request }` | `Page { page }` |
+| `Describe { store_id, name }` | `Details { details }` |
+| `Versions { store_id, name }` | `Versions { versions }` |
+| `GetValue { store_id, name, version }` | `Value { version, payload }` |
+| `PutValue { store_id, name, payload, stage }` | `Written { version }` |
+| `Create { store_id, request }` | `Created { created }` |
+| `RollBack { store_id, request }` | `RolledBack { rollback }` |
+| `Delete { store_id, request }` | `Deleted { deletion }` |
+| `Restore { store_id, name }`, `UpdateTags { store_id, update }` | `Done` |
+| `RotateNow { store_id, name }` | `RotationStarted { start }` |
+| `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
+| `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
+
+A request that fails is answered with `Failed { failure, refused }`: `failure` holds the kind of the error, its message and whether it may be retried, and `refused` says a rule turned it down before the store was called.
+
+**Values.** A value travels only in `GetValue`'s answer and in `PutValue` and `Create`, as `Text` or `Binary` (raw bytes on the driver socket, base64 where the messages are JSON). Both sides hold it in types that are redacted from `Debug` and wiped on drop. A request or answer carries at most 1 MiB of value. Errors are scrubbed of what the request submitted.
+
+**Bounds.** A listing holds at most 10,000 entries and sub-paths, a version list 10,000 versions and a region list 1,000, and fails beyond that instead of being cut.
+
+**Region.** `OpenInRegion` is sent instead of `OpenSession` by a client of a server that holds the profile. The server moves the saved profile to the region and keeps everything else; the region must be a region name (lowercase letters, digits and hyphens, at most 32). An external driver host does not serve it.
+
+A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). On such a session `IpcConnection` clears `SECRET_STORE` and `REGION_SWITCH` and sends nothing. `IpcConnection` sends `Stores` once when the session opens.
+
 ## Auth-provider RPC contract
 
 The active auth-provider RPC API family is `auth_provider_rpc` at `1.3`.
@@ -408,6 +440,7 @@ The service should parse `profile_json`, expect `DbConfig::External`, and valida
 | `ListDatabases` → `Databases` | database list |
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | sidebar root sections |
 | `ObjectStore` → `ObjectStore` (v1.11+) | object storage |
+| `SecretStore` → `SecretStore` (v1.13+) | secret stores |
 
 The protocol also supports browse, CRUD, key-value, and code generation operations. See `crates/dbflux_ipc/src/driver_protocol.rs` for the full enum set.
 

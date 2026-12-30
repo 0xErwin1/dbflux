@@ -1,9 +1,10 @@
 use crate::audit::AuditEventEmitDto;
 use crate::envelope::{
     DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_V1_11,
-    DRIVER_RPC_V1_12, ProtocolVersion,
+    DRIVER_RPC_V1_12, DRIVER_RPC_V1_13, ProtocolVersion,
 };
 use crate::object_store::{ObjectStoreRequest, ObjectStoreResponse};
+use crate::secret_store::{SecretStoreRequest, SecretStoreResponse};
 use dbflux_core::{
     CodeGenCapabilities, CodeGeneratorInfo, CollectionBrowseRequest, CollectionCountRequest,
     CollectionRef, ColumnMeta, CrudResult, CustomTypeInfo, DatabaseInfo, DbSchemaInfo,
@@ -812,6 +813,8 @@ pub enum DriverRequestBody {
     },
     // v1.11: object storage, appended after the last v1.10 variant.
     ObjectStore(ObjectStoreRequest),
+    // v1.13: secret stores, appended after the last v1.12 variant.
+    SecretStore(SecretStoreRequest),
 }
 
 /// The v1.9 wire shape of `RowInsert`, frozen so `InsertRow` stays decodable by
@@ -988,6 +991,14 @@ pub fn protocol_carries_object_store(version: ProtocolVersion) -> bool {
 pub fn protocol_carries_object_content(version: ProtocolVersion) -> bool {
     version.major > DRIVER_RPC_V1_12.major
         || (version.major == DRIVER_RPC_V1_12.major && version.minor >= DRIVER_RPC_V1_12.minor)
+}
+
+/// Whether the secret store requests (`SecretStore`) and their responses are
+/// available on a session that negotiated `version`. Introduced in v1.13; an
+/// older peer cannot decode them, so it is offered no secret store.
+pub fn protocol_carries_secret_store(version: ProtocolVersion) -> bool {
+    version.major > DRIVER_RPC_V1_13.major
+        || (version.major == DRIVER_RPC_V1_13.major && version.minor >= DRIVER_RPC_V1_13.minor)
 }
 
 /// Request envelope for driver RPC operations.
@@ -1176,6 +1187,8 @@ pub enum DriverResponseBody {
     // v1.11: the answers to the object storage requests, appended after the
     // last v1.9 variant (v1.10 added no response).
     ObjectStore(ObjectStoreResponse),
+    // v1.13
+    SecretStore(SecretStoreResponse),
 }
 
 /// Response envelope for driver RPC operations.

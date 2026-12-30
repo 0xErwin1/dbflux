@@ -27,7 +27,10 @@ pub(in crate::operator) enum Verdict {
     /// protocol versions the client speaks.
     Hello(Vec<ProtocolVersion>),
     /// Answered from the session's own connection: the facts of the session.
-    OpenSession,
+    /// A region opens the connection there instead of the profile's own.
+    OpenSession {
+        region: Option<String>,
+    },
     /// Reaches the connection under the rules at the rated class.
     Run(Rated),
     /// A root section action: its class is what the driver declares for it,
@@ -275,7 +278,7 @@ pub(in crate::operator) fn classify(
             ssh_secret,
         } => {
             if profile_json.is_empty() && password.is_none() && ssh_secret.is_none() {
-                Verdict::OpenSession
+                Verdict::OpenSession { region: None }
             } else {
                 invalid(
                     "open_session",
@@ -338,6 +341,20 @@ pub(in crate::operator) fn classify(
             let mut rated = Rated::new(rating.class, rating.kind);
             rated.target = Some(rating.target);
             Verdict::Run(rated)
+        }
+
+        Body::SecretStore(dbflux_ipc::SecretStoreRequest::OpenInRegion { region }) => {
+            Verdict::OpenSession {
+                region: Some(region.clone()),
+            }
+        }
+        Body::SecretStore(request) => {
+            let rating = super::secret_store::rate(request);
+            if rating.class == ExecutionClassification::Metadata {
+                Verdict::Run(Rated::metadata(rating.kind))
+            } else {
+                Verdict::Run(Rated::new(rating.class, rating.kind))
+            }
         }
 
         // Reads of data.

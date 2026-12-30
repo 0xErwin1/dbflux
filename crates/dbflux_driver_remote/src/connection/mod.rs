@@ -56,7 +56,7 @@ pub(crate) fn connect(
     let language = RemoteLanguageService::for_metadata(&metadata);
     let capabilities = metadata.capabilities;
 
-    Ok(IpcConnection::new(
+    IpcConnection::new(
         client,
         session_id,
         kind,
@@ -68,7 +68,8 @@ pub(crate) fn connect(
     )
     .with_sql_services(Box::new(dialect), Box::new(language))
     .with_snapshot_authority(snapshot_authority(schema_loading_strategy))
-    .probe_object_content())
+    .probe_object_content()
+    .probe_secret_stores()
 }
 
 #[cfg(test)]

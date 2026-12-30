@@ -808,7 +808,9 @@ impl dbflux_core::DbDriver for IpcDriver {
                 schema_features,
                 code_gen_capabilities,
             )
-            .probe_object_content(),
+            .probe_object_content()
+            .probe_secret_stores()?
+            .without_region_switch(),
         ))
     }
 

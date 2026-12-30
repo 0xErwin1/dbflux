@@ -159,3 +159,113 @@ fn a_disabled_rpc_provider_and_an_rpc_driver_do_not_stop_the_daemon() {
 
     assert!(daemon.is_running(), "{}", daemon.stderr_log());
 }
+
+/// The value of a stored secret is read through `SecretStoreSource`, which a
+/// server offers only in the driver requests of its operator socket.
+#[tokio::test]
+async fn an_agent_has_no_way_to_read_a_stored_value() {
+    let uid = current_uid();
+    let daemon = DaemonProcess::start(&[(uid, AGENT_CLIENT_ID)], seed_trusted_client);
+    let client = daemon
+        .connect(client_info("an-agent"))
+        .await
+        .expect("an authorized peer completes the MCP handshake");
+
+    let tools = client.peer().list_all_tools().await.expect("tools/list");
+    for tool in &tools {
+        let name = tool.name.to_ascii_lowercase();
+        assert!(
+            !name.contains("secret") && !name.contains("get_value"),
+            "no agent tool reads a stored value: {name}"
+        );
+    }
+    client.cancel().await.ok();
+
+    // An operator's frame on the agent socket is not an MCP message.
+    let mut stream = std::os::unix::net::UnixStream::connect(daemon.socket_path())
+        .expect("connect to the agent socket");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("bound the wait");
+    let frame = concat!(
+        r#"{"id":1,"sequence":1,"op":"driver_request","session_id":"x","body":"#,
+        r#"{"SecretStore":{"GetValue":{"store_id":"secrets-manager","name":"a","version":null}}}}"#,
+        "\n"
+    );
+    std::io::Write::write_all(&mut stream, frame.as_bytes()).expect("send the frame");
+    std::io::Write::flush(&mut stream).expect("flush");
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("end the request");
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut reply).expect("the daemon closes");
+    assert!(!reply.contains("driver_response"), "{reply}");
+}
+
+/// The sources an agent's requests and scripts run through name no secret
+/// store, so no tool, approval preview or script can reach a value.
+#[test]
+fn no_code_an_agent_reaches_names_a_secret_store() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let agent_crates = [
+        "dbflux_mcp_server",
+        "dbflux_mcp",
+        "dbflux_policy",
+        "dbflux_lua",
+        "dbflux_app",
+        "dbflux_approval",
+    ];
+    let mut pending: Vec<_> = agent_crates
+        .iter()
+        .map(|name| crates.join(name).join("src"))
+        .collect();
+    let server = crates.join("dbflux_server/src");
+    for entry in std::fs::read_dir(&server).expect("read the server sources") {
+        let path = entry.expect("an entry").path();
+        if path.file_name().is_some_and(|name| name == "operator") {
+            pending.push(path.join("approval_detail"));
+        } else {
+            pending.push(path);
+        }
+    }
+    let mut read = 0;
+
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            if path.file_name().is_some_and(|name| name == "tests") {
+                continue;
+            }
+            for entry in std::fs::read_dir(&path).expect("read a source directory") {
+                pending.push(entry.expect("an entry").path());
+            }
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("read a source file");
+        // Tests of a crate may call the stores to prove they are hidden.
+        let source = source
+            .split("\n#[cfg(test)]\n")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        read += 1;
+        for forbidden in [
+            "secret_stores(",
+            ".secret_store(&",
+            ".secret_store(\"",
+            "SecretStoreSource",
+            "SecretStoreRequest",
+            "call_secret_store",
+            "dbflux_core::SecretValue",
+            "SecretPutRequest",
+            "SecretCreateRequest",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "{} names `{forbidden}`: agents must not reach a secret store; values are read \
+                 only through the operator socket",
+                path.display()
+            );
+        }
+    }
+    assert!(read > 200, "the sources were not found, only {read} files");
+}

@@ -40,6 +40,8 @@ pub(super) struct OperatorSession {
     pub(super) cursors: std::sync::Mutex<super::paging::CursorStore>,
     /// The confirmation challenges issued on this session and not yet spent.
     pub(super) challenges: std::sync::Mutex<super::confirmation::ChallengeStore>,
+    /// The region the session connects in instead of its profile's own.
+    pub(super) region: std::sync::OnceLock<String>,
 }
 
 impl OperatorSession {
@@ -115,6 +117,7 @@ fn new_session(identity: ConnectionIdentity, profile_id: &str) -> Arc<OperatorSe
         in_flight: AtomicUsize::new(0),
         cursors: std::sync::Mutex::new(Default::default()),
         challenges: std::sync::Mutex::new(Default::default()),
+        region: std::sync::OnceLock::new(),
     })
 }
 
@@ -416,6 +419,21 @@ impl OperatorServer {
             }
             return Ok(Arc::clone(connection));
         }
+        let moved;
+        let profile = match session.region.get() {
+            Some(region) => {
+                let driver = self.state.driver_registry.get(&profile.driver_id());
+                moved = super::tunnel::in_region(driver.map(AsRef::as_ref), profile, region)
+                    .ok_or_else(|| {
+                        ChannelError::new(
+                            error_code::INVALID_REQUEST,
+                            "the driver of this profile does not switch regions",
+                        )
+                    })?;
+                &moved
+            }
+            None => profile,
+        };
         refuse_unavailable_egress(&self.state, profile, self.egress_mode)?;
         refuse_hop_egress(&self.state, profile, self.egress_mode)?;
         let requester = super::audit::operator_actor(session.uid);

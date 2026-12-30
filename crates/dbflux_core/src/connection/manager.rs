@@ -1640,10 +1640,10 @@ impl ConnectionManager {
             .ok_or_else(|| "Profile not connected".to_string())?;
 
         let driver_id = connected.profile.driver_id();
-        let driver = self
-            .drivers
-            .get(&driver_id)
-            .cloned()
+        let driver = connected
+            .connection
+            .reopening_driver()
+            .or_else(|| self.drivers.get(&driver_id).cloned())
             .ok_or_else(|| format!("Driver '{}' not available", driver_id))?;
 
         let mut new_profile = connected.profile.clone();
@@ -7513,6 +7513,7 @@ mod tests {
     struct RegionBoundConnection {
         metadata: DriverMetadata,
         region: String,
+        reopening: Option<Arc<dyn DbDriver>>,
     }
 
     impl RegionBoundConnection {
@@ -7520,6 +7521,7 @@ mod tests {
             Self {
                 metadata: postgres_metadata("test-region-switch"),
                 region: region.to_string(),
+                reopening: None,
             }
         }
 
@@ -7567,6 +7569,10 @@ mod tests {
 
         fn dialect(&self) -> &dyn crate::SqlDialect {
             &crate::DefaultSqlDialect
+        }
+
+        fn reopening_driver(&self) -> Option<Arc<dyn DbDriver>> {
+            self.reopening.clone()
         }
 
         fn current_region(&self) -> Option<String> {
@@ -7702,6 +7708,26 @@ mod tests {
 
         assert!(error.contains("TestPG"), "unexpected error: {error}");
         assert!(error.contains("does not support region switching"));
+    }
+
+    #[test]
+    fn prepare_switch_region_prefers_the_driver_the_connection_reopens_with() {
+        let (mut manager, profile, _recorded) = region_switch_manager(false);
+        let (driver, _recorded) = RegionSwitchDriver::recording();
+        manager.drivers.clear();
+        let mut connection = RegionBoundConnection::new("us-east-1");
+        connection.reopening = Some(driver);
+        manager
+            .connections_mut()
+            .get_mut(&profile.id)
+            .expect("connected")
+            .connection = Arc::new(connection);
+
+        let params = manager
+            .prepare_switch_region(profile.id, "eu-west-1", &noop_secret_store())
+            .expect("the connection brings its own driver");
+
+        assert_eq!(params.region, "eu-west-1");
     }
 
     #[test]

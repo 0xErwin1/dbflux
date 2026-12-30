@@ -45,6 +45,7 @@ use dbflux_ipc::driver_protocol::{
     DocumentInsertDto, DocumentUpdateDto, JsonText,
 };
 use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
+use dbflux_ipc::secret_store::{SecretStoreRequest, SecretStoreResponse, WirePayload};
 use dbflux_ipc::{
     AuditEventEmitDto, DRIVER_RPC_VERSION, DriverCapability, DriverHelloRequest,
     DriverHelloResponse, DriverRequestBody, DriverRequestEnvelope, DriverResponseBody,
@@ -735,6 +736,10 @@ fn request_variants() -> Vec<(&'static str, DriverRequestBody)> {
             "ObjectStore",
             DriverRequestBody::ObjectStore(ObjectStoreRequest::ListBuckets),
         ),
+        (
+            "SecretStore",
+            DriverRequestBody::SecretStore(SecretStoreRequest::Stores),
+        ),
     ]
 }
 
@@ -1019,6 +1024,10 @@ fn response_variants() -> Vec<(&'static str, DriverResponseBody)> {
             "ObjectStore",
             DriverResponseBody::ObjectStore(ObjectStoreResponse::Done),
         ),
+        (
+            "SecretStore",
+            DriverResponseBody::SecretStore(SecretStoreResponse::Done),
+        ),
     ]
 }
 
@@ -1139,6 +1148,7 @@ fn request_variant_name(body: &DriverRequestBody) -> &'static str {
         DriverRequestBody::InsertRowV2 { .. } => "InsertRowV2",
         DriverRequestBody::UpdateRowV2 { .. } => "UpdateRowV2",
         DriverRequestBody::ObjectStore(_) => "ObjectStore",
+        DriverRequestBody::SecretStore(_) => "SecretStore",
     }
 }
 
@@ -1191,6 +1201,7 @@ fn response_variant_name(body: &DriverResponseBody) -> &'static str {
         DriverResponseBody::RootSectionPage { .. } => "RootSectionPage",
         DriverResponseBody::RootSectionActionDone => "RootSectionActionDone",
         DriverResponseBody::ObjectStore(_) => "ObjectStore",
+        DriverResponseBody::SecretStore(_) => "SecretStore",
     }
 }
 
@@ -2154,4 +2165,46 @@ fn every_object_content_request_round_trips_on_both_channels() {
     }
     assert!(binary.len() < chunk.len() + 16, "{}", binary.len());
     assert!(text.len() < chunk.len() * 3 / 2, "{}", text.len());
+}
+
+/// A value crosses both encodings whole, and never shows in `Debug`.
+#[test]
+fn a_secret_value_round_trips_and_is_redacted() {
+    use dbflux_core::SecretPayload;
+    use dbflux_core::secrecy::ExposeSecret;
+
+    let bytes: Vec<u8> = vec![0, 159, 255, 10];
+    for payload in [
+        SecretPayload::Text("marker-wire-value \"quoted\"".to_string().into()),
+        SecretPayload::Binary(bytes.clone().into()),
+    ] {
+        let request = DriverRequestBody::SecretStore(SecretStoreRequest::PutValue {
+            store_id: "flat".to_string(),
+            name: "app/db".to_string(),
+            payload: WirePayload(payload),
+            stage: None,
+        });
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("marker-wire-value"), "{shown}");
+        assert!(!shown.contains("159"), "{shown}");
+
+        let binary = postcard::to_allocvec(&request).expect("encode");
+        let json = serde_json::to_vec(&request).expect("encode");
+        for decoded in [
+            postcard::from_bytes::<DriverRequestBody>(&binary).expect("decode"),
+            serde_json::from_slice::<DriverRequestBody>(&json).expect("decode"),
+        ] {
+            let DriverRequestBody::SecretStore(SecretStoreRequest::PutValue { payload, .. }) =
+                decoded
+            else {
+                panic!("another request");
+            };
+            match payload.0 {
+                SecretPayload::Text(text) => {
+                    assert_eq!(text.expose_secret(), "marker-wire-value \"quoted\"");
+                }
+                SecretPayload::Binary(found) => assert_eq!(found.expose_secret(), bytes),
+            }
+        }
+    }
 }

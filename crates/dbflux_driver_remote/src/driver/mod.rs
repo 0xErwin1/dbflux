@@ -28,10 +28,8 @@ fn unserved() -> DriverCapabilities {
         | DriverCapabilities::CHART_AUTHORING
         | DriverCapabilities::METRIC_SERIES
         | DriverCapabilities::METRIC_CATALOG
-        | DriverCapabilities::REGION_SWITCH
         | DriverCapabilities::BULK_INSERT
         | DriverCapabilities::DISABLE_FK_CHECKS
-        | DriverCapabilities::SECRET_STORE
 }
 
 /// The metadata a machine reported for a profile's driver, without what the
@@ -45,8 +43,13 @@ pub fn remote_metadata(reported: &DriverMetadata) -> DriverMetadata {
     metadata
 }
 
+/// The one value a remote profile's config carries: the region to open in
+/// instead of the machine's saved one.
+const REGION_VALUE: &str = "region";
+
 /// One machine's driver, for one profile's driver. The metadata is what the
 /// machine reported for it.
+#[derive(Clone)]
 pub struct RemoteDriver {
     transport: Arc<dyn RemoteTransport>,
     machine_name: String,
@@ -118,6 +121,10 @@ impl RemoteDriver {
             DbError::InvalidProfile("a remote profile carries no machine origin".to_string())
         })?;
         let session_id = self.open_session(&origin.profile_id, &profile.name)?;
+        let region = match &profile.config {
+            DbConfig::External { values, .. } => values.get(REGION_VALUE),
+            _ => None,
+        };
 
         let tunnel = Tunnel::new(
             self.transport.clone(),
@@ -128,12 +135,24 @@ impl RemoteDriver {
             self.prompter.clone(),
             self.audit_notices.clone(),
         );
+        // The window that switched regions lets the session before go without
+        // closing it, and the machine allows only a few at a time.
+        let tunnel = if self.metadata.supports(DriverCapabilities::REGION_SWITCH) {
+            tunnel.closing_when_dropped()
+        } else {
+            tunnel
+        };
         let opened = RpcClient::over_wire(Arc::new(tunnel))
             .map_err(DbError::from)
             .and_then(|client| {
-                let opened = client.open_session("", None, None).map_err(DbError::from)?;
+                let opened = match region {
+                    Some(region) => client.open_session_in_region(region),
+                    None => client.open_session("", None, None),
+                }
+                .map_err(DbError::from)?;
                 connection::connect(Arc::new(client), opened)
-            });
+            })
+            .map(|connection| connection.with_reopening_driver(Arc::new(self.clone())));
 
         match opened {
             Ok(connection) => Ok((session_id, connection)),
@@ -215,6 +234,25 @@ impl DbDriver for RemoteDriver {
             DbConfig::External { values, .. } => values.clone(),
             _ => FormValues::new(),
         }
+    }
+
+    /// The machine moves its own saved profile: only the region is kept here
+    /// and sent.
+    fn with_region(&self, config: &DbConfig, region: &str) -> Option<DbConfig> {
+        let region = region.trim();
+        if region.is_empty() || !self.metadata.supports(DriverCapabilities::REGION_SWITCH) {
+            return None;
+        }
+        let DbConfig::External { kind, values } = config else {
+            return None;
+        };
+        let mut values = values.clone();
+        values.insert(REGION_VALUE.to_string(), region.to_string());
+
+        Some(DbConfig::External {
+            kind: *kind,
+            values,
+        })
     }
 
     fn connect_with_secrets(

@@ -61,6 +61,8 @@ const RATE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RATE_WAITS: usize = 300;
 
 pub(crate) struct Tunnel {
+    /// Set while the session on the machine is to be closed with this tunnel.
+    close_on_drop: std::sync::atomic::AtomicBool,
     transport: Arc<dyn RemoteTransport>,
     machine: String,
     profile_name: String,
@@ -81,6 +83,7 @@ impl Tunnel {
         audit_notices: Option<Arc<dyn AuditNoticeSink>>,
     ) -> Self {
         Self {
+            close_on_drop: std::sync::atomic::AtomicBool::new(false),
             transport,
             machine,
             profile_name,
@@ -130,7 +133,16 @@ impl Tunnel {
         ))
     }
 
+    /// Closes the session on the machine when the last handle on this tunnel
+    /// goes without having closed it.
+    pub(crate) fn closing_when_dropped(mut self) -> Self {
+        *self.close_on_drop.get_mut() = true;
+        self
+    }
+
     fn close(&self) -> Result<DriverResponseBody, RpcError> {
+        self.close_on_drop
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let mut notices = Vec::new();
         let closed = self.ask(
             OperatorOp::CloseSession {
@@ -397,6 +409,28 @@ impl Tunnel {
             || page.cursor_unavailable.is_some();
 
         Ok((body, notes))
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if !*self.close_on_drop.get_mut() {
+            return;
+        }
+        let transport = self.transport.clone();
+        let session_id = std::mem::take(&mut self.session_id);
+        // Asking the machine blocks, and the last handle can go on the UI
+        // thread.
+        let spawned = std::thread::Builder::new()
+            .name("close-region-session".to_string())
+            .spawn(move || {
+                if let Err(error) = transport.request(OperatorOp::CloseSession { session_id }) {
+                    log::debug!("could not close a session a region switch left: {error}");
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("could not start the close of a session a region switch left: {error}");
+        }
     }
 }
 

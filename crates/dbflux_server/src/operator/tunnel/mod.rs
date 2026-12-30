@@ -31,11 +31,12 @@
 mod call;
 mod classify;
 mod object_store;
+mod outcome;
+mod secret_store;
 mod transfer;
 
 use std::sync::Arc;
 
-use dbflux_core::observability::types::EventOutcome;
 use dbflux_core::{
     Connection, ConnectionProfile, DbDriver, ExecutionClassification, QueryHandle,
     ReadOnlyEnforcement,
@@ -56,6 +57,9 @@ use uuid::Uuid;
 
 pub(super) use classify::is_control;
 use classify::{Rated, Refusal, ResultShape, Verdict, classify};
+#[cfg(test)]
+use outcome::records_request_row;
+pub(super) use secret_store::in_region;
 
 use super::confirmation::{ConfirmationGate, ConfirmationOutcome, statement_digest};
 use super::sessions::{OperatorSession, SessionInFlight, end_failed_hop};
@@ -66,6 +70,20 @@ use super::{
     lock_or_recover,
 };
 
+/// Feeds what is written to the hasher.
+struct Hashed<'a>(&'a mut Sha256);
+
+impl std::io::Write for Hashed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The identity of one request: the profile and every field of the request,
 /// so any change to what would run is another request. A tunnelled statement
 /// has the identity `execute_statement` gives the same statement.
@@ -73,6 +91,17 @@ fn request_digest(profile: &ConnectionProfile, body: &DriverRequestBody) -> [u8;
     match body {
         DriverRequestBody::Execute { request }
         | DriverRequestBody::ExecuteWithHandle { request } => statement_digest(profile, request),
+        // It can carry a value, so it is hashed as it is encoded and no
+        // copy of it is made.
+        other @ DriverRequestBody::SecretStore(_) => {
+            let mut hasher = Sha256::new();
+            hasher.update(profile.id.as_bytes());
+            hasher.update(b"driver_request\0");
+            if serde_json::to_writer(Hashed(&mut hasher), other).is_err() {
+                hasher.update(b"unencodable");
+            }
+            hasher.finalize().into()
+        }
         other => {
             let mut hasher = Sha256::new();
             hasher.update(profile.id.as_bytes());
@@ -133,6 +162,8 @@ struct AuditPlan {
     /// The row is written when the transfer this request begins ends; this
     /// request writes one only when it is refused or fails.
     ends_with_transfer: bool,
+    /// Set for a value read and a secret write, whose row is the desktop's.
+    store_event: Option<secret_store::StoreEvent>,
 }
 
 impl AuditPlan {
@@ -145,6 +176,7 @@ impl AuditPlan {
             environment: "n/a",
             target: None,
             ends_with_transfer: false,
+            store_event: None,
         }
     }
 
@@ -157,14 +189,9 @@ impl AuditPlan {
             environment: "allow",
             target: None,
             ends_with_transfer: false,
+            store_event: None,
         }
     }
-}
-
-/// Whether the dispatch writes the request-level audit row. A transfer that
-/// recorded its own end does not get a second row.
-fn records_request_row(audit: &AuditPlan, failed: bool, recorded: bool) -> bool {
-    audit.audited && !(audit.ends_with_transfer && (!failed || recorded))
 }
 
 /// A request's way through the cancellable stage: what it will do, or why it
@@ -283,14 +310,14 @@ impl OperatorServer {
                     audit: AuditPlan::metadata("hello"),
                 }
             }
-            Verdict::OpenSession => {
-                let ready = self
-                    .ensure_connection(session, profile)
-                    .await
-                    .map(|connection| Ready::Open {
-                        connection,
-                        session_id: session_id.to_string(),
-                    });
+            Verdict::OpenSession { region } => {
+                let ready =
+                    self.open_connection_of(session, profile, region)
+                        .await
+                        .map(|connection| Ready::Open {
+                            connection,
+                            session_id: session_id.to_string(),
+                        });
                 Planned {
                     ready,
                     audit: AuditPlan::metadata("open_session"),
@@ -328,6 +355,42 @@ impl OperatorServer {
                 }
             }
         }
+    }
+
+    /// The session's connection, in `region` when the request names one. A
+    /// session reaches one region, chosen before it connects.
+    async fn open_connection_of(
+        &self,
+        session: &OperatorSession,
+        profile: &ConnectionProfile,
+        region: Option<String>,
+    ) -> Result<Arc<dyn Connection>, ChannelError> {
+        if let Some(region) = region {
+            let refused = |reason: &str| ChannelError::new(error_code::INVALID_REQUEST, reason);
+            if !secret_store::is_region_name(&region) {
+                return Err(refused("that is not the name of a region"));
+            }
+            if let Some(saved) = profile.config.region()
+                && secret_store::partition_of(saved) != secret_store::partition_of(&region)
+            {
+                return Err(refused(
+                    "that region is in another partition than the profile's own",
+                ));
+            }
+            let driver = self.state.driver_registry.get(&profile.driver_id());
+            if in_region(driver.map(AsRef::as_ref), profile, &region).is_none() {
+                return Err(refused(
+                    "the driver of this profile does not switch regions",
+                ));
+            }
+            let slot = session.connection.lock().await;
+            if slot.is_some() || session.region.set(region).is_err() {
+                return Err(refused(
+                    "this session already reaches a region; open another one",
+                ));
+            }
+        }
+        self.ensure_connection(session, profile).await
     }
 
     /// The driver that answers a tunnelled hello, and the protocol version to
@@ -440,7 +503,16 @@ impl OperatorServer {
             classification: rated.class,
             environment,
         };
-        let target = rated.target.clone();
+        let (target, store_event) = match &body {
+            DriverRequestBody::SecretStore(request) => (
+                Some(secret_store::target(
+                    request,
+                    session.region.get().map(String::as_str),
+                )),
+                secret_store::event_of(request),
+            ),
+            _ => (rated.target.clone(), None),
+        };
         let ends_with_transfer = matches!(
             &body,
             DriverRequestBody::ObjectStore(
@@ -455,6 +527,7 @@ impl OperatorServer {
             classification: format!("{:?}", rating.classification),
             environment: rating.environment_text(),
             ends_with_transfer,
+            store_event: None,
         };
 
         // Raw text that reads like a change meets the rules of a change
@@ -476,7 +549,8 @@ impl OperatorServer {
         let gated = self
             .gate_request(session, profile, &mut rating, gate, &subject)
             .await;
-        let audit = audit_for(&rating);
+        let mut audit = audit_for(&rating);
+        audit.store_event = store_event;
         // Only a statement takes it, and asking costs reads of the store.
         let statement_read_only = if matches!(rated.shape, ResultShape::Statement { .. }) {
             self.read_enforcement(profile, rating.classification).await
@@ -539,6 +613,8 @@ impl OperatorServer {
             confirmation,
         } = prepared;
         let Planned { ready, mut audit } = planned;
+        // Once the connection call starts the store may have changed data.
+        let reached_store = audit.store_event.is_some() && ready.is_ok();
         let mut transfer_notice = None;
         let mut transfer_recorded = false;
         let outcome = match ready {
@@ -560,6 +636,9 @@ impl OperatorServer {
             Err(failure) => Err(failure),
         };
         transfer::name_deleted_count(audit.target.as_mut(), &outcome);
+        if let (Some(event), Ok(answer)) = (audit.store_event.as_mut(), &outcome) {
+            event.note_answer(&answer.body);
+        }
 
         // A request that failed because its tunnel died says so. One that only
         // waits to be confirmed keeps its challenge, and the dead tunnel goes
@@ -567,48 +646,33 @@ impl OperatorServer {
         let failed = !matches!(
             &outcome,
             Ok(Answer { body, .. }) if !matches!(body, DriverResponseBody::Error(_))
+                && secret_store::failure_of(body).is_none()
         );
         let outcome = match (failed.then(|| end_failed_hop(&session)).flatten(), outcome) {
             (Some(_), Err(challenge)) if challenge.confirmation.is_some() => Err(challenge),
             (Some(failure), _) => Err(failure),
             (None, outcome) => outcome,
         };
-
-        let (failure_code, failure_message) = match &outcome {
-            Ok(Answer {
-                body: DriverResponseBody::Error(error),
-                ..
-            }) => (
-                Some(error_code::EXECUTION_FAILED),
-                Some(error.message.clone()),
-            ),
-            Ok(_) => (None, None),
-            Err(failure) => (Some(failure.code), Some(failure.message.clone())),
-        };
-        let records_here = records_request_row(&audit, failure_code.is_some(), transfer_recorded);
-        let audit_unavailable = if records_here {
-            self.record_statement(
+        let changes = audit
+            .store_event
+            .as_ref()
+            .is_some_and(secret_store::StoreEvent::changes);
+        let audit_unavailable = self
+            .record_outcome(
                 identity.uid,
                 &profile,
-                audit::StatementOutcome {
-                    classification: &audit.classification,
-                    environment: audit.environment,
-                    confirmation: confirmation.label(),
-                    outcome: if failure_code.is_none() {
-                        EventOutcome::Success
-                    } else {
-                        EventOutcome::Failure
-                    },
-                    error_code: failure_code,
-                    error_message: failure_message.as_deref(),
-                    driver_request: (!audit.statement).then_some(audit.kind),
-                    target: audit.target.as_ref(),
+                &audit,
+                confirmation,
+                &outcome::Finish {
+                    outcome: &outcome,
+                    reached_store,
+                    changes,
+                    transfer_notice,
+                    transfer_recorded,
                 },
             )
-            .await
-        } else {
-            transfer_notice
-        };
+            .await;
+        let outcome = secret_store::unknown_outcome(outcome, reached_store, changes);
 
         let response = match outcome {
             Ok(Answer { body, page }) => OperatorResponse {

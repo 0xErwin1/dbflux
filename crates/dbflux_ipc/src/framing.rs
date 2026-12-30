@@ -1,11 +1,13 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
 
 const MAX_MSG_SIZE: u32 = 16 * 1024 * 1024;
 
 pub fn send_msg<W: Write, T: Serialize>(mut writer: W, msg: &T) -> io::Result<()> {
-    let bytes = postcard::to_allocvec(msg).map_err(io::Error::other)?;
+    // A frame can carry a secret value or a login, so it is wiped when done.
+    let bytes = Zeroizing::new(postcard::to_allocvec(msg).map_err(io::Error::other)?);
     let len = bytes.len() as u32;
 
     if len > MAX_MSG_SIZE {
@@ -27,7 +29,7 @@ pub fn recv_msg<R: Read, T: DeserializeOwned>(mut reader: R) -> io::Result<T> {
         return Err(io::Error::other("message too large"));
     }
 
-    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let mut buf = Zeroizing::new(Vec::with_capacity(len.min(64 * 1024)));
     reader.take(len as u64).read_to_end(&mut buf)?;
     if buf.len() != len {
         return Err(io::Error::new(

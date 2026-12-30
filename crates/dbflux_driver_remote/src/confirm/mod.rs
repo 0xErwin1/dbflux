@@ -158,6 +158,8 @@ fn describe_operation(body: &DriverRequestBody) -> String {
     let text = match body {
         DriverRequestBody::Execute { request }
         | DriverRequestBody::ExecuteWithHandle { request } => request.sql.clone(),
+        // Named from its names alone: the request can hold a value.
+        DriverRequestBody::SecretStore(request) => request.summary(),
         other => describe_request(other),
     };
 

@@ -9,6 +9,7 @@
 //! never renders it.
 
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
+use serde::{Deserialize, Serialize};
 
 use crate::DbError;
 
@@ -27,7 +28,7 @@ pub fn require_name(name: &str) -> Result<(), DbError> {
 }
 
 /// A request to make an earlier version of a secret the current one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRollbackRequest {
     /// Full name of the secret, including any path.
     pub name: String,
@@ -61,7 +62,7 @@ impl SecretRollbackRequest {
 
 /// What a roll back moved: no value is rewritten, only which version holds
 /// the current stage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRollback {
     /// The version that is current after the roll back.
     pub current_version: String,
@@ -88,7 +89,7 @@ pub const DEFAULT_RECOVERY_WINDOW_DAYS: u32 = 30;
 /// recovery window (`SecretStoreCapabilities::SOFT_DELETE`) takes only
 /// `Scheduled`, and no store is ever asked to delete without recovery when
 /// it has a window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretDeleteRequest {
     /// Schedule the deletion with a recovery window, during which the secret
     /// can be restored.
@@ -172,7 +173,7 @@ impl SecretDeleteRequest {
 }
 
 /// What a deletion did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretDeletion {
     /// When a scheduled deletion takes effect. `None` for a deletion that
     /// took effect at once.
@@ -186,7 +187,7 @@ pub struct SecretDeletion {
 /// because a store keeps the ones already configured. Disabling carries no
 /// settings, so a request cannot both turn rotation off and describe how it
 /// runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRotationUpdate {
     /// Full name of the secret, including any path.
     pub name: String,
@@ -275,7 +276,7 @@ impl SecretRotationUpdate {
 }
 
 /// What a rotation edit did beyond changing the settings.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRotationChange {
     /// A version that still holds the pending stage after rotation was
     /// turned off: the cancelled rotation never finished, and the store
@@ -287,7 +288,7 @@ pub struct SecretRotationChange {
 }
 
 /// What starting a rotation reports.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretRotationStart {
     /// The version the rotation creates, when the store reports it.
     pub version: Option<String>,
@@ -439,7 +440,7 @@ pub const MAX_TAGS: usize = 50;
 
 /// A change to the tags of a secret: tags to add or overwrite, and keys to
 /// remove. Tags not named are left as they are.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretTagsUpdate {
     /// Full name of the secret, including any path.
     pub name: String,
@@ -616,7 +617,7 @@ fn is_tag_character(character: char) -> bool {
 /// A new description for a secret. An empty description clears it on a store
 /// that can clear one; a store that cannot refuses the update. The
 /// `DESCRIPTION` capability does not say which kind a store is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretDescriptionUpdate {
     /// Full name of the secret, including any path.
     pub name: String,
@@ -639,7 +640,7 @@ impl SecretDescriptionUpdate {
 }
 
 /// What a description change did to the secret's versions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretDescriptionChange {
     /// The version the change created, for a store that can change a
     /// description only by writing the value again, and `None` for one that
@@ -766,7 +767,7 @@ impl SecretCreateRequest {
 }
 
 /// What creating a secret reports.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretCreated {
     /// The version the creation made, when the store reports it.
     pub version: Option<String>,

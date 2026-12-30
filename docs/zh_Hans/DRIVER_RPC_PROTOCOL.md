@@ -86,7 +86,7 @@ Socket 名称是可预测的，并且在 Linux 上没有文件权限，因此其
 
 DBFlux 先建立连接并发送 `Hello`。
 
-当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。v1.12 是追加式的：它为对象内容向这两个枚举追加变体（见下文的**对象内容**）。
+当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。v1.12 是追加式的：它为对象内容向这两个枚举追加变体（见下文的**对象内容**）。v1.13 是追加式的：它为机密存储追加了一个请求变体和一个响应变体（见下文的**机密存储**）。
 
 客户端请求：
 
@@ -301,6 +301,38 @@ v1.12 分块读写对象，变体追加在 `ObjectStore` 内部枚举的末尾�
 
 对于协商了更旧次版本号的会话，宿主以 `VersionMismatch`（`object content requests require driver RPC protocol 1.12 or newer`）拒绝这些请求。在这样的会话中，`IpcConnection` 对内容操作返回 `NotSupported`，且不发送任何帧。`IpcConnection` 在会话打开时发送一次 `RangeReads`，本地文件由它自己读写：不会发送任何路径。
 
+### 机密存储（v1.13+）
+
+`DriverRequestBody::SecretStore` 与 `DriverResponseBody::SecretStore` 承载 `SecretStoreSource` 的调用。二者都是各自枚举的最后一个变体，新的调用追加在内部枚举的末尾。
+
+| 请求 | 响应 |
+| --- | --- |
+| `OpenInRegion { region }` | `SessionOpened` |
+| `Stores` | `Stores { stores, region }` |
+| `Regions` | `Regions { regions }` |
+| `List { store_id, request }` | `Page { page }` |
+| `Describe { store_id, name }` | `Details { details }` |
+| `Versions { store_id, name }` | `Versions { versions }` |
+| `GetValue { store_id, name, version }` | `Value { version, payload }` |
+| `PutValue { store_id, name, payload, stage }` | `Written { version }` |
+| `Create { store_id, request }` | `Created { created }` |
+| `RollBack { store_id, request }` | `RolledBack { rollback }` |
+| `Delete { store_id, request }` | `Deleted { deletion }` |
+| `Restore { store_id, name }`, `UpdateTags { store_id, update }` | `Done` |
+| `RotateNow { store_id, name }` | `RotationStarted { start }` |
+| `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
+| `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
+
+失败的请求以 `Failed { failure, refused }` 应答：`failure` 包含错误的种类、消息以及能否重试，`refused` 表示在调用存储之前已有规则拒绝了该请求。
+
+**值。** 值只在 `GetValue` 的应答以及 `PutValue` 和 `Create` 中传输，形式为 `Text` 或 `Binary`（驱动套接字上为原始字节，消息为 JSON 时为 base64）。两端都用 `Debug` 中隐藏、释放时擦除的类型保存它。一个请求或应答最多携带 1 MiB 的值。错误中会清除请求提交过的内容。
+
+**上限。** 一次列表最多包含 10,000 个条目和子路径，版本列表最多 10,000 个版本，区域列表最多 1,000 个；超出时直接失败，而不是截断。
+
+**区域。** 当服务器保存着配置时，其客户端发送 `OpenInRegion` 以代替 `OpenSession`。服务器把已保存的配置移到该区域，其余保持不变；区域必须是区域名称（小写字母、数字和连字符，最多 32 个字符）。外部驱动宿主不处理该请求。
+
+对于协商了更旧次版本号的会话，宿主以 `VersionMismatch`（`secret store requests require driver RPC protocol 1.13 or newer`）拒绝这些请求。在这样的会话中，`IpcConnection` 会清除 `SECRET_STORE` 和 `REGION_SWITCH`，且不发送任何内容。`IpcConnection` 在会话打开时发送一次 `Stores`。
+
 ## 认证提供程序 RPC 契约
 
 当前启用的认证提供程序 RPC API 族为 `auth_provider_rpc`，版本 `1.3`。
@@ -408,6 +440,7 @@ DbConfig::External {
 | `ListDatabases` → `Databases` | 数据库列表 |
 | `RootSections` → `RootSections`、`RootSectionItems` → `RootSectionPage`、`ExecuteRootSectionAction` → `RootSectionActionDone`（v1.9+） | 侧边栏根分区 |
 | `ObjectStore` → `ObjectStore` (v1.11+) | 对象存储 |
+| `SecretStore` → `SecretStore` (v1.13+) | 机密存储 |
 
 该协议还支持浏览、CRUD、键值与代码生成类操作。完整的枚举集合参见 `crates/dbflux_ipc/src/driver_protocol.rs`。
 
