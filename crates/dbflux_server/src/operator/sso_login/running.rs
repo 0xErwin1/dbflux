@@ -18,7 +18,8 @@ use super::super::dispatch::ConnectionRefs;
 use super::super::tasks::StatementAdmission;
 use super::super::{
     Answered, ChannelError, ClientFeatures, ConnectionIdentity, MAX_OUTSTANDING_STATEMENTS,
-    OperatorServer, SharedWriter, audit, lock_or_recover, random_token, send, send_answered,
+    OperatorServer, SharedWriter, audit, lock_or_recover, random_token, send,
+    send_answered_releasing_admission, send_releasing_admission,
 };
 
 /// How long the CLI has to print the verification URL.
@@ -356,14 +357,12 @@ impl OperatorServer {
         let task = tokio::spawn(async move {
             let Waiting { login, delivers } = waiting;
             let prompt = prompt_of(&login).await;
-            // The admission bounds the wait for the URL, not the person's, and
-            // is released before any reply is written so a switch right after
-            // the reply is not refused as busy.
-            drop(admission);
+            // The admission bounds the wait for the URL and pending replies,
+            // and is released once the writer is held, before any reply bytes.
             let response = match prompt {
                 Ok(None) => {
                     let reply = OperatorReply::SsoLoginSignedIn;
-                    send_ended(&writer, OperatorResponse { id, reply }, &login).await;
+                    send_ended(&writer, OperatorResponse { id, reply }, &login, admission).await;
                     return;
                 }
                 Ok(Some(prompt)) => OperatorResponse {
@@ -380,11 +379,11 @@ impl OperatorServer {
                 },
                 Err(failure) => {
                     let refusal = OperatorResponse::error(id, failure.code, failure.message);
-                    send_ended(&writer, refusal, &login).await;
+                    send_ended(&writer, refusal, &login, admission).await;
                     return;
                 }
             };
-            if !send(&writer, response).await || !delivers {
+            if !send_releasing_admission(&writer, response, admission).await || !delivers {
                 return;
             }
             // Queued after the reply is written, so the result never arrives
@@ -450,13 +449,18 @@ fn refused_start(error: dbflux_aws::SsoLoginError) -> ChannelError {
 
 /// The reply to a start that ended with the login, with the notice that its
 /// result has no audit row.
-async fn send_ended(writer: &SharedWriter, response: OperatorResponse, login: &Login) {
+async fn send_ended(
+    writer: &SharedWriter,
+    response: OperatorResponse,
+    login: &Login,
+    admission: StatementAdmission,
+) {
     let audit_unavailable = login.unaudited.get().cloned();
     let answered = Answered {
         response,
         audit_unavailable,
     };
-    send_answered(writer, answered).await;
+    send_answered_releasing_admission(writer, answered, admission).await;
 }
 
 async fn prompt_of(login: &Login) -> StartAnswer {

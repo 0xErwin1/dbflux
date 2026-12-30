@@ -303,9 +303,34 @@ impl From<OperatorResponse> for Answered {
     }
 }
 
-/// [`send`] for a response that may carry the audit notice.
-async fn send_answered(writer: &SharedWriter, answered: Answered) -> bool {
+/// [`send`] for an admitted task: keeps the admission until the writer lock
+/// is held, so waiting replies stay bounded, then releases it before writing
+/// so a switch right after the reply is not refused as busy.
+async fn send_releasing_admission(
+    writer: &SharedWriter,
+    response: OperatorResponse,
+    admission: tasks::StatementAdmission,
+) -> bool {
     let mut guard = writer.lock().await;
+    drop(admission);
+    match transport::write_frame(&mut *guard, &response).await {
+        Ok(()) => true,
+        Err(error) => {
+            log::info!("the operator connection no longer takes responses: {error}");
+            false
+        }
+    }
+}
+
+/// [`send_answered`] for an admitted task, releasing its admission only once
+/// the writer lock is held.
+async fn send_answered_releasing_admission(
+    writer: &SharedWriter,
+    answered: Answered,
+    admission: tasks::StatementAdmission,
+) -> bool {
+    let mut guard = writer.lock().await;
+    drop(admission);
     match transport::write_noticed_frame(
         &mut *guard,
         &answered.response,

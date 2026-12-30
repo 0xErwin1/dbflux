@@ -123,7 +123,8 @@ fn the_refusal_audit_records_at_most_its_rows_per_window_and_aggregates_the_rest
         RefusalRecord::RowAndSuppressed(closed) => closed,
         other => panic!("the window must report what it suppressed, got {other:?}"),
     };
-    assert_eq!(closed.suppressed, 4);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].suppressed, 4);
     assert_eq!(
         audit.decide(7, REASON, opened + window + Duration::from_secs(2)),
         RefusalRecord::Row
@@ -143,6 +144,92 @@ fn each_uid_has_its_own_refusal_window() {
         RefusalRecord::Row,
         "one agent's reconnect loop must not silence another agent's refusal"
     );
+}
+
+#[test]
+fn suppressed_refusals_keep_each_link_client_distinguishable() {
+    let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
+    let opened = Instant::now();
+    let reason = super::request_rate::RATE_LIMITED;
+
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("claude"), opened),
+        RefusalRecord::Row
+    );
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("claude"), opened),
+        RefusalRecord::Suppressed
+    );
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("other"), opened),
+        RefusalRecord::Suppressed,
+        "the row allowance stays shared per uid and reason"
+    );
+
+    let closed =
+        match audit.decide_scoped(7, reason, Some("claude"), opened + Duration::from_secs(61)) {
+            RefusalRecord::RowAndSuppressed(closed) => closed,
+            other => panic!("the window must report its clients, got {other:?}"),
+        };
+    assert_eq!(closed.len(), 2, "one aggregate per link client: {closed:?}");
+    assert!(closed.iter().any(|window| {
+        window.operator_link.as_deref() == Some("claude") && window.suppressed == 1
+    }));
+    assert!(closed.iter().any(|window| {
+        window.operator_link.as_deref() == Some("other") && window.suppressed == 1
+    }));
+}
+
+#[tokio::test]
+async fn a_suppressed_link_rate_refusal_keeps_its_operator_link_identity() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_link_suppressed.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    let now = SystemTime::now();
+    let closed = RefusalWindowClosed {
+        suppressed: 3,
+        opened_at: now,
+        closed_at: now,
+        operator_link: Some("claude".to_string()),
+    };
+
+    daemon
+        .record_suppressed(
+            4242,
+            std::path::Path::new(""),
+            &closed,
+            super::request_rate::RATE_LIMITED,
+        )
+        .await;
+
+    let rows = daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(
+        row.actor_id,
+        dbflux_mcp::server::request_context::operator_link_actor(4242, "claude")
+    );
+    assert_eq!(row.object_id.as_deref(), Some("claude"), "{row:?}");
+    assert!(
+        row.summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("Suppressed 3")),
+        "{row:?}"
+    );
+    let details = row.details_json.as_deref().expect("details");
+    assert!(details.contains("\"client\":\"claude\""), "{details}");
+    assert!(details.contains("\"via\":\"operator_link\""), "{details}");
 }
 
 #[test]
@@ -285,8 +372,9 @@ fn a_flushed_refusal_window_does_not_count_its_refusals_twice() {
         RefusalRecord::RowAndSuppressed(closed) => closed,
         other => panic!("the next window reports what it suppressed, got {other:?}"),
     };
+    assert_eq!(closed.len(), 1);
     assert_eq!(
-        closed.suppressed, 2,
+        closed[0].suppressed, 2,
         "the window counts only the refusals after the flush"
     );
 }
@@ -298,6 +386,7 @@ fn the_aggregated_row_names_the_window_it_covers() {
         suppressed: 9,
         opened_at: opened,
         closed_at: opened + Duration::from_secs(60),
+        operator_link: None,
     };
 
     let summary =

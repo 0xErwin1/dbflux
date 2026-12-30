@@ -91,8 +91,10 @@ impl DaemonServer {
                 .await;
             }
             RefusalRecord::RowAndSuppressed(closed) => {
-                self.record_suppressed(peer_uid, socket_path, &closed, "peer_not_authorized")
-                    .await;
+                for window in &closed {
+                    self.record_suppressed(peer_uid, socket_path, window, "peer_not_authorized")
+                        .await;
+                }
                 self.record_peer_event(
                     peer_uid,
                     socket_path,
@@ -113,12 +115,16 @@ impl DaemonServer {
     /// bounded number of rows and an aggregate.
     pub(super) async fn record_rate_refusal(&self, scope: &PeerScope) {
         let (uid, path) = (scope.uid, scope.socket_path.as_path());
-        match self.refusal_record(uid, RATE_LIMITED) {
+        let decision =
+            self.refusal_record_scoped(uid, RATE_LIMITED, scope.operator_link.as_deref());
+        match decision {
             RefusalRecord::Suppressed => {}
             RefusalRecord::Row => self.record_rate_row(scope, path).await,
             RefusalRecord::RowAndSuppressed(closed) => {
-                self.record_suppressed(uid, path, &closed, RATE_LIMITED)
-                    .await;
+                for window in &closed {
+                    self.record_suppressed(uid, path, window, RATE_LIMITED)
+                        .await;
+                }
                 self.record_rate_row(scope, path).await;
             }
         }
@@ -147,6 +153,63 @@ impl DaemonServer {
     }
 
     async fn record_linked_rate_row(&self, operator_uid: u32, client: &str) {
+        let summary = format!(
+            "Refused a request from operator uid {operator_uid} on the operator link for client \
+             '{client}': it is over the rate of {} requests per second (burst {})",
+            self.request_rates.refill_per_second(),
+            self.request_rates.burst()
+        );
+        self.record_linked_rate_event(
+            operator_uid,
+            client,
+            summary,
+            serde_json::json!({
+                "reason": RATE_LIMITED,
+                "operator_uid": operator_uid,
+                "client": client,
+                "via": "operator_link",
+                "origin": "operator_link",
+            }),
+        )
+        .await;
+    }
+
+    async fn record_linked_rate_suppressed(
+        &self,
+        operator_uid: u32,
+        client: &str,
+        closed: &RefusalWindowClosed,
+    ) {
+        let summary = format!(
+            "Suppressed {} further over-rate requests from operator uid {operator_uid} on the operator \
+             link for client '{client}' between {} and {}",
+            closed.suppressed,
+            window_timestamp(closed.opened_at),
+            window_timestamp(closed.closed_at)
+        );
+        self.record_linked_rate_event(
+            operator_uid,
+            client,
+            summary,
+            serde_json::json!({
+                "reason": RATE_LIMITED,
+                "operator_uid": operator_uid,
+                "client": client,
+                "via": "operator_link",
+                "origin": "operator_link",
+                "suppressed": closed.suppressed,
+            }),
+        )
+        .await;
+    }
+
+    async fn record_linked_rate_event(
+        &self,
+        operator_uid: u32,
+        client: &str,
+        summary: String,
+        details: serde_json::Value,
+    ) {
         let actor = dbflux_mcp::server::request_context::operator_link_actor(operator_uid, client);
         let event = EventRecord::new(
             chrono::Utc::now().timestamp_millis(),
@@ -158,22 +221,8 @@ impl DaemonServer {
         .with_origin(EventOrigin::local())
         .with_actor_id(actor)
         .with_object_ref("operator_link", client.to_string())
-        .with_summary(format!(
-            "Refused a request from operator uid {operator_uid} on the operator link for client \
-             '{client}': it is over the rate of {} requests per second (burst {})",
-            self.request_rates.refill_per_second(),
-            self.request_rates.burst()
-        ))
-        .with_details_json(
-            serde_json::json!({
-                "reason": RATE_LIMITED,
-                "operator_uid": operator_uid,
-                "client": client,
-                "via": "operator_link",
-                "origin": "operator_link",
-            })
-            .to_string(),
-        )
+        .with_summary(summary)
+        .with_details_json(details.to_string())
         .with_error(
             RATE_LIMITED,
             "the request was refused; the connection stays open",
@@ -233,8 +282,10 @@ impl DaemonServer {
                     .await;
             }
             RefusalRecord::RowAndSuppressed(closed) => {
-                self.record_suppressed(peer_uid, socket_path, &closed, reason)
-                    .await;
+                for window in &closed {
+                    self.record_suppressed(peer_uid, socket_path, window, reason)
+                        .await;
+                }
                 self.record_peer_event(peer_uid, socket_path, reason, summary, details_reason)
                     .await;
             }
@@ -292,11 +343,20 @@ impl DaemonServer {
 
     /// What the refusal allowance says about writing one more row for `uid`.
     pub(super) fn refusal_record(&self, peer_uid: u32, reason: &'static str) -> RefusalRecord {
+        self.refusal_record_scoped(peer_uid, reason, None)
+    }
+
+    pub(super) fn refusal_record_scoped(
+        &self,
+        peer_uid: u32,
+        reason: &'static str,
+        operator_link: Option<&str>,
+    ) -> RefusalRecord {
         let mut refusals = match self.refusals.lock() {
             Ok(refusals) => refusals,
             Err(poisoned) => poisoned.into_inner(),
         };
-        refusals.decide(peer_uid, reason, std::time::Instant::now())
+        refusals.decide_scoped(peer_uid, reason, operator_link, std::time::Instant::now())
     }
 
     /// Records one row for the refusals an earlier window suppressed.
@@ -307,6 +367,13 @@ impl DaemonServer {
         closed: &RefusalWindowClosed,
         reason: &'static str,
     ) {
+        if reason == RATE_LIMITED
+            && let Some(client) = closed.operator_link.as_deref()
+        {
+            self.record_linked_rate_suppressed(peer_uid, client, closed)
+                .await;
+            return;
+        }
         self.record_peer_event(
             peer_uid,
             socket_path,

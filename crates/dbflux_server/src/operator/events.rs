@@ -394,7 +394,7 @@ impl EventWriterGuard {
     }
 
     pub(super) async fn finish(&mut self) {
-        let Some(handle) = self.handle.take() else {
+        let Some(handle) = self.handle.as_mut() else {
             return;
         };
         if let Err(error) = handle.await
@@ -402,6 +402,7 @@ impl EventWriterGuard {
         {
             log::warn!("the operator event writer did not end cleanly: {error}");
         }
+        self.handle.take();
     }
 }
 

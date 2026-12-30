@@ -177,16 +177,29 @@ impl StatementTasks {
     /// reply it is still writing lands whole and no task holds the writer when
     /// the connection becomes an MCP stream.
     pub(super) async fn wait_all(&self) {
-        let handles: Vec<JoinHandle<()>> = {
+        let mut handles: Vec<AbortOnDrop> = {
             let mut handles = lock_or_recover(&self.handles);
             std::mem::take(&mut *handles)
-        };
-        for handle in handles {
-            if let Err(error) = handle.await
+        }
+        .into_iter()
+        .map(AbortOnDrop)
+        .collect();
+        for handle in &mut handles {
+            if let Err(error) = (&mut handle.0).await
                 && !error.is_cancelled()
             {
                 log::warn!("an operator task did not end cleanly: {error}");
             }
         }
+    }
+}
+
+/// Keeps a task owned until its join finishes, aborting it if the waiting
+/// caller is cancelled or dropped first.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }

@@ -526,28 +526,7 @@ impl DaemonServer {
     /// daemon alive (C3, C11).
     pub async fn shutdown_clients(&self, timeout: Duration) -> Vec<String> {
         let deadline = std::time::Instant::now() + timeout;
-        let pending = {
-            let mut teardowns = match self.linked_teardowns.lock() {
-                Ok(teardowns) => teardowns,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::take(&mut *teardowns)
-        };
-        let mut errors = Vec::new();
-        for (index, handle) in pending.into_iter().enumerate() {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            match tokio::time::timeout(remaining, handle).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => errors.push(format!("operator link {index}: {error}")),
-                Ok(Err(error)) => {
-                    errors.push(format!("operator link {index} teardown failed: {error}"));
-                }
-                Err(_) => errors.push(format!(
-                    "operator link {index} teardown did not finish within {}ms",
-                    timeout.as_millis()
-                )),
-            }
-        }
+        let mut errors = self.stop_linked_teardowns(deadline).await;
         let remaining = deadline
             .saturating_duration_since(std::time::Instant::now())
             .max(Duration::from_millis(1));
@@ -803,7 +782,7 @@ impl DaemonServer {
             RefusalRecord::Row => String::new(),
             RefusalRecord::RowAndSuppressed(closed) => format!(
                 " ({} more such connections were closed since the last line)",
-                closed.suppressed
+                closed.iter().map(|window| window.suppressed).sum::<usize>()
             ),
         };
         let silent_seconds = FIRST_BYTE_WAIT.as_secs();

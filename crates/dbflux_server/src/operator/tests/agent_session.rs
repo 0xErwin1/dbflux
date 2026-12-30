@@ -1002,9 +1002,11 @@ async fn two_silent_links_each_meet_their_own_idle_limit() {
         assert!(closed.is_none(), "the silent link is closed: {closed:?}");
     }
 
-    // Both links gave their slots back: two more switches are served.
-    for _ in 0..2 {
-        let mut another = harness.peer(AGENT_CAPABILITIES).await;
+    // Both links gave their slots back: two more switches are served while
+    // both replacement links stay open, so neither can borrow the other's slot.
+    let mut first_again = harness.peer(AGENT_CAPABILITIES).await;
+    let mut second_again = harness.peer(AGENT_CAPABILITIES).await;
+    for another in [&mut first_again, &mut second_again] {
         let answer = another
             .call(json!({"op": "agent_session", "client": CLIENT}))
             .await;

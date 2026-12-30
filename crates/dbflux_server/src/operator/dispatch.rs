@@ -22,7 +22,8 @@ use super::tasks::StatementTasks;
 use super::transport::FrameReader;
 use super::{
     Answered, ChannelError, ClientFeatures, ConnectionEnding, ConnectionIdentity,
-    MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter, lock_or_recover, send, send_answered,
+    MAX_OUTSTANDING_STATEMENTS, OperatorServer, SharedWriter, lock_or_recover, send,
+    send_answered_releasing_admission,
 };
 
 /// What one connection's statements need from it: where replies go, which
@@ -481,15 +482,14 @@ impl OperatorServer {
         let writer = Arc::clone(writer);
         let dispatch_ended = Arc::clone(dispatch_ended);
         let task = tokio::spawn(async move {
-            let admission = admission;
             // Only the driver call and its audit row outlive this wrapper;
             // everything before the hand-off stops with the connection. The
             // connection's end sends the driver's own cancel first.
             let answered = work(server).await;
-            // Release the admission before writing the reply: a peer that
-            // reads the reply and immediately switches is not refused as busy.
-            drop(admission);
-            if !send_answered(&writer, answered).await {
+            // The admission stays held while this task waits for the writer,
+            // keeping pending replies bounded, and is released right before
+            // writing so a switch after the reply is not refused as busy.
+            if !send_answered_releasing_admission(&writer, answered, admission).await {
                 // The reply could not be written; a later request must not
                 // run on a connection whose replies are already unreliable.
                 dispatch_ended.store(true, Ordering::Relaxed);
