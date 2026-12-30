@@ -105,11 +105,19 @@
   const tools = [searchDocs, readDocsPage, openDocsPage];
 
   if (typeof modelContext.registerTool === 'function') {
-    // registerTool throws on a name that is already registered, so drop the old ones first.
+    // registerTool fails on a name that is already registered, so drop the old ones first.
     window.__dbfluxWebMcp?.abort();
-    window.__dbfluxWebMcp = new AbortController();
-    const { signal } = window.__dbfluxWebMcp;
-    for (const tool of tools) modelContext.registerTool(tool, { signal });
+    const controller = new AbortController();
+    window.__dbfluxWebMcp = controller;
+    // registerTool returns a promise. A rejection after our own abort is expected (the script
+    // ran again); on any other failure, undo this run's registrations instead of leaving a partial set.
+    new Promise((resolve) => {
+      resolve(Promise.all(tools.map((tool) => modelContext.registerTool(tool, { signal: controller.signal }))));
+    }).catch((error) => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      console.warn('WebMCP: could not register the docs tools', error);
+    });
   } else if (typeof modelContext.provideContext === 'function') {
     modelContext.provideContext({ tools });
   }
