@@ -1,11 +1,19 @@
 //! Repository for connection profile access params in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_access_params",
+    owned_by: "profile_id = ?1",
+    key: &["param_key"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileAccessParamsRepository {
     conn: OwnedConnection,
@@ -104,21 +112,24 @@ impl ConnectionProfileAccessParamsRepository {
         Ok(())
     }
 
-    pub fn upsert_batch(
+    /// Stores `values` as the access parameters of the profile, writing only what differs.
+    pub fn replace_for_profile(
         &self,
         profile_id: &str,
-        params_map: &HashMap<String, String>,
+        values: &HashMap<String, String>,
     ) -> Result<(), StorageError> {
-        for (key, value) in params_map {
-            let dto = ConnectionProfileAccessParamDto {
-                id: uuid::Uuid::new_v4().to_string(),
-                profile_id: profile_id.to_string(),
-                param_key: key.clone(),
-                param_value: value.clone(),
-            };
-            self.insert(&dto)?;
-        }
-        Ok(())
+        let rows: Vec<Row> = values
+            .iter()
+            .map(|(key, value)| {
+                vec![
+                    ("id", Value::from(uuid::Uuid::new_v4().to_string())),
+                    ("profile_id", Value::from(profile_id.to_string())),
+                    ("param_key", Value::from(key.clone())),
+                    ("param_value", Value::from(value.clone())),
+                ]
+            })
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows).map(|_| ())
     }
 }
 

@@ -12,8 +12,6 @@ use dbflux_core::{
 };
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::repositories::connection_driver_configs::ConnectionDriverConfigDto;
-use dbflux_storage::repositories::connection_profile_governance_binding_policies::ConnectionProfileGovernanceBindingPolicyDto;
-use dbflux_storage::repositories::connection_profile_governance_binding_roles::ConnectionProfileGovernanceBindingRoleDto;
 use dbflux_storage::repositories::connection_profile_governance_bindings::ConnectionProfileGovernanceBindingDto;
 use dbflux_storage::repositories::connection_profile_hook_bindings::ConnectionProfileHookBindingDto;
 use dbflux_storage::repositories::connection_profile_hooks::ConnectionProfileHookDto;
@@ -494,10 +492,6 @@ fn save_profile_to(
     repo.in_transaction(|| write_profile_rows(repo, profile))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "legacy; split into helpers before extending"
-)]
 fn write_profile_rows(
     repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
     profile: &ConnectionProfile,
@@ -534,112 +528,102 @@ fn write_profile_rows(
             .map(|rule| rule.as_str().to_string()),
     };
 
+    let existed = repo.exists(&dto.id)?;
     repo.upsert(&dto)?;
 
-    let profile_id = &profile.id.to_string();
+    repo.dating(&dto.id, existed, || {
+        write_profile_children(repo, &dto.id, profile)
+    })
+}
 
+fn write_profile_children(
+    repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
+    profile_id: &str,
+    profile: &ConnectionProfile,
+) -> Result<(), dbflux_storage::error::StorageError> {
     // DbConfig → connection_driver_configs (native columns)
-    let driver_configs_repo = repo.driver_configs();
-    driver_configs_repo.delete_for_profile(profile_id)?;
     let driver_dto =
         ConnectionDriverConfigDto::from_db_config(profile_id.to_string(), &profile.config);
-    driver_configs_repo.upsert(&driver_dto)?;
+    repo.driver_configs().upsert(&driver_dto)?;
 
-    // settings_overrides → connection_profile_settings with "overrides." prefix
-    let settings_repo = repo.settings();
-    settings_repo.delete_by_key_prefix(profile_id, "overrides.")?;
-    if let Some(ref ov) = profile.settings_overrides {
-        save_global_overrides(&settings_repo, profile_id, ov)?;
-    }
+    let mut settings = profile
+        .settings_overrides
+        .as_ref()
+        .map(|overrides| override_settings(profile_id, overrides))
+        .unwrap_or_default();
+    settings.extend(profile.connection_settings.iter().flatten().map(|(k, v)| {
+        ConnectionProfileSettingDto::new(
+            profile_id.to_string(),
+            format!("conn.{k}"),
+            Some(v.clone()),
+        )
+    }));
+    repo.settings()
+        .replace_saved_with_profile(profile_id, &settings)?;
 
-    // connection_settings → connection_profile_settings with "conn." prefix
-    settings_repo.delete_by_key_prefix(profile_id, "conn.")?;
-    if let Some(ref cs) = profile.connection_settings {
-        for (k, v) in cs {
-            let setting_dto = dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto::new(
-                profile_id.clone(),
-                format!("conn.{}", k),
-                Some(v.clone()),
-            );
-            settings_repo.upsert(&setting_dto)?;
-        }
-    }
+    save_connection_hooks(repo, profile_id, profile.hooks.as_ref())?;
 
-    // hooks → connection_profile_hooks (normalized)
-    let hooks_repo = repo.hooks();
-    let hook_args_repo = repo.hook_args();
-    let hook_envs_repo = repo.hook_envs();
-    hooks_repo.delete_for_profile(profile_id)?;
-    if let Some(ref hooks) = profile.hooks {
-        save_connection_hooks(
-            &hooks_repo,
-            &hook_args_repo,
-            &hook_envs_repo,
-            profile_id,
-            hooks,
-        )?;
-    }
+    let bindings = profile.hook_bindings.as_ref();
+    repo.hook_bindings().replace_for_profile(
+        profile_id,
+        &bindings.map_or_else(Vec::new, |bindings| hook_binding_dtos(profile_id, bindings)),
+    )?;
 
-    // hook_bindings → connection_profile_hook_bindings (proper rows)
-    let bindings_repo = repo.hook_bindings();
-    bindings_repo.delete_for_profile(profile_id)?;
-    if let Some(ref bindings) = profile.hook_bindings {
-        save_hook_bindings(&bindings_repo, profile_id, bindings)?;
-    }
+    let value_refs: Vec<_> = profile
+        .value_refs
+        .iter()
+        .map(|(key, value_ref)| value_ref_to_dto(profile_id, key, value_ref))
+        .collect();
+    repo.value_refs()
+        .replace_for_profile(profile_id, &value_refs)?;
 
-    // value_refs → connection_profile_value_refs
-    let value_refs_repo = repo.value_refs();
-    value_refs_repo.delete_for_profile(profile_id)?;
-    for (key, value_ref) in &profile.value_refs {
-        let dto = value_ref_to_dto(profile_id, key, value_ref);
-        value_refs_repo.insert(&dto)?;
-    }
+    let no_params = HashMap::new();
+    let params = match profile.access_kind {
+        Some(AccessKind::Managed { ref params, .. }) => params,
+        _ => &no_params,
+    };
+    repo.access_params()
+        .replace_for_profile(profile_id, params)?;
 
-    // access_kind params → connection_profile_access_params
-    let access_params_repo = repo.access_params();
-    access_params_repo.delete_for_profile(profile_id)?;
-    if let Some(AccessKind::Managed { ref params, .. }) = profile.access_kind {
-        access_params_repo.upsert_batch(profile_id, params)?;
-    }
+    save_governance(repo, profile_id, profile.mcp_governance.as_ref())
+}
 
-    // mcp_governance → governance table + binding tables
-    let gov_repo = repo.governance();
-    let gov_bindings_repo = repo.governance_bindings();
-    gov_repo.delete_for_profile(profile_id)?;
-    gov_bindings_repo.delete_for_profile(profile_id)?;
-    if let Some(ref gov) = profile.mcp_governance {
-        let enabled_dto =
-            dbflux_storage::repositories::connection_profile_governance::ConnectionProfileGovernanceDto::new(
-                profile_id.clone(),
-                "enabled".to_string(),
-                Some(gov.enabled.to_string()),
-            );
-        gov_repo.upsert(&enabled_dto)?;
+fn save_governance(
+    repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
+    profile_id: &str,
+    governance: Option<&ConnectionMcpGovernance>,
+) -> Result<(), dbflux_storage::error::StorageError> {
+    let enabled = governance.map(|governance| {
+        dbflux_storage::repositories::connection_profile_governance::ConnectionProfileGovernanceDto::new(
+            profile_id.to_string(),
+            "enabled".to_string(),
+            Some(governance.enabled.to_string()),
+        )
+    });
+    repo.governance()
+        .replace_for_profile(profile_id, enabled.as_slice())?;
 
-        let gov_binding_roles_repo = repo.governance_binding_roles();
-        let gov_binding_policies_repo = repo.governance_binding_policies();
-        for (i, binding) in gov.policy_bindings.iter().enumerate() {
-            let b_dto = ConnectionProfileGovernanceBindingDto::new(
-                profile_id.clone(),
+    let bindings = governance.map_or(&[][..], |governance| &governance.policy_bindings);
+    let dtos: Vec<_> = bindings
+        .iter()
+        .enumerate()
+        .map(|(i, binding)| {
+            ConnectionProfileGovernanceBindingDto::new(
+                profile_id.to_string(),
                 binding.actor_id.clone(),
                 i as i32,
-            );
-            gov_bindings_repo.insert(&b_dto)?;
-            for role_id in &binding.role_ids {
-                let r_dto = ConnectionProfileGovernanceBindingRoleDto::new(
-                    b_dto.id.clone(),
-                    role_id.clone(),
-                );
-                gov_binding_roles_repo.insert(&r_dto)?;
-            }
-            for policy_id in &binding.policy_ids {
-                let p_dto = ConnectionProfileGovernanceBindingPolicyDto::new(
-                    b_dto.id.clone(),
-                    policy_id.clone(),
-                );
-                gov_binding_policies_repo.insert(&p_dto)?;
-            }
-        }
+            )
+        })
+        .collect();
+    let ids = repo
+        .governance_bindings()
+        .replace_for_profile(profile_id, &dtos)?;
+
+    for (binding, id) in bindings.iter().zip(&ids) {
+        repo.governance_binding_roles()
+            .replace_for_binding(id, &binding.role_ids)?;
+        repo.governance_binding_policies()
+            .replace_for_binding(id, &binding.policy_ids)?;
     }
 
     Ok(())
@@ -737,62 +721,48 @@ fn access_kind_columns(
     }
 }
 
-fn save_global_overrides(
-    settings_repo: &dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingsRepository,
-    profile_id: &str,
-    ov: &GlobalOverrides,
-) -> Result<(), dbflux_storage::error::StorageError> {
+fn override_settings(profile_id: &str, ov: &GlobalOverrides) -> Vec<ConnectionProfileSettingDto> {
     use dbflux_core::RefreshPolicySetting;
-    use dbflux_storage::repositories::connection_profile_settings::ConnectionProfileSettingDto;
 
-    if let Some(ref policy) = ov.refresh_policy {
-        let v = match policy {
-            RefreshPolicySetting::Interval => "interval",
-            RefreshPolicySetting::Manual => "manual",
-        };
-        settings_repo.upsert(&ConnectionProfileSettingDto::new(
+    let refresh_policy = ov.refresh_policy.as_ref().map(|policy| match policy {
+        RefreshPolicySetting::Interval => "interval".to_string(),
+        RefreshPolicySetting::Manual => "manual".to_string(),
+    });
+
+    [
+        ("overrides.refresh_policy", refresh_policy),
+        (
+            "overrides.refresh_interval_secs",
+            ov.refresh_interval_secs.map(|secs| secs.to_string()),
+        ),
+        (
+            "overrides.confirm_dangerous",
+            ov.confirm_dangerous.map(|v| v.to_string()),
+        ),
+        (
+            "overrides.requires_where",
+            ov.requires_where.map(|v| v.to_string()),
+        ),
+        (
+            "overrides.requires_preview",
+            ov.requires_preview.map(|v| v.to_string()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| {
+        Some(ConnectionProfileSettingDto::new(
             profile_id.to_string(),
-            "overrides.refresh_policy".to_string(),
-            Some(v.to_string()),
-        ))?;
-    }
-    if let Some(secs) = ov.refresh_interval_secs {
-        settings_repo.upsert(&ConnectionProfileSettingDto::new(
-            profile_id.to_string(),
-            "overrides.refresh_interval_secs".to_string(),
-            Some(secs.to_string()),
-        ))?;
-    }
-    if let Some(v) = ov.confirm_dangerous {
-        settings_repo.upsert(&ConnectionProfileSettingDto::new(
-            profile_id.to_string(),
-            "overrides.confirm_dangerous".to_string(),
-            Some(v.to_string()),
-        ))?;
-    }
-    if let Some(v) = ov.requires_where {
-        settings_repo.upsert(&ConnectionProfileSettingDto::new(
-            profile_id.to_string(),
-            "overrides.requires_where".to_string(),
-            Some(v.to_string()),
-        ))?;
-    }
-    if let Some(v) = ov.requires_preview {
-        settings_repo.upsert(&ConnectionProfileSettingDto::new(
-            profile_id.to_string(),
-            "overrides.requires_preview".to_string(),
-            Some(v.to_string()),
-        ))?;
-    }
-    Ok(())
+            key.to_string(),
+            Some(value?),
+        ))
+    })
+    .collect()
 }
 
 fn save_connection_hooks(
-    hooks_repo: &dbflux_storage::repositories::connection_profile_hooks::ConnectionProfileHooksRepository,
-    hook_args_repo: &dbflux_storage::repositories::connection_profile_hook_args::ConnectionProfileHookArgsRepository,
-    hook_envs_repo: &dbflux_storage::repositories::connection_profile_hook_envs::ConnectionProfileHookEnvsRepository,
+    repo: &dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository,
     profile_id: &str,
-    hooks: &ConnectionHooks,
+    hooks: Option<&ConnectionHooks>,
 ) -> Result<(), dbflux_storage::error::StorageError> {
     let phases = [
         (HookPhase::PreConnect, "pre_connect"),
@@ -801,20 +771,26 @@ fn save_connection_hooks(
         (HookPhase::PostDisconnect, "post_disconnect"),
     ];
 
+    let mut stored = Vec::new();
+    let mut dtos = Vec::new();
     for (phase, phase_str) in &phases {
-        for (i, hook) in hooks.phase_hooks(*phase).iter().enumerate() {
-            let hook_dto = connection_hook_to_dto(profile_id, phase_str, i as i32, hook);
-            let hook_id = hook_dto.id.clone();
-            hooks_repo.insert(&hook_dto)?;
-
-            // args
-            if let HookKind::Command { ref args, .. } = hook.kind {
-                hook_args_repo.insert_batch(&hook_id, args)?;
-            }
-
-            // env
-            hook_envs_repo.insert_batch(&hook_id, &hook.env)?;
+        let phase_hooks = hooks.map_or(&[][..], |hooks| hooks.phase_hooks(*phase));
+        for (i, hook) in phase_hooks.iter().enumerate() {
+            stored.push(hook);
+            dtos.push(connection_hook_to_dto(
+                profile_id, phase_str, i as i32, hook,
+            ));
         }
+    }
+    let ids = repo.hooks().replace_for_profile(profile_id, &dtos)?;
+
+    for (hook, id) in stored.into_iter().zip(&ids) {
+        let args = match hook.kind {
+            HookKind::Command { ref args, .. } => args.as_slice(),
+            _ => &[],
+        };
+        repo.hook_args().replace_for_hook(id, args)?;
+        repo.hook_envs().replace_for_hook(id, &hook.env)?;
     }
 
     Ok(())
@@ -917,13 +893,10 @@ fn connection_hook_to_dto(
     dto
 }
 
-fn save_hook_bindings(
-    bindings_repo: &dbflux_storage::repositories::connection_profile_hook_bindings::ConnectionProfileHookBindingsRepository,
+fn hook_binding_dtos(
     profile_id: &str,
     bindings: &ConnectionHookBindings,
-) -> Result<(), dbflux_storage::error::StorageError> {
-    use dbflux_storage::repositories::connection_profile_hook_bindings::ConnectionProfileHookBindingDto;
-
+) -> Vec<ConnectionProfileHookBindingDto> {
     let phases = [
         (HookPhase::PreConnect, "pre_connect"),
         (HookPhase::PostConnect, "post_connect"),
@@ -931,19 +904,19 @@ fn save_hook_bindings(
         (HookPhase::PostDisconnect, "post_disconnect"),
     ];
 
+    let mut dtos = Vec::new();
     for (phase, phase_str) in &phases {
         for (i, hook_id) in bindings.phase_bindings(*phase).iter().enumerate() {
-            let dto = ConnectionProfileHookBindingDto::new(
+            dtos.push(ConnectionProfileHookBindingDto::new(
                 profile_id.to_string(),
                 hook_id.clone(),
                 phase_str.to_string(),
                 i as i32,
-            );
-            bindings_repo.insert(&dto)?;
+            ));
         }
     }
 
-    Ok(())
+    dtos
 }
 
 fn value_ref_to_dto(
@@ -4951,6 +4924,9 @@ mod tests {
             assert!(save_proxy_profile_at(writer.dbflux_db_path(), &new_profile).is_err());
             let mut edited = stored.clone();
             edited.name = "edited".to_string();
+            edited.auth = ProxyAuth::Basic {
+                username: "other".to_string(),
+            };
             assert!(save_proxy_profile_at(writer.dbflux_db_path(), &edited).is_err());
 
             let loaded = load_config(&fresh_reader(&writer))
@@ -5019,6 +4995,7 @@ mod tests {
             assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &new_profile).is_err());
             let mut edited = stored.clone();
             edited.name = "edited".to_string();
+            edited.config.auth_method = SshAuthMethod::PrivateKey { key_path: None };
             assert!(save_ssh_tunnel_at(writer.dbflux_db_path(), &edited).is_err());
 
             let loaded = load_config(&fresh_reader(&writer))
@@ -5705,6 +5682,10 @@ mod tests {
                 edited.name = "edited".to_string();
                 edited.hooks = None;
                 edited.connection_settings = None;
+                let governance = edited.mcp_governance.as_mut().expect("governance");
+                governance
+                    .policy_bindings
+                    .push(governance.policy_bindings[0].clone());
                 let result = save_profile(&writer, &edited);
                 assert!(result.is_err(), "the governance binding insert is refused");
 

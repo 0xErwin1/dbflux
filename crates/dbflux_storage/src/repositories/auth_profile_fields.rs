@@ -4,11 +4,19 @@
 //! which stores typed EAV (Entity-Attribute-Value) field values for auth profiles.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_auth_profile_fields",
+    owned_by: "auth_profile_id = ?1",
+    key: &["field_key"],
+    stamp: None,
+};
 
 /// Represents the kind of value stored in an auth profile field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +205,15 @@ impl AuthProfileFieldsRepository {
 
         Ok(())
     }
+    /// Stores `rows` as all of them, writing only what differs.
+    pub fn replace_for_profile(
+        &self,
+        auth_profile_id: &str,
+        rows: &[AuthProfileFieldDto],
+    ) -> Result<(), StorageError> {
+        let rows: Vec<Row> = rows.iter().map(AuthProfileFieldDto::row).collect();
+        changed_rows::store(self.conn(), &ROWS, auth_profile_id, &rows).map(|_| ())
+    }
 }
 
 /// DTO for auth profile field values (child table with EAV pattern).
@@ -267,6 +284,24 @@ impl AuthProfileFieldDto {
             value_secret_ref: Some(secret_ref),
             value_kind: "secret".to_string(),
         }
+    }
+}
+
+impl AuthProfileFieldDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("auth_profile_id", Value::from(self.auth_profile_id.clone())),
+            ("field_key", Value::from(self.field_key.clone())),
+            ("value_text", Value::from(self.value_text.clone())),
+            ("value_bool", Value::from(self.value_bool)),
+            ("value_number", Value::from(self.value_number)),
+            (
+                "value_secret_ref",
+                Value::from(self.value_secret_ref.clone()),
+            ),
+            ("value_kind", Value::from(self.value_kind.clone())),
+        ]
     }
 }
 

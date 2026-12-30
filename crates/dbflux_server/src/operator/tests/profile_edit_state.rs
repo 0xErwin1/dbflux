@@ -155,6 +155,7 @@ async fn an_update_that_cannot_be_undone_says_so_in_its_own_words() {
     let mut peer = harness.full_peer().await;
     let (id, _) = proxied(&harness, &mut peer).await;
     let mut change = unchanged(&read(&mut peer, &id).await);
+    change["profile"]["name"] = json!("shop-eu");
     change["proxy_profile"]["port"] = json!(8443);
     block_profile_writes(&harness);
     // The new row can be written and the old one cannot be put back.

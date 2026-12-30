@@ -1,10 +1,18 @@
 //! Repository for connection profile governance binding policies in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_gov_binding_policies",
+    owned_by: "binding_id = ?1",
+    key: &["policy_id"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileGovernanceBindingPoliciesRepository {
     conn: OwnedConnection,
@@ -103,6 +111,24 @@ impl ConnectionProfileGovernanceBindingPoliciesRepository {
             })?;
 
         Ok(())
+    }
+    /// Stores `policy_ids` as all of the binding, writing only what differs.
+    pub fn replace_for_binding(
+        &self,
+        binding_id: &str,
+        policy_ids: &[String],
+    ) -> Result<(), StorageError> {
+        let rows: Vec<Row> = policy_ids
+            .iter()
+            .map(|policy_id| {
+                vec![
+                    ("id", Value::from(uuid::Uuid::new_v4().to_string())),
+                    ("binding_id", Value::from(binding_id.to_string())),
+                    ("policy_id", Value::from(policy_id.clone())),
+                ]
+            })
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, binding_id, &rows).map(|_| ())
     }
 }
 

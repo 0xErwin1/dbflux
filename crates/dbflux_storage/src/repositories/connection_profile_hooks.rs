@@ -1,10 +1,21 @@
 //! Repository for connection profile inline hooks in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+fn env_denylist_json(denied: &[String]) -> String {
+    serde_json::to_string(denied).unwrap_or_else(|_| "[]".to_string())
+}
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_hooks",
+    owned_by: "profile_id = ?1",
+    key: &["phase", "order_index"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileHooksRepository {
     conn: OwnedConnection,
@@ -103,8 +114,7 @@ impl ConnectionProfileHooksRepository {
     }
 
     pub fn insert(&self, hook: &ConnectionProfileHookDto) -> Result<(), StorageError> {
-        let env_denylist_json =
-            serde_json::to_string(&hook.env_denylist).unwrap_or_else(|_| "[]".to_string());
+        let env_denylist_json = env_denylist_json(&hook.env_denylist);
 
         self.conn()
             .execute(
@@ -187,6 +197,16 @@ impl ConnectionProfileHooksRepository {
 
         Ok(count)
     }
+    /// Stores `rows` as all of them, writing only what differs, and returns
+    /// the id each one has.
+    pub fn replace_for_profile(
+        &self,
+        profile_id: &str,
+        rows: &[ConnectionProfileHookDto],
+    ) -> Result<Vec<String>, StorageError> {
+        let rows: Vec<Row> = rows.iter().map(ConnectionProfileHookDto::row).collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,5 +275,47 @@ impl ConnectionProfileHookDto {
             on_failure: "disconnect".to_string(),
             env_denylist: Vec::new(),
         }
+    }
+}
+
+impl ConnectionProfileHookDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("phase", Value::from(self.phase.clone())),
+            ("order_index", Value::from(self.order_index)),
+            ("enabled", Value::from(self.enabled)),
+            ("hook_kind", Value::from(self.hook_kind.clone())),
+            ("command", Value::from(self.command.clone())),
+            ("script_language", Value::from(self.script_language.clone())),
+            (
+                "script_source_type",
+                Value::from(self.script_source_type.clone()),
+            ),
+            ("script_content", Value::from(self.script_content.clone())),
+            ("script_path", Value::from(self.script_path.clone())),
+            (
+                "script_interpreter",
+                Value::from(self.script_interpreter.clone()),
+            ),
+            ("lua_source_type", Value::from(self.lua_source_type.clone())),
+            ("lua_content", Value::from(self.lua_content.clone())),
+            ("lua_path", Value::from(self.lua_path.clone())),
+            ("lua_log", Value::from(self.lua_log)),
+            ("lua_env_read", Value::from(self.lua_env_read)),
+            ("lua_conn_metadata", Value::from(self.lua_conn_metadata)),
+            ("lua_process_run", Value::from(self.lua_process_run)),
+            ("cwd", Value::from(self.cwd.clone())),
+            ("inherit_env", Value::from(self.inherit_env)),
+            ("timeout_ms", Value::from(self.timeout_ms)),
+            ("execution_mode", Value::from(self.execution_mode.clone())),
+            ("ready_signal", Value::from(self.ready_signal.clone())),
+            ("on_failure", Value::from(self.on_failure.clone())),
+            (
+                "env_denylist_json",
+                Value::from(env_denylist_json(&self.env_denylist)),
+            ),
+        ]
     }
 }

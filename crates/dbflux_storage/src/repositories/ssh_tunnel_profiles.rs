@@ -7,12 +7,27 @@
 //! was dropped in migration v10. Column names were fixed in migration v13.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::changed_rows::{self, Row, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const AUTH_ROWS: Table = Table {
+    name: "cfg_ssh_tunnel_auth",
+    owned_by: "ssh_tunnel_profile_id = ?1",
+    key: &[],
+    stamp: None,
+};
+
+const ROWS: Table = Table {
+    name: "cfg_ssh_tunnel_profiles",
+    owned_by: "id = ?1",
+    key: &[],
+    stamp: Some(Stamp::Sqlite),
+};
 
 use super::ssh_tunnel_auth::{SshTunnelAuthDto, SshTunnelAuthRepository};
 
@@ -312,90 +327,37 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        // Start transaction for atomic write
-        let tx = self
-            .conn()
-            .unchecked_transaction()
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        tx.execute(
-            r#"
-            INSERT INTO cfg_ssh_tunnel_profiles (
-                id, name, host, port, user, auth_method, key_path, passphrase_secret_ref,
-                password_secret_ref, save_secret, ssh_config_host, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, datetime('now'), datetime('now')
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                host = excluded.host,
-                port = excluded.port,
-                user = excluded.user,
-                auth_method = excluded.auth_method,
-                key_path = excluded.key_path,
-                passphrase_secret_ref = excluded.passphrase_secret_ref,
-                password_secret_ref = excluded.password_secret_ref,
-                save_secret = excluded.save_secret,
-                ssh_config_host = excluded.ssh_config_host,
-                updated_at = datetime('now')
-            "#,
-            params![
-                profile.id,
-                profile.name,
-                profile.host,
-                profile.port,
-                profile.user,
-                profile.auth_method,
-                profile.key_path,
-                profile.passphrase_secret_ref,
-                profile.password_secret_ref,
-                profile.save_secret as i32,
-                profile.ssh_config_host,
-            ],
-        )
-        .map_err(|source| StorageError::Sqlite {
+        let sqlite_error = |source| StorageError::Sqlite {
             path: "dbflux.db".into(),
             source,
-        })?;
+        };
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
 
-        // Upsert auth credentials if provided
-        if let Some(auth_data) = auth {
-            let mut auth_dto = auth_data.clone();
-            auth_dto.ssh_tunnel_profile_id = profile.id.clone();
-            tx.execute(
-                r#"
-                INSERT INTO cfg_ssh_tunnel_auth (
-                    ssh_tunnel_profile_id, key_path, password_secret_ref, passphrase_secret_ref
-                ) VALUES (
-                    ?1, ?2, ?3, ?4
-                )
-                ON CONFLICT(ssh_tunnel_profile_id) DO UPDATE SET
-                    key_path = excluded.key_path,
-                    password_secret_ref = excluded.password_secret_ref,
-                    passphrase_secret_ref = excluded.passphrase_secret_ref
-                "#,
-                params![
-                    auth_dto.ssh_tunnel_profile_id,
-                    auth_dto.key_path,
-                    auth_dto.password_secret_ref,
-                    auth_dto.passphrase_secret_ref,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
+        let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
+        changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()])?;
+
+        if let Some(auth) = auth {
+            let row = vec![
+                ("ssh_tunnel_profile_id", Value::from(profile.id.clone())),
+                ("key_path", Value::from(auth.key_path.clone())),
+                (
+                    "password_secret_ref",
+                    Value::from(auth.password_secret_ref.clone()),
+                ),
+                (
+                    "passphrase_secret_ref",
+                    Value::from(auth.passphrase_secret_ref.clone()),
+                ),
+            ];
+            changed_rows::dating(self.conn(), &ROWS, &profile.id, existed, || {
+                changed_rows::store(self.conn(), &AUTH_ROWS, &profile.id, &[row])
             })?;
         }
 
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: "dbflux.db".into(),
-            source,
-        })?;
+        tx.commit().map_err(sqlite_error)?;
 
-        info!("Upserted SSH tunnel profile: {}", profile.name);
+        info!("Saved SSH tunnel profile: {}", profile.name);
         Ok(())
     }
 
@@ -505,6 +467,30 @@ impl SshTunnelProfileDto {
     /// Returns true if this profile uses password auth.
     pub fn is_password_auth(&self) -> bool {
         self.auth_method.eq_ignore_ascii_case("password")
+    }
+}
+
+impl SshTunnelProfileDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("name", Value::from(self.name.clone())),
+            ("host", Value::from(self.host.clone())),
+            ("port", Value::from(self.port)),
+            ("user", Value::from(self.user.clone())),
+            ("auth_method", Value::from(self.auth_method.clone())),
+            ("key_path", Value::from(self.key_path.clone())),
+            (
+                "passphrase_secret_ref",
+                Value::from(self.passphrase_secret_ref.clone()),
+            ),
+            (
+                "password_secret_ref",
+                Value::from(self.password_secret_ref.clone()),
+            ),
+            ("save_secret", Value::from(self.save_secret)),
+            ("ssh_config_host", Value::from(self.ssh_config_host.clone())),
+        ]
     }
 }
 

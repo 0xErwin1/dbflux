@@ -1034,7 +1034,20 @@ mod auth_profiles {
         let original = profile("corp", &[("token", "fake-one"), ("extra", "fake-two")]);
         fixture.add(&original, cx);
         cx.run_until_parked();
-        refuse_writes_to("cfg_auth_profile_fields", &fixture.base, cx);
+        dbflux_storage::test_support::execute_batch_at(
+            &cx.update(|cx| {
+                fixture
+                    .base
+                    .app_state
+                    .read(cx)
+                    .storage_runtime()
+                    .dbflux_db_path()
+                    .to_path_buf()
+            }),
+            "CREATE TRIGGER refuse_field_delete BEFORE DELETE ON cfg_auth_profile_fields \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .expect("install trigger");
 
         let mut edited = original.clone();
         edited.name = "renamed".to_string();

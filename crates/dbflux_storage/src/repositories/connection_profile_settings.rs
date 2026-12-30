@@ -4,11 +4,19 @@
 //! which stores settings overrides for connection profiles.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const SAVED_WITH_PROFILE: Table = Table {
+    name: "cfg_connection_profile_settings",
+    owned_by: "profile_id = ?1 AND (setting_key LIKE 'overrides.%' OR setting_key LIKE 'conn.%')",
+    key: &["setting_key"],
+    stamp: None,
+};
 
 /// Repository for managing connection profile settings overrides.
 /// This is always used behind a ConnectionProfileRepository.
@@ -149,21 +157,6 @@ impl ConnectionProfileSettingsRepository {
         Ok(())
     }
 
-    /// Deletes all settings for a connection profile whose key starts with the given prefix.
-    pub fn delete_by_key_prefix(&self, profile_id: &str, prefix: &str) -> Result<(), StorageError> {
-        self.conn()
-            .execute(
-                "DELETE FROM cfg_connection_profile_settings WHERE profile_id = ?1 AND setting_key LIKE ?2 ESCAPE '\\'",
-                rusqlite::params![profile_id, format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        Ok(())
-    }
-
     /// Replaces all settings for a profile (delete old, insert new).
     pub fn replace_for_profile(
         &self,
@@ -175,6 +168,16 @@ impl ConnectionProfileSettingsRepository {
             self.insert(setting)?;
         }
         Ok(())
+    }
+    /// Stores `rows` as all the `overrides.` and `conn.` settings, writing only
+    /// what differs. Keys with another prefix are left alone.
+    pub fn replace_saved_with_profile(
+        &self,
+        profile_id: &str,
+        rows: &[ConnectionProfileSettingDto],
+    ) -> Result<(), StorageError> {
+        let rows: Vec<Row> = rows.iter().map(ConnectionProfileSettingDto::row).collect();
+        changed_rows::store(self.conn(), &SAVED_WITH_PROFILE, profile_id, &rows).map(|_| ())
     }
 }
 
@@ -196,6 +199,17 @@ impl ConnectionProfileSettingDto {
             setting_key,
             setting_value,
         }
+    }
+}
+
+impl ConnectionProfileSettingDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("setting_key", Value::from(self.setting_key.clone())),
+            ("setting_value", Value::from(self.setting_value.clone())),
+        ]
     }
 }
 

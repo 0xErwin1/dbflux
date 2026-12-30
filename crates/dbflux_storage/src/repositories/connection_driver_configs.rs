@@ -3,14 +3,21 @@
 //! This module provides CRUD operations for the cfg_connection_driver_configs table,
 //! which stores typed native columns for DbConfig variants instead of JSON.
 
-use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
 use dbflux_core::{DbConfig, DbKind, SshAuthMethod, SshTunnelConfig};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_driver_configs",
+    owned_by: "profile_id = ?1",
+    key: &[],
+    stamp: None,
+};
 
 /// DTO for connection driver config (native columns for DbConfig).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1091,140 +1098,8 @@ impl ConnectionDriverConfigsRepository {
     }
 
     /// Upserts a driver config (insert or update by profile_id).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
     pub fn upsert(&self, config: &ConnectionDriverConfigDto) -> Result<(), StorageError> {
-        self.conn()
-            .execute(
-                r#"
-                INSERT INTO cfg_connection_driver_configs (
-                    id, profile_id, config_key,
-                    use_uri, uri, host, port, user, database_name,
-                    ssl_mode, ssl_ca, ssl_cert, ssl_key, password_secret_ref, connect_timeout_secs,
-                    ssh_tunnel_host, ssh_tunnel_port, ssh_tunnel_user, ssh_tunnel_auth_method,
-                    ssh_tunnel_key_path, ssh_tunnel_passphrase_secret_ref, ssh_tunnel_password_secret_ref,
-                    sqlite_path, sqlite_connection_id,
-                    mongo_auth_database,
-                    redis_tls, redis_database,
-                    dynamo_region, dynamo_profile, dynamo_endpoint, dynamo_table,
-                    external_kind, external_values_json,
-                    mssql_instance, mssql_trust_server_certificate,
-                    s3_access_key_id, s3_path_style,
-                    redis_topology, redis_sentinel_master_name, redis_additional_nodes,
-                    ssh_config_host
-                ) VALUES (
-                    ?1, ?2, ?3,
-                    ?4, ?5, ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19,
-                    ?20, ?21, ?22,
-                    ?23, ?24,
-                    ?25,
-                    ?26, ?27,
-                    ?28, ?29, ?30, ?31,
-                    ?32, ?33,
-                    ?34, ?35,
-                    ?36, ?37,
-                    ?38, ?39, ?40,
-                    ?41
-                )
-                ON CONFLICT(profile_id) DO UPDATE SET
-                    config_key = excluded.config_key,
-                    use_uri = excluded.use_uri,
-                    uri = excluded.uri,
-                    host = excluded.host,
-                    port = excluded.port,
-                    user = excluded.user,
-                    database_name = excluded.database_name,
-                    ssl_mode = excluded.ssl_mode,
-                    ssl_ca = excluded.ssl_ca,
-                    ssl_cert = excluded.ssl_cert,
-                    ssl_key = excluded.ssl_key,
-                    password_secret_ref = excluded.password_secret_ref,
-                    connect_timeout_secs = excluded.connect_timeout_secs,
-                    ssh_tunnel_host = excluded.ssh_tunnel_host,
-                    ssh_tunnel_port = excluded.ssh_tunnel_port,
-                    ssh_tunnel_user = excluded.ssh_tunnel_user,
-                    ssh_tunnel_auth_method = excluded.ssh_tunnel_auth_method,
-                    ssh_tunnel_key_path = excluded.ssh_tunnel_key_path,
-                    ssh_tunnel_passphrase_secret_ref = excluded.ssh_tunnel_passphrase_secret_ref,
-                    ssh_tunnel_password_secret_ref = excluded.ssh_tunnel_password_secret_ref,
-                    sqlite_path = excluded.sqlite_path,
-                    sqlite_connection_id = excluded.sqlite_connection_id,
-                    mongo_auth_database = excluded.mongo_auth_database,
-                    redis_tls = excluded.redis_tls,
-                    redis_database = excluded.redis_database,
-                    dynamo_region = excluded.dynamo_region,
-                    dynamo_profile = excluded.dynamo_profile,
-                    dynamo_endpoint = excluded.dynamo_endpoint,
-                    dynamo_table = excluded.dynamo_table,
-                    external_kind = excluded.external_kind,
-                    external_values_json = excluded.external_values_json,
-                    mssql_instance = excluded.mssql_instance,
-                    mssql_trust_server_certificate = excluded.mssql_trust_server_certificate,
-                    s3_access_key_id = excluded.s3_access_key_id,
-                    s3_path_style = excluded.s3_path_style,
-                    redis_topology = excluded.redis_topology,
-                    redis_sentinel_master_name = excluded.redis_sentinel_master_name,
-                    redis_additional_nodes = excluded.redis_additional_nodes,
-                    ssh_config_host = excluded.ssh_config_host
-                "#,
-                params![
-                    config.id,
-                    config.profile_id,
-                    config.config_key,
-                    config.use_uri as i32,
-                    config.uri,
-                    config.host,
-                    config.port,
-                    config.user,
-                    config.database_name,
-                    config.ssl_mode,
-                    config.ssl_ca,
-                    config.ssl_cert,
-                    config.ssl_key,
-                    config.password_secret_ref,
-                    config.connect_timeout_secs,
-                    config.ssh_tunnel_host,
-                    config.ssh_tunnel_port,
-                    config.ssh_tunnel_user,
-                    config.ssh_tunnel_auth_method,
-                    config.ssh_tunnel_key_path,
-                    config.ssh_tunnel_passphrase_secret_ref,
-                    config.ssh_tunnel_password_secret_ref,
-                    config.sqlite_path,
-                    config.sqlite_connection_id,
-                    config.mongo_auth_database,
-                    config.redis_tls as i32,
-                    config.redis_database,
-                    config.dynamo_region,
-                    config.dynamo_profile,
-                    config.dynamo_endpoint,
-                    config.dynamo_table,
-                    config.external_kind,
-                    config.external_values_json,
-                    config.mssql_instance,
-                    config.mssql_trust_server_certificate as i32,
-                    config.s3_access_key_id,
-                    config.s3_path_style as i32,
-                    config.redis_topology,
-                    config.redis_sentinel_master_name,
-                    config.redis_additional_nodes,
-                    config.ssh_config_host,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        info!(
-            "Upserted connection driver config for profile: {}",
-            config.profile_id
-        );
-        Ok(())
+        changed_rows::store(self.conn(), &ROWS, &config.profile_id, &[config.row()]).map(|_| ())
     }
 
     /// Deletes the driver config for a connection profile.
@@ -1240,6 +1115,93 @@ impl ConnectionDriverConfigsRepository {
             })?;
 
         Ok(())
+    }
+}
+
+impl ConnectionDriverConfigDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("config_key", Value::from(self.config_key.clone())),
+            ("use_uri", Value::from(self.use_uri as i32)),
+            ("uri", Value::from(self.uri.clone())),
+            ("host", Value::from(self.host.clone())),
+            ("port", Value::from(self.port)),
+            ("user", Value::from(self.user.clone())),
+            ("database_name", Value::from(self.database_name.clone())),
+            ("ssl_mode", Value::from(self.ssl_mode.clone())),
+            ("ssl_ca", Value::from(self.ssl_ca.clone())),
+            ("ssl_cert", Value::from(self.ssl_cert.clone())),
+            ("ssl_key", Value::from(self.ssl_key.clone())),
+            (
+                "password_secret_ref",
+                Value::from(self.password_secret_ref.clone()),
+            ),
+            (
+                "connect_timeout_secs",
+                Value::from(self.connect_timeout_secs),
+            ),
+            ("ssh_tunnel_host", Value::from(self.ssh_tunnel_host.clone())),
+            ("ssh_tunnel_port", Value::from(self.ssh_tunnel_port)),
+            ("ssh_tunnel_user", Value::from(self.ssh_tunnel_user.clone())),
+            (
+                "ssh_tunnel_auth_method",
+                Value::from(self.ssh_tunnel_auth_method.clone()),
+            ),
+            (
+                "ssh_tunnel_key_path",
+                Value::from(self.ssh_tunnel_key_path.clone()),
+            ),
+            (
+                "ssh_tunnel_passphrase_secret_ref",
+                Value::from(self.ssh_tunnel_passphrase_secret_ref.clone()),
+            ),
+            (
+                "ssh_tunnel_password_secret_ref",
+                Value::from(self.ssh_tunnel_password_secret_ref.clone()),
+            ),
+            ("sqlite_path", Value::from(self.sqlite_path.clone())),
+            (
+                "sqlite_connection_id",
+                Value::from(self.sqlite_connection_id.clone()),
+            ),
+            (
+                "mongo_auth_database",
+                Value::from(self.mongo_auth_database.clone()),
+            ),
+            ("redis_tls", Value::from(self.redis_tls as i32)),
+            ("redis_database", Value::from(self.redis_database)),
+            ("dynamo_region", Value::from(self.dynamo_region.clone())),
+            ("dynamo_profile", Value::from(self.dynamo_profile.clone())),
+            ("dynamo_endpoint", Value::from(self.dynamo_endpoint.clone())),
+            ("dynamo_table", Value::from(self.dynamo_table.clone())),
+            ("external_kind", Value::from(self.external_kind.clone())),
+            (
+                "external_values_json",
+                Value::from(self.external_values_json.clone()),
+            ),
+            ("mssql_instance", Value::from(self.mssql_instance.clone())),
+            (
+                "mssql_trust_server_certificate",
+                Value::from(self.mssql_trust_server_certificate as i32),
+            ),
+            (
+                "s3_access_key_id",
+                Value::from(self.s3_access_key_id.clone()),
+            ),
+            ("s3_path_style", Value::from(self.s3_path_style as i32)),
+            ("redis_topology", Value::from(self.redis_topology.clone())),
+            (
+                "redis_sentinel_master_name",
+                Value::from(self.redis_sentinel_master_name.clone()),
+            ),
+            (
+                "redis_additional_nodes",
+                Value::from(self.redis_additional_nodes.clone()),
+            ),
+            ("ssh_config_host", Value::from(self.ssh_config_host.clone())),
+        ]
     }
 }
 

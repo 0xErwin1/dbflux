@@ -4,15 +4,31 @@
 //! connection profiles in the connection tree.
 
 use log::{info, warn};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use uuid::Uuid;
 
+use super::changed_rows::{self, Row, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
 
 const ROOT_FOLDER_SENTINEL_ID: &str = "00000000-0000-0000-0000-000000000001";
 const ROOT_FOLDER_SENTINEL_NAME: &str = "__dbflux_root__";
+
+const FOLDERS: Table = Table {
+    name: "cfg_connection_folders",
+    owned_by: "",
+    key: &["id"],
+    stamp: Some(Stamp::Rfc3339),
+};
+
+const ITEMS: Table = Table {
+    name: "cfg_connection_folder_items",
+    owned_by: "",
+    key: &["id"],
+    stamp: None,
+};
 
 /// Data transfer object for a connection folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,24 +511,6 @@ impl ConnectionFoldersRepository {
         Ok(item)
     }
 
-    /// Inserts a new folder item.
-    pub fn insert_item(&self, dto: &ConnectionFolderItemDto) -> Result<(), StorageError> {
-        self.conn()
-            .execute(
-                r#"
-                INSERT OR IGNORE INTO cfg_connection_folder_items (id, folder_id, profile_id, position)
-                VALUES (?1, ?2, ?3, ?4)
-                "#,
-                params![dto.id, dto.folder_id, dto.profile_id, dto.position],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        Ok(())
-    }
-
     /// Updates an existing folder item.
     pub fn update_item(&self, dto: &ConnectionFolderItemDto) -> Result<(), StorageError> {
         self.conn()
@@ -562,106 +560,111 @@ impl ConnectionFoldersRepository {
         Ok(())
     }
 
-    /// Clears all folders and items.
-    pub fn clear_all(&self) -> Result<(), StorageError> {
-        self.conn()
-            .execute("DELETE FROM cfg_connection_folder_items", [])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+    /// Makes the stored folders and items be those of `tree`, in one
+    /// transaction that writes only the rows that differ.
+    pub fn save_tree(&self, tree: &dbflux_core::ConnectionTree) -> Result<(), StorageError> {
+        let sqlite_error = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+        let transaction = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
 
-        self.conn()
-            .execute("DELETE FROM cfg_connection_folders", [])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+        let folders = Self::folder_rows(tree);
+        let items = self.item_rows(tree);
+        let folder_changes = changed_rows::compare(self.conn(), &FOLDERS, None, &folders)?;
+        let item_changes = changed_rows::compare(self.conn(), &ITEMS, None, &items)?;
+
+        // Folders are deleted last: deleting one cascades over whatever is
+        // still in it, so what moved out has to be written first.
+        folder_changes.write(self.conn())?;
+        item_changes.delete_gone(self.conn())?;
+        item_changes.write(self.conn())?;
+        folder_changes.delete_gone(self.conn())?;
+
+        transaction.commit().map_err(sqlite_error)?;
+
+        info!(
+            "Saved connection tree with {} folders and {} items",
+            folders.len() - 1,
+            items.len()
+        );
 
         Ok(())
     }
 
-    /// Saves the entire tree (folders and items) from a ConnectionTree.
-    /// This clears existing data and replaces it with the new tree.
-    pub fn save_tree(&self, tree: &dbflux_core::ConnectionTree) -> Result<(), StorageError> {
-        // Clear existing data
-        self.clear_all()?;
-
-        self.insert_folder(&Self::root_folder_sentinel())?;
-
-        // Collect all folders and sort by depth (root folders first, then children)
-        // This ensures parent folders are inserted before their children
-        let mut folders: Vec<_> = tree.nodes.iter().filter(|n| n.is_folder()).collect();
-
-        // Sort folders by depth: calculate depth for each folder and sort
-        fn calculate_depth(
+    /// The root sentinel and every folder, parents before their children.
+    fn folder_rows(tree: &dbflux_core::ConnectionTree) -> Vec<Row> {
+        fn depth(
             node: &dbflux_core::ConnectionTreeNode,
             tree: &dbflux_core::ConnectionTree,
         ) -> i32 {
-            match node.parent_id {
-                None => 0,
-                Some(parent_id) => {
-                    if let Some(parent) = tree.nodes.iter().find(|n| n.id == parent_id) {
-                        calculate_depth(parent, tree) + 1
-                    } else {
-                        0
-                    }
-                }
-            }
+            node.parent_id
+                .and_then(|parent_id| tree.find_by_id(parent_id))
+                .map_or(0, |parent| depth(parent, tree) + 1)
         }
 
-        folders.sort_by_key(|n| calculate_depth(n, tree));
+        let row = |id: String, parent_id: Option<String>, name: String, position, collapsed| {
+            vec![
+                ("id", Value::from(id)),
+                ("parent_id", Value::from(parent_id)),
+                ("name", Value::from(name)),
+                ("position", Value::Integer(i64::from(position))),
+                ("collapsed", Value::from(collapsed)),
+            ]
+        };
 
-        // Insert folders in depth order (parents first)
-        for node in folders {
-            let dto = ConnectionFolderDto {
-                id: node.id.to_string(),
-                parent_id: node.parent_id.map(|p| p.to_string()),
-                name: node.name.clone(),
-                position: node.sort_index,
-                collapsed: node.collapsed,
-                created_at: chrono::Utc::now().to_rfc3339(),
-                updated_at: chrono::Utc::now().to_rfc3339(),
-            };
-            self.insert_folder(&dto)?;
-        }
+        let mut folders = tree.folders();
+        folders.sort_by_key(|node| depth(node, tree));
 
-        // Insert folder items (connection refs)
+        let root = Self::root_folder_sentinel();
+        std::iter::once(row(root.id, None, root.name, root.position, root.collapsed))
+            .chain(folders.into_iter().map(|node| {
+                row(
+                    node.id.to_string(),
+                    node.parent_id.map(|id| id.to_string()),
+                    node.name.clone(),
+                    node.sort_index,
+                    node.collapsed,
+                )
+            }))
+            .collect()
+    }
+
+    /// One row for each profile in each folder. A node whose profile is not
+    /// stored (deleted, or not written yet) has none.
+    fn item_rows(&self, tree: &dbflux_core::ConnectionTree) -> Vec<Row> {
+        let mut placed = HashSet::new();
+        let mut rows = Vec::new();
+
         for node in tree.nodes.iter().filter(|n| n.is_connection_ref()) {
-            if let Some(profile_id) = node.profile_id {
-                let profile_id_str = profile_id.to_string();
-                let folder_id = node
-                    .parent_id
-                    .map(|p| p.to_string())
-                    .unwrap_or_else(|| ROOT_FOLDER_SENTINEL_ID.to_string());
+            let Some(profile_id) = node.profile_id.map(|id| id.to_string()) else {
+                continue;
+            };
+            let folder_id = node
+                .parent_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| ROOT_FOLDER_SENTINEL_ID.to_string());
 
-                // Check if the profile exists in cfg_connection_profiles before inserting
-                // (it might not exist if it was deleted or never imported)
-                if !self.profile_exists(&profile_id_str) {
-                    info!(
-                        "Skipping folder item for non-existent profile '{}' in folder '{}'",
-                        profile_id_str, folder_id
-                    );
-                    continue;
-                }
+            if !self.profile_exists(&profile_id) {
+                info!(
+                    "Skipping folder item for non-existent profile '{}' in folder '{}'",
+                    profile_id, folder_id
+                );
+                continue;
+            }
 
-                let item = ConnectionFolderItemDto {
-                    id: node.id.to_string(),
-                    folder_id,
-                    profile_id: profile_id_str,
-                    position: node.sort_index,
-                };
-                self.insert_item(&item)?;
+            if placed.insert((folder_id.clone(), profile_id.clone())) {
+                rows.push(vec![
+                    ("id", Value::from(node.id.to_string())),
+                    ("folder_id", Value::from(folder_id)),
+                    ("profile_id", Value::from(profile_id)),
+                    ("position", Value::Integer(i64::from(node.sort_index))),
+                ]);
             }
         }
 
-        info!(
-            "Saved connection tree with {} folders and {} items",
-            tree.folders().len(),
-            tree.nodes.iter().filter(|n| n.is_connection_ref()).count()
-        );
-
-        Ok(())
+        rows
     }
 
     /// Loads a ConnectionTree from the database.

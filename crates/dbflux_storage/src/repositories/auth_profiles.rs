@@ -7,13 +7,21 @@
 //! auth_profile_fields child table with EAV pattern for the transition period.
 
 use log::info;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use super::changed_rows::{self, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_auth_profiles",
+    owned_by: "id = ?1",
+    key: &[],
+    stamp: Some(Stamp::Sqlite),
+};
 
 use super::auth_profile_fields::{AuthProfileFieldDto, AuthProfileFieldsRepository};
 
@@ -69,32 +77,23 @@ impl AuthProfileRepository {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
 
-        tx.execute(
-            r#"
-            INSERT INTO cfg_auth_profiles (
-                id, name, provider_id, enabled, dangling_origin, created_at, updated_at
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, datetime('now'), datetime('now')
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                provider_id = excluded.provider_id,
-                enabled = excluded.enabled,
-                dangling_origin = excluded.dangling_origin,
-                updated_at = datetime('now')
-            "#,
-            params![
-                profile.id,
-                profile.name,
-                profile.provider_id,
-                profile.enabled as i32,
-                profile.dangling_origin,
-            ],
-        )
-        .map_err(sqlite_error)?;
+        let row = vec![
+            ("id", Value::from(profile.id.clone())),
+            ("name", Value::from(profile.name.clone())),
+            ("provider_id", Value::from(profile.provider_id.clone())),
+            ("enabled", Value::from(profile.enabled)),
+            (
+                "dangling_origin",
+                Value::from(profile.dangling_origin.clone()),
+            ),
+        ];
+        let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
+        changed_rows::store(self.conn(), &ROWS, &profile.id, &[row])?;
 
         // The field statements run on the connection the transaction owns.
-        self.set_fields_and_secrets(&profile.id, fields, secret_refs)?;
+        changed_rows::dating(self.conn(), &ROWS, &profile.id, existed, || {
+            self.set_fields_and_secrets(&profile.id, fields, secret_refs)
+        })?;
 
         tx.commit().map_err(sqlite_error)?;
 
@@ -158,28 +157,18 @@ impl AuthProfileRepository {
         fields: &HashMap<String, String>,
         secret_refs: &HashMap<String, String>,
     ) -> Result<(), StorageError> {
-        let repo = self.fields_repo();
-        repo.delete_for_profile(id)?;
+        let text = fields
+            .iter()
+            .filter(|(key, _)| !secret_refs.contains_key(*key))
+            .map(|(key, value)| {
+                AuthProfileFieldDto::new_text(id.to_string(), key.clone(), value.clone())
+            });
+        let secrets = secret_refs.iter().map(|(key, secret_ref)| {
+            AuthProfileFieldDto::new_secret(id.to_string(), key.clone(), secret_ref.clone())
+        });
+        let rows: Vec<_> = text.chain(secrets).collect();
 
-        for (key, value) in fields.iter() {
-            if secret_refs.contains_key(key) {
-                continue;
-            }
-
-            repo.insert(&AuthProfileFieldDto::new_text(
-                id.to_string(),
-                key.clone(),
-                value.clone(),
-            ))?;
-        }
-
-        for (key, secret_ref) in secret_refs.iter() {
-            repo.insert(&AuthProfileFieldDto::new_secret(
-                id.to_string(),
-                key.clone(),
-                secret_ref.clone(),
-            ))?;
-        }
+        self.fields_repo().replace_for_profile(id, &rows)?;
 
         Ok(())
     }
@@ -862,7 +851,7 @@ mod tests {
 
         let result = repo.save_with_fields(
             &profile_dto(id, "After"),
-            &text_fields(&[("region", "eu-west-1")]),
+            &text_fields(&[("region", "eu-west-1"), ("account", "2")]),
             &HashMap::new(),
         );
 
