@@ -1,6 +1,7 @@
 //! Generic controls a screen composes out of tokens and the theme.
 
 mod button;
+mod check_indicator;
 mod checkbox;
 mod dropdown;
 mod field_frame;
@@ -18,6 +19,7 @@ mod value_field;
 pub use button::{
     Button, ButtonFills, ButtonSize, ButtonVariant, button_colors, is_activation_key,
 };
+pub use check_indicator::CheckIndicator;
 pub use checkbox::Checkbox;
 pub use dropdown::{
     BadgeLabel, Dropdown, DropdownDismissed, DropdownItem, DropdownSelectionChanged, LabelSegment,

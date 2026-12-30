@@ -7,9 +7,10 @@ use gpui::{
 use gpui_component::ActiveTheme;
 
 use crate::density;
-use crate::primitives::{Chamfer, ChamferFillKind, ChamferRing, Icon};
 use crate::selector::id_selector;
-use crate::tokens::{ChamferCut, ChromeColors, Fields};
+use crate::tokens::Fields;
+
+use super::CheckIndicator;
 
 type CheckboxHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
@@ -95,46 +96,9 @@ impl RenderOnce for Checkbox {
         let theme = cx.theme();
 
         let checked = self.checked;
-        let opacity = if self.disabled {
-            Fields::DISABLED_OPACITY
-        } else {
-            1.0
-        };
-
-        let box_shape = if checked {
-            Chamfer::new(ChamferCut::KEYCAP).fill(theme.primary.opacity(opacity))
-        } else {
-            Chamfer::new(ChamferCut::KEYCAP)
-                .ring(ChamferRing::outline(theme.input.opacity(opacity)))
-        };
-
-        let fill_kind = if checked {
-            ChamferFillKind::Filled
-        } else {
-            ChamferFillKind::Surface
-        };
-
-        let indicator = div()
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(Fields::CHECKBOX_SIZE)
-            .child(box_shape)
-            .when(checked, |this| {
-                this.child(
-                    Icon::new(gpui_component::IconName::Check)
-                        .size(Fields::CHECK_MARK)
-                        .color(theme.primary_foreground.opacity(opacity)),
-                )
-            })
-            .when(focused, |this| {
-                this.child(
-                    Chamfer::new(ChamferCut::KEYCAP)
-                        .ring(ChamferRing::focus_for(ChromeColors::tint(theme), fill_kind)),
-                )
-            });
+        let indicator = CheckIndicator::new(checked)
+            .disabled(self.disabled)
+            .focused(focused);
 
         let accessible_name = self.aria_label.or_else(|| self.label.clone());
         let label_color = if self.disabled {
@@ -193,10 +157,11 @@ mod tests {
 
     use gpui::{
         AccessibilityFrame, Context, FrameObserver, IntoElement, ParentElement as _, Render, Role,
-        Styled as _, TestAppContext, Window, div,
+        Styled as _, TestAppContext, Window, div, px,
     };
 
-    use super::Checkbox;
+    use super::{CheckIndicator, Checkbox};
+    use crate::tokens::{BASE_REM, Fields};
 
     /// Keeps the latest rendered accessibility frame of the window it observes.
     #[derive(Default)]
@@ -264,6 +229,35 @@ mod tests {
         assert_eq!(accessible.role(), Role::CheckBox);
 
         accessible.label().map(ToOwned::to_owned)
+    }
+
+    struct Indicator;
+
+    impl Render for Indicator {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(CheckIndicator::new(true))
+        }
+    }
+
+    #[gpui::test]
+    fn the_indicator_draws_the_box_without_being_a_control(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_view, window) = cx.add_window_view(|_, _| Indicator);
+        let capture = crate::accessibility::FrameCapture::observe(window);
+        let frame = capture.frame(window);
+
+        let bounds = window
+            .debug_bounds("check-indicator")
+            .expect("the box is drawn");
+        assert_eq!(
+            bounds.size.width,
+            Fields::CHECKBOX_SIZE.to_pixels(px(BASE_REM))
+        );
+        assert!(frame.nodes().all(|(_, node)| {
+            frame
+                .accessibility_node(node)
+                .is_none_or(|accessible| accessible.role() != Role::CheckBox)
+        }));
     }
 
     #[gpui::test]

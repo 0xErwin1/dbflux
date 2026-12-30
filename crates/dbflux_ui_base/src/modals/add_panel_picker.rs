@@ -3,18 +3,20 @@ use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::actions::{ScrollDown, ScrollToBottom, ScrollToTop, ScrollUp};
 use dbflux_components::chart::ChartKind;
 use dbflux_components::composites::{inline_tab, inline_tab_bar};
-use dbflux_components::controls::{Button, FieldFrame, Input, InputEvent, InputState};
+use dbflux_components::controls::{
+    Button, CheckIndicator, FieldFrame, Input, InputEvent, InputState,
+};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal::{Modal, ModalFocus};
 use dbflux_components::primitives::Text;
 use dbflux_components::saved_chart::SavedChart;
-use dbflux_components::tokens::{FontSizes, Heights, Radii, Spacing};
+use dbflux_components::tokens::{FontSizes, Radii, Spacing};
 use dbflux_components::vim::{VimBinding, VimHost};
 use dbflux_core::{LogErr, MetricDescriptor};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Subscription, Window, div, px,
+    IntoElement, Render, Role, SharedString, Subscription, Toggled, Window, div, px,
 };
 use gpui_component::ActiveTheme;
 use gpui_component::input::EditorState;
@@ -860,34 +862,6 @@ impl ModalAddPanelPicker {
     ) -> AnyElement {
         let theme = cx.theme();
 
-        let checkbox_bg = if is_selected {
-            theme.primary
-        } else {
-            theme.background
-        };
-        let checkbox_border = if is_selected {
-            theme.primary
-        } else {
-            theme.input
-        };
-
-        let mut checkbox = div()
-            .w(Heights::ICON_SM)
-            .h(Heights::ICON_SM)
-            .border_1()
-            .border_color(checkbox_border)
-            .rounded_sm()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(checkbox_bg);
-
-        if is_selected {
-            checkbox = checkbox.child(
-                dbflux_components::primitives::Text::caption("✓").color(theme.primary_foreground),
-            );
-        }
-
         let row_bg = if is_selected {
             theme.accent.opacity(0.18)
         } else {
@@ -899,6 +873,13 @@ impl ModalAddPanelPicker {
 
         div()
             .id(row_id)
+            .role(Role::CheckBox)
+            .aria_label(chart_name.clone())
+            .aria_toggled(if is_selected {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
             .flex()
             .items_center()
             .gap(Spacing::SM)
@@ -917,7 +898,7 @@ impl ModalAddPanelPicker {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.toggle_chart(chart_id, cx);
             }))
-            .child(checkbox.into_any_element())
+            .child(CheckIndicator::new(is_selected))
             .child(div().flex_1().text_sm().child(chart_name))
             .into_any_element()
     }

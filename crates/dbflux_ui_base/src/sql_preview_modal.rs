@@ -1,10 +1,10 @@
 use crate::app_state_entity::AppStateEntity;
 use dbflux_components::actions as component_actions;
-use dbflux_components::controls::FieldFrame;
+use dbflux_components::controls::{Button, Checkbox, FieldFrame};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
-use dbflux_components::primitives::{Icon, Text};
-use dbflux_components::tokens::{FontSizes, Heights, Radii, Spacing};
+use dbflux_components::primitives::{Badge, BadgeTone, Text};
+use dbflux_components::tokens::{FontSizes, Spacing};
 use dbflux_components::vim::{VimBinding, VimHost};
 use dbflux_core::LogErr;
 use dbflux_core::keymap_types::ContextId;
@@ -18,8 +18,6 @@ use dbflux_core::{
 };
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::Sizable;
-use gpui_component::checkbox::Checkbox;
 use gpui_component::input::EditorState;
 use uuid::Uuid;
 
@@ -643,12 +641,7 @@ impl Render for SqlPreviewModal {
             self.generation_type.label().into()
         };
 
-        let type_badge = div()
-            .px(Spacing::SM)
-            .py(Spacing::XS)
-            .rounded(Radii::SM)
-            .bg(theme.secondary)
-            .child(Text::caption(badge_text).font_size(FontSizes::XS));
+        let type_badge = Badge::new(badge_text, BadgeTone::Neutral);
 
         let mut frame = Modal::new(title)
             .id("sql-preview-modal")
@@ -715,40 +708,20 @@ impl Render for SqlPreviewModal {
                             .muted_foreground(),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(Spacing::SM)
-                            .child(
-                                Checkbox::new("fqn-checkbox")
-                                    .checked(use_fqn)
-                                    .small()
-                                    .aria_label(dbflux_i18n::t!(
-                                        "sql_preview.options.fully_qualified"
-                                    ))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_fully_qualified(window, cx);
-                                    })),
-                            )
-                            .child(Text::body(dbflux_i18n::t!(
-                                "sql_preview.options.fully_qualified"
-                            ))),
+                        Checkbox::new("fqn-checkbox")
+                            .checked(use_fqn)
+                            .label(dbflux_i18n::t!("sql_preview.options.fully_qualified"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_fully_qualified(window, cx);
+                            })),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(Spacing::SM)
-                            .child(
-                                Checkbox::new("compact-checkbox")
-                                    .checked(compact)
-                                    .small()
-                                    .aria_label(dbflux_i18n::t!("sql_preview.options.compact"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_compact(window, cx);
-                                    })),
-                            )
-                            .child(Text::body(dbflux_i18n::t!("sql_preview.options.compact"))),
+                        Checkbox::new("compact-checkbox")
+                            .checked(compact)
+                            .label(dbflux_i18n::t!("sql_preview.options.compact"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_compact(window, cx);
+                            })),
                     ),
             );
         }
@@ -767,78 +740,31 @@ impl Render for SqlPreviewModal {
 
         if !is_generic {
             footer = footer.child(
-                div()
-                    .id("refresh-btn")
-                    .flex()
-                    .items_center()
-                    .gap(Spacing::XS)
-                    .px(Spacing::MD)
-                    .py(Spacing::SM)
-                    .rounded(Radii::SM)
-                    .cursor_pointer()
-                    .bg(theme.secondary)
-                    .hover(|d| d.bg(theme.muted))
+                Button::new("refresh-btn", dbflux_i18n::t!("sql_preview.action.refresh"))
+                    .icon(AppIcon::RefreshCcw)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.regenerate_sql(window, cx);
-                    }))
-                    .child(
-                        Icon::new(AppIcon::RefreshCcw)
-                            .size(Heights::ICON_SM)
-                            .muted(),
-                    )
-                    .child(
-                        Text::body(dbflux_i18n::t!("sql_preview.action.refresh"))
-                            .font_size(FontSizes::SM),
-                    ),
+                    })),
             );
         }
 
         footer = footer
             .child(
-                div()
-                    .id("copy-btn")
-                    .flex()
-                    .items_center()
-                    .gap(Spacing::XS)
-                    .px(Spacing::MD)
-                    .py(Spacing::SM)
-                    .rounded(Radii::SM)
-                    .cursor_pointer()
-                    .bg(theme.primary)
-                    .hover(|d| d.opacity(0.9))
-                    .text_size(FontSizes::SM)
+                Button::new("copy-btn", dbflux_i18n::t!("sql_preview.action.copy"))
+                    .primary()
+                    .icon(AppIcon::Copy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.copy_and_close(cx);
-                    }))
-                    .child(
-                        Icon::new(AppIcon::Layers)
-                            .size(Heights::ICON_SM)
-                            .color(theme.primary_foreground),
-                    )
-                    .child(
-                        Text::caption(dbflux_i18n::t!("sql_preview.action.copy"))
-                            .color(theme.primary_foreground),
-                    ),
+                    })),
             )
             .child(
-                div()
-                    .id("close-footer-btn")
-                    .flex()
-                    .items_center()
-                    .gap(Spacing::XS)
-                    .px(Spacing::MD)
-                    .py(Spacing::SM)
-                    .rounded(Radii::SM)
-                    .cursor_pointer()
-                    .bg(theme.secondary)
-                    .hover(|d| d.bg(theme.muted))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close(cx);
-                    }))
-                    .child(
-                        Text::body(dbflux_i18n::t!("sql_preview.action.close"))
-                            .font_size(FontSizes::SM),
-                    ),
+                Button::new(
+                    "close-footer-btn",
+                    dbflux_i18n::t!("sql_preview.action.close"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close(cx);
+                })),
             );
 
         frame = frame.child(footer);
@@ -1149,8 +1075,7 @@ mod tests {
             (preview, window)
         }
 
-        /// Each box sets an explicit label mirroring the visible option text,
-        /// because the dialog draws that text outside the control.
+        /// Each box is named by the option text it draws as its label.
         #[gpui::test]
         fn the_dialog_options_are_named_by_the_text_beside_them(cx: &mut TestAppContext) {
             let (_preview, window) = open_preview(cx);

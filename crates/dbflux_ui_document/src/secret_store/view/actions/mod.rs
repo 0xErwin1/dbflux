@@ -31,10 +31,10 @@ use crate::secret_store::write::{
     store_unavailable_failure,
 };
 use dbflux_audit::AuditService;
-use dbflux_components::controls::Button;
+use dbflux_components::controls::{Button, FieldFrame};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant};
-use dbflux_components::tokens::ModalMetrics;
+use dbflux_components::tokens::{ModalMetrics, Spacing};
 use dbflux_core::observability::EventSeverity;
 use dbflux_core::{
     Connection, DbError, LogErr, MutationPolicy, ReadOnlyReason, SecretStoreCapabilities,
@@ -740,6 +740,22 @@ pub(in crate::secret_store) struct FooterSpec {
 
     /// A write is in flight.
     pub submitting: bool,
+}
+
+/// The cut frame around the buttons of a one-of-many choice; they wrap when
+/// there are many. The buttons stay Tab stops of the dialog.
+pub(in crate::secret_store) fn choice_frame(id: &'static str, buttons: Vec<Button>) -> Div {
+    div().flex().child(
+        div().id(id).min_w_0().child(
+            FieldFrame::new()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(Spacing::XS)
+                .p(Spacing::XS)
+                .children(buttons),
+        ),
+    )
 }
 
 /// The Cancel and primary buttons of a dialog. Cancel sits out while a write
