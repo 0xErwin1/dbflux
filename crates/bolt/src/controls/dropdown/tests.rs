@@ -1161,7 +1161,7 @@ mod menu_scroll {
     }
 }
 
-mod trigger_height {
+mod framed_trigger {
     use super::super::Dropdown;
     use crate::accessibility::render_frame;
     use crate::tokens::Heights;
@@ -1175,7 +1175,7 @@ mod trigger_height {
                 Dropdown::new("compact")
                     .placeholder("=")
                     .toolbar_style(true)
-                    .trigger_height(Heights::ROW_COMPACT)
+                    .framed_trigger(Heights::ROW_COMPACT)
             })
             .into_any_element()
         });

@@ -305,7 +305,7 @@ impl QueryBuilderPanel {
                 .items(items)
                 .selected_index(selected)
                 .toolbar_style(true)
-                .trigger_height(dbflux_components::tokens::Heights::ROW_COMPACT)
+                .framed_trigger(dbflux_components::tokens::Heights::ROW_COMPACT)
         });
 
         let path_for_sub = path;
@@ -675,7 +675,7 @@ impl QueryBuilderPanel {
                 .items(items)
                 .selected_index(selected)
                 .toolbar_style(true)
-                .trigger_height(dbflux_components::tokens::Heights::ROW_COMPACT)
+                .framed_trigger(dbflux_components::tokens::Heights::ROW_COMPACT)
         });
 
         let path_for_sub = path;

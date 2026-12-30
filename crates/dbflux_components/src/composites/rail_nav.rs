@@ -26,7 +26,8 @@ use gpui_component::scroll::Scrollbar;
 
 use crate::composites::{MenuItem, menu_row, render_menu_container};
 use crate::controls::Dropdown;
-use crate::tokens::{BuilderMetrics, ChromeColors};
+use crate::primitives::{Chamfer, ChamferRing};
+use crate::tokens::{Borders, BuilderMetrics, ChamferCut, ChromeColors};
 
 /// Rows one Page Up or Page Down moves the cursor.
 const PAGE_ROWS: isize = 8;
@@ -350,15 +351,18 @@ impl RailMark {
         }
     }
 
-    /// `container` with a ring over it when it holds the cursor field.
+    /// `container` with a ring around it when it holds the cursor field. The
+    /// ring sits outside the bounds, so a field added after it, which paints
+    /// its own fill, does not cover it.
     pub fn ring<E: ParentElement + Styled>(&self, row: &str, field: &str, container: E) -> E {
         let Some(color) = self.color.filter(|_| self.is_field(row, field)) else {
             return container;
         };
 
-        container
-            .relative()
-            .child(div().absolute().inset_0().border_1().border_color(color))
+        container.relative().child(
+            Chamfer::new(ChamferCut::CONTROL)
+                .ring(ChamferRing::outline(color).outside(Borders::MEDIUM)),
+        )
     }
 
     /// `element` wrapped so it can carry the field ring.

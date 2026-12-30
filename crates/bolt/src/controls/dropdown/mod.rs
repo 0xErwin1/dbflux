@@ -383,7 +383,7 @@ pub struct Dropdown {
     compact_trigger: bool,
     chevron_trigger: Option<ButtonVariant>,
     toolbar_style: bool,
-    trigger_height: Rems,
+    framed_height: Option<Rems>,
     mono_label: bool,
     leading_icon: Option<IconSource>,
     label_badge: Option<BadgeLabel>,
@@ -435,7 +435,7 @@ impl Dropdown {
             compact_trigger: false,
             chevron_trigger: None,
             toolbar_style: false,
-            trigger_height: Heights::BUTTON,
+            framed_height: None,
             mono_label: false,
             leading_icon: None,
             label_badge: None,
@@ -575,11 +575,11 @@ impl Dropdown {
         self
     }
 
-    /// Height of the trigger, `Heights::BUTTON` unless set, for a trigger
-    /// inside a frame of another height: its hover fill and its click area
-    /// match the frame.
-    pub fn trigger_height(mut self, height: Rems) -> Self {
-        self.trigger_height = height;
+    /// Makes a toolbar trigger cover a select frame `height` tall that the
+    /// owner draws around it: the whole frame opens the menu, and the hover
+    /// fill follows its cut corners.
+    pub fn framed_trigger(mut self, height: Rems) -> Self {
+        self.framed_height = Some(height);
         self
     }
 
@@ -1159,7 +1159,7 @@ impl Dropdown {
             // trigger draws nothing, and its value alone rarely says what the
             // control does.
             .aria_label(self.aria_label.clone().unwrap_or_else(|| label.clone()))
-            .h(self.trigger_height)
+            .h(self.framed_height.unwrap_or(Heights::BUTTON))
             .flex()
             .items_center()
             .w_full()
@@ -1172,8 +1172,22 @@ impl Dropdown {
                     el.text_color(theme.muted_foreground).opacity(0.5)
                 })
                 .when(!disabled, |el| {
-                    el.text_color(theme.foreground)
-                        .hover(|s| s.bg(theme.accent.opacity(0.1)))
+                    let hover = theme.accent.opacity(0.1);
+
+                    el.text_color(theme.foreground).map(|el| {
+                        if self.framed_height.is_some() {
+                            el.child(
+                                Chamfer::new(ChamferCut::CONTROL)
+                                    .fill_hover(hover)
+                                    .interactive("dropdown-trigger-hover"),
+                            )
+                        } else {
+                            el.hover(|style| style.bg(hover))
+                        }
+                    })
+                })
+                .when(self.framed_height.is_some(), |el| {
+                    el.px(ChamferCut::CONTROL)
                 });
         }
 
