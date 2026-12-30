@@ -63,7 +63,7 @@ pub(super) struct FakeDatabase {
     /// calls, by the name of the call.
     pub(super) calls: Mutex<Vec<String>>,
     pub(super) bucket: super::objects::Bucket,
-    #[cfg(feature = "aws")]
+    #[cfg(feature = "aws_secrets")]
     pub(super) vault: super::vault::Vault,
     /// The read-only enforcement each raw-SQL read call carried, by the name
     /// of the call, in order.
@@ -126,7 +126,7 @@ impl FakeDatabase {
             dialect: None,
             calls: Mutex::new(Vec::new()),
             bucket: Default::default(),
-            #[cfg(feature = "aws")]
+            #[cfg(feature = "aws_secrets")]
             vault: Default::default(),
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
@@ -754,19 +754,19 @@ impl Connection for FakeConnection {
         Some(self)
     }
 
-    #[cfg(feature = "aws")]
+    #[cfg(feature = "aws_secrets")]
     fn secret_stores(&self) -> Vec<&dyn dbflux_core::SecretStoreSource> {
         self.database.vault.stores()
     }
 
-    #[cfg(feature = "aws")]
+    #[cfg(feature = "aws_secrets")]
     fn current_region(&self) -> Option<String> {
         self.database.vault.region()
     }
 
-    #[cfg(feature = "aws")]
+    #[cfg(feature = "aws_secrets")]
     fn available_regions(&self) -> Result<Vec<String>, DbError> {
-        Ok(vec!["eu-west-1".to_string(), "us-east-1".to_string()])
+        Ok(self.database.vault.regions())
     }
 
     fn language_service(&self) -> &dyn dbflux_core::LanguageService {
@@ -876,6 +876,8 @@ pub(super) struct ProfileSetup {
     pub(super) name: Option<&'static str>,
     pub(super) read_only: bool,
     pub(super) environment_rule: Option<EnvironmentRule>,
+    /// Literal value references the profile carries.
+    pub(super) value_refs: Vec<(&'static str, &'static str)>,
     /// The built-in environment the profile belongs to, if any.
     pub(super) environment: Option<dbflux_core::ConnectionEnvironment>,
     /// How long a result cursor lives; the server's default when `None`.
@@ -1027,7 +1029,7 @@ impl Harness {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let database = Arc::new(database);
 
-        #[cfg(feature = "aws")]
+        #[cfg(feature = "aws_secrets")]
         if setup.aws_stores {
             database.vault.enable("us-east-1");
         }
@@ -1047,6 +1049,14 @@ impl Harness {
         profile.read_only_flag = setup.read_only;
         profile.environment_rule_override = setup.environment_rule;
         profile.environment = setup.environment;
+        for (field, value) in &setup.value_refs {
+            profile.value_refs.insert(
+                (*field).to_string(),
+                dbflux_core::ValueRef::Literal {
+                    value: (*value).to_string(),
+                },
+            );
+        }
         if setup.via_store {
             profile.value_refs.insert(
                 "password".to_string(),
@@ -1153,11 +1163,11 @@ impl Harness {
         );
 
         let mut drivers: HashMap<String, Arc<dyn DbDriver>> = HashMap::new();
-        #[cfg(feature = "aws")]
+        #[cfg(feature = "aws_secrets")]
         let secret_driver: Option<Box<dyn DbDriver>> = setup.aws_stores.then(|| {
             Box::new(dbflux_driver_aws_secrets::AwsSecretsDriver::new()) as Box<dyn DbDriver>
         });
-        #[cfg(not(feature = "aws"))]
+        #[cfg(not(feature = "aws_secrets"))]
         let secret_driver: Option<Box<dyn DbDriver>> = None;
         let real: Box<dyn DbDriver> = if let Some(driver) = secret_driver {
             driver
@@ -1623,10 +1633,8 @@ impl Peer {
             return self.unclaimed.remove(position);
         }
         loop {
-            let frame = self
-                .read_line()
-                .await
-                .expect("the connection stays open until the answer");
+            let line = self.read_line().await;
+            let frame = line.expect("the connection stays open until the answer");
             if frame["id"] == json!(id) {
                 return frame;
             }

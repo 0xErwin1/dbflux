@@ -1000,14 +1000,32 @@ fn a_daemon_serves_an_aws_secrets_connection_in_the_region_asked_for() {
         // of the signature moves.
         let seen: Vec<String> = endpoint.requests.try_iter().collect();
         let scope = format!("/{region}/secretsmanager/aws4_request");
-        assert!(!seen.is_empty());
-        for request in &seen {
-            if request.contains("secretsmanager/aws4_request") {
-                assert!(
-                    request.contains(&scope) && request.contains(ACCESS_KEY),
-                    "{request}"
-                );
-            }
+        for target in [
+            "secretsmanager.ListSecrets",
+            "secretsmanager.GetSecretValue",
+        ] {
+            let request = seen
+                .iter()
+                .find(|head| {
+                    head.to_ascii_lowercase()
+                        .contains(&format!("x-amz-target: {}", target.to_ascii_lowercase()))
+                })
+                .unwrap_or_else(|| panic!("{target} reached the endpoint: {seen:?}"));
+            let authorization = request
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                })
+                .unwrap_or_default();
+            let key = format!("Credential={ACCESS_KEY}/");
+            assert!(
+                authorization.starts_with("AWS4-HMAC-SHA256")
+                    && authorization.contains(&key)
+                    && authorization.contains(&scope),
+                "{target} is signed with the key and region: {request}"
+            );
         }
     }
 }

@@ -1865,7 +1865,7 @@ needs no typed confirmation leaves one row on the machine: the change's own acti
 
 A change under an environment rule that asks for a typed confirmation leaves two
 rows on the machine: the challenge first, as the operation's `*_refused` action with
-outcome `refused`, error `confirmation_required` and confirmation `challenge_issued`,
+outcome `failure`, error `confirmation_required` and confirmation `challenge_issued`,
 and then, once confirmed and run, the change's own row. If the confirmation is
 declined or never sent, only the first row remains.
 
@@ -1879,21 +1879,23 @@ without recovery.
 **Values.** A value crosses only in `GetValue`'s answer, which the window asks for
 when you retrieve a value, and in `PutValue` and `Create`, when you save one. No
 listing, description, version list, confirmation or log line carries it. The
-server keeps none: the value, the base64 buffer made to encode it and the operator
-and driver-socket frame buffers are wiped once the answer is written. Memory the JSON
-decoder holds and the SSH pipes the link travels through are not wiped. An error the
-store words itself reaches the desktop as on a local connection, while the audit row
-keeps only the generic fixed text.
+server keeps none: the value, the base64 buffer made to encode it and the server's
+operator and driver-socket frame buffers are wiped once the answer is written, and
+each frame buffer wipes every allocation it releases when it grows. Memory the JSON
+decoder holds, the machine link client's read buffer and the SSH pipes the link
+travels through are not wiped. An error the store words itself reaches the desktop
+as on a local connection, while the audit row keeps only the generic fixed text.
 
 **Agents.** These requests exist only on the operator socket, which takes operator
 accounts. No MCP tool, agent session, approval or script of the server can reach
 them.
 
 **Region.** Switching the region opens another session with `OpenInRegion`. The
-server moves its own saved profile to that region and keeps its endpoint, auth
-profile, access key and egress rules; the request carries nothing but a region name,
-and the saved profile does not change. The regions offered are the ones the server's
-credentials can list.
+server moves the session's copy of the profile to that region and keeps its
+endpoint, auth profile, access key and egress rules; the request carries nothing but
+a region name, and the saved profile does not change. The region starts with a
+lowercase letter and stays in the saved profile's partition. The regions offered
+are the ones the server's credentials can list.
 
 ### Granular schema calls
 

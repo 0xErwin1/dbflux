@@ -164,6 +164,15 @@ struct AuditPlan {
     ends_with_transfer: bool,
     /// Set for a value read and a secret write, whose row is the desktop's.
     store_event: Option<secret_store::StoreEvent>,
+    /// Whether the request is one of a connection's secret stores.
+    store_request: bool,
+}
+
+/// The fixed text of a blocking driver call that panicked or could not join.
+pub(super) const BLOCKING_CALL_FAILED: &str = "the driver call failed";
+
+pub(super) fn blocking_call_error() -> ChannelError {
+    ChannelError::new(error_code::INTERNAL, BLOCKING_CALL_FAILED)
 }
 
 impl AuditPlan {
@@ -177,6 +186,7 @@ impl AuditPlan {
             target: None,
             ends_with_transfer: false,
             store_event: None,
+            store_request: false,
         }
     }
 
@@ -190,6 +200,7 @@ impl AuditPlan {
             target: None,
             ends_with_transfer: false,
             store_event: None,
+            store_request: false,
         }
     }
 }
@@ -370,7 +381,8 @@ impl OperatorServer {
             if !secret_store::is_region_name(&region) {
                 return Err(refused("that is not the name of a region"));
             }
-            if let Some(saved) = profile.config.region()
+            let saved = super::connect::saved_region(&self.state, &self.store, profile).await?;
+            if let Some(saved) = saved.as_deref()
                 && secret_store::partition_of(saved) != secret_store::partition_of(&region)
             {
                 return Err(refused(
@@ -455,7 +467,7 @@ impl OperatorServer {
                 .map(|source| source.sections().map_err(Box::new))
         })
         .await
-        .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+        .map_err(|_| blocking_call_error())?;
         let sections = match sections {
             Some(Ok(sections)) => sections,
             Some(Err(error)) => {
@@ -503,6 +515,7 @@ impl OperatorServer {
             classification: rated.class,
             environment,
         };
+        let store_request = matches!(&body, DriverRequestBody::SecretStore(_));
         let (target, store_event) = match &body {
             DriverRequestBody::SecretStore(request) => (
                 Some(secret_store::target(
@@ -528,6 +541,7 @@ impl OperatorServer {
             environment: rating.environment_text(),
             ends_with_transfer,
             store_event: None,
+            store_request,
         };
 
         // Raw text that reads like a change meets the rules of a change
@@ -614,7 +628,7 @@ impl OperatorServer {
         } = prepared;
         let Planned { ready, mut audit } = planned;
         // Once the connection call starts the store may have changed data.
-        let reached_store = audit.store_event.is_some() && ready.is_ok();
+        let reached_store = audit.store_request && ready.is_ok();
         let mut transfer_notice = None;
         let mut transfer_recorded = false;
         let outcome = match ready {
@@ -815,7 +829,7 @@ impl OperatorServer {
                     call::call(connection.as_ref(), body, read_only)
                 })
                 .await
-                .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))?;
+                .map_err(|_| blocking_call_error())?;
                 match shape {
                     ResultShape::Browse => Ok(self.paged(session, features, body, MAX_PAGE_ROWS)),
                     ResultShape::None | ResultShape::Statement { .. } => {
@@ -927,7 +941,7 @@ impl OperatorServer {
         };
         tokio::task::spawn_blocking(move || call(connection))
             .await
-            .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
+            .map_err(|_| blocking_call_error())
     }
 }
 

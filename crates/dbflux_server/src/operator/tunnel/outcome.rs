@@ -66,16 +66,14 @@ impl OperatorServer {
             Ok(_) => (None, None),
             Err(failure) => (
                 Some(failure.code),
-                Some(match audit.store_event.as_ref() {
-                    Some(_) if after_store_error => {
-                        secret_store::reached_error_text(*changes).to_string()
-                    }
-                    _ => failure.message.clone(),
+                Some(if after_store_error {
+                    secret_store::reached_error_text(*changes).to_string()
+                } else {
+                    failure.message.clone()
                 }),
             ),
         };
-        let fixed_error = (audit.store_event.is_some() && after_store_error)
-            .then(|| secret_store::reached_error_text(*changes));
+        let fixed_error = after_store_error.then(|| secret_store::reached_error_text(*changes));
         let records_here = records_request_row(audit, failure_code.is_some(), *transfer_recorded);
         if records_here {
             let row = audit::StatementOutcome {

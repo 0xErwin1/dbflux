@@ -79,7 +79,7 @@ mod reads;
 mod relaxed;
 #[cfg(feature = "postgres")]
 mod schema;
-#[cfg(feature = "aws")]
+#[cfg(all(feature = "postgres", feature = "aws_secrets"))]
 mod secret_store;
 #[cfg(feature = "postgres")]
 mod server_identity;
@@ -113,7 +113,7 @@ mod tasks;
 mod tunnel;
 #[cfg(feature = "postgres")]
 mod tunnel_policy;
-#[cfg(feature = "aws")]
+#[cfg(all(feature = "postgres", feature = "aws_secrets"))]
 mod vault;
 
 #[test]

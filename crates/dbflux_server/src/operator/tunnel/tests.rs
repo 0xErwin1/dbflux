@@ -12,6 +12,7 @@ fn row_ending_with_transfer() -> AuditPlan {
         target: None,
         ends_with_transfer: true,
         store_event: None,
+        store_request: false,
     }
 }
 

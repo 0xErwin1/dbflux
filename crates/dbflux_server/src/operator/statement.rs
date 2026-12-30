@@ -506,11 +506,9 @@ pub(super) async fn run_query_with_handle(
         .map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| error.to_string())
-    .flatten();
+    .map_err(|_| super::tunnel::blocking_call_error())?
+    .map_err(|message| ChannelError::new(error_code::EXECUTION_FAILED, message))?;
 
-    match outcome {
-        Ok((handle, result)) => Ok((QueryResultSetsDto::from(&result), handle)),
-        Err(message) => Err(ChannelError::new(error_code::EXECUTION_FAILED, message)),
-    }
+    let (handle, result) = outcome;
+    Ok((QueryResultSetsDto::from(&result), handle))
 }

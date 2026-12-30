@@ -72,6 +72,9 @@ impl SecretStoreSource for Store {
 
     fn list(&self, request: &SecretListRequest) -> Result<SecretListPage, DbError> {
         self.record("list");
+        if request.name_filter.as_deref() == Some("panic") {
+            panic!("the store panicked listing {MARKER}");
+        }
         let count = if request.name_filter.as_deref() == Some("busy") {
             10_001
         } else {
@@ -86,6 +89,9 @@ impl SecretStoreSource for Store {
 
     fn describe(&self, name: &str) -> Result<SecretDetails, DbError> {
         self.record(format!("describe:{name}"));
+        if name == "panic" {
+            panic!("the store panicked describing {MARKER}");
+        }
         Ok(SecretDetails {
             summary: SecretSummary::new(name),
             ..SecretDetails::default()
@@ -141,6 +147,9 @@ impl SecretStoreSource for Store {
 
     fn list_versions(&self, name: &str) -> Result<Vec<SecretVersionInfo>, DbError> {
         self.record(format!("list_versions:{name}"));
+        if name == "panic" {
+            panic!("the store panicked listing versions of {MARKER}");
+        }
         Ok(vec![SecretVersionInfo {
             id: "v2".to_string(),
             is_current: true,
@@ -228,6 +237,8 @@ impl SecretStoreSource for Store {
 pub(super) struct Vault {
     enabled: AtomicBool,
     region: Mutex<Option<String>>,
+    panic_stores: AtomicBool,
+    panic_regions: AtomicBool,
     flat: Store,
     tree: Store,
 }
@@ -240,6 +251,8 @@ impl Default for Vault {
         Self {
             enabled: AtomicBool::new(false),
             region: Mutex::new(None),
+            panic_stores: AtomicBool::new(false),
+            panic_regions: AtomicBool::new(false),
             flat: Store::new(
                 FLAT,
                 common | Can::VERSIONS | Can::VERSION_LABELS | Can::ROTATION | Can::SOFT_DELETE,
@@ -272,11 +285,29 @@ impl Vault {
             .clone()
     }
 
+    pub(super) fn panic_stores(&self) {
+        self.panic_stores.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn panic_regions(&self) {
+        self.panic_regions.store(true, Ordering::SeqCst);
+    }
+
     pub(super) fn stores(&self) -> Vec<&dyn SecretStoreSource> {
+        if self.panic_stores.load(Ordering::SeqCst) {
+            panic!("the connection panicked listing stores {MARKER}");
+        }
         if !self.enabled.load(Ordering::SeqCst) {
             return Vec::new();
         }
         vec![&self.flat, &self.tree]
+    }
+
+    pub(super) fn regions(&self) -> Vec<String> {
+        if self.panic_regions.load(Ordering::SeqCst) {
+            panic!("the connection panicked listing regions {MARKER}");
+        }
+        vec!["eu-west-1".to_string(), "us-east-1".to_string()]
     }
 
     /// What reached the two stores, in order within each.

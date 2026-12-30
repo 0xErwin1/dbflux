@@ -741,3 +741,103 @@ fn a_notice_the_machine_wrote_is_cut_to_printable_text_before_it_is_shown() {
 
     assert_eq!(sink.unaudited()[0].detail, "gone [31m red");
 }
+
+/// A transport that answers the close of a dropped session from a script.
+struct CloseTransport {
+    replies: std::sync::Mutex<std::collections::VecDeque<OperatorReply>>,
+    closes: std::sync::atomic::AtomicUsize,
+}
+
+impl CloseTransport {
+    fn new(replies: Vec<OperatorReply>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into()),
+            closes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn closes(&self) -> usize {
+        self.closes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::transport::RemoteTransport for CloseTransport {
+    fn request(&self, op: OperatorOp) -> Result<OperatorReply, crate::transport::TransportError> {
+        assert!(matches!(op, OperatorOp::CloseSession { .. }), "{op:?}");
+        self.closes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self
+            .replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+            .unwrap_or(OperatorReply::SessionClosed {
+                session_id: "s-1".to_string(),
+            }))
+    }
+}
+
+fn wait_for_closes(transport: &CloseTransport, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while transport.closes() < expected && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(transport.closes(), expected);
+}
+
+fn dropped_tunnel(transport: std::sync::Arc<CloseTransport>) -> Tunnel {
+    Tunnel::new(
+        transport,
+        "vps".to_string(),
+        "prod".to_string(),
+        None,
+        "s-1".to_string(),
+        None,
+        None,
+    )
+    .closing_when_dropped()
+}
+
+#[test]
+fn a_rate_limited_close_of_a_dropped_session_is_sent_again() {
+    let transport = CloseTransport::new(vec![
+        error(error_code::RATE_LIMITED, "slow down"),
+        OperatorReply::SessionClosed {
+            session_id: "s-1".to_string(),
+        },
+    ]);
+
+    drop(dropped_tunnel(transport.clone()));
+
+    wait_for_closes(&transport, 2);
+}
+
+#[test]
+fn a_close_of_a_dropped_session_never_waits_long_on_rate_limits() {
+    let transport = CloseTransport::new(vec![error(error_code::RATE_LIMITED, "slow down"); 50]);
+
+    drop(dropped_tunnel(transport.clone()));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if transport.closes() > 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // It retries a bounded few times, then gives the session up.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(transport.closes() > 1, "rate limits are retried");
+    assert!(transport.closes() <= 10, "the retry is bounded");
+}
+
+#[test]
+fn a_session_already_gone_is_not_closed_again() {
+    let transport = CloseTransport::new(vec![error(error_code::SESSION_NOT_FOUND, "gone")]);
+
+    drop(dropped_tunnel(transport.clone()));
+
+    wait_for_closes(&transport, 1);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(transport.closes(), 1);
+}

@@ -984,3 +984,123 @@ async fn a_dead_hop_keeps_its_error_for_a_read_and_a_change() {
         assert_eq!(harness.audit_rows().await.len(), before + 1);
     }
 }
+
+/// A panic in any read of the store works answers and records the fixed text
+/// of a read, never the panic's words or a value.
+#[tokio::test]
+async fn a_panic_in_a_store_read_answers_and_records_the_fixed_text() {
+    capture_logs();
+    const STORE_AFTER: &str = "the store request failed after it reached the store";
+    let (harness, mut peer, session) = open(setup()).await;
+    send(&mut peer, &session, json!("Stores")).await;
+
+    let cases = [
+        json!({"Describe": {"store_id": FLAT, "name": "panic"}}),
+        json!({"List": {"store_id": FLAT, "request": {
+            "recursive": false, "name_filter": "panic",
+        }}}),
+        json!({"Versions": {"store_id": FLAT, "name": "panic"}}),
+    ];
+    for request in cases {
+        let before = harness.audit_rows().await.len();
+        let answer = send(&mut peer, &session, request.clone()).await;
+        let failure = &answer["body"]["SecretStore"]["Failed"]["failure"];
+        assert_eq!(failure["kind"], "QueryFailed", "{request}: {answer}");
+        assert_eq!(failure["message"], STORE_AFTER, "{request}: {answer}");
+        assert!(!answer.to_string().contains(MARKER), "{answer}");
+        assert_eq!(harness.audit_rows().await.len(), before + 1, "{request}");
+        let row = last_row(&harness).await;
+        assert_eq!(row.error_message.as_deref(), Some(STORE_AFTER), "{row:?}");
+        assert!(!format!("{row:?}").contains(MARKER), "{row:?}");
+    }
+
+    let (harness, mut peer, session) = open(setup()).await;
+    send(&mut peer, &session, json!("Stores")).await;
+    harness.database.vault.panic_stores();
+    harness.database.vault.panic_regions();
+    for request in [json!("Stores"), json!("Regions")] {
+        let answer = send(&mut peer, &session, request.clone()).await;
+        let failure = &answer["body"]["SecretStore"]["Failed"]["failure"];
+        assert_eq!(failure["kind"], "QueryFailed", "{request}: {answer}");
+        assert_eq!(failure["message"], STORE_AFTER, "{request}: {answer}");
+        assert!(!answer.to_string().contains(MARKER), "{answer}");
+    }
+
+    let records = RECORDS.lock().expect("records");
+    for record in records.iter() {
+        assert!(!record.contains(MARKER), "{record}");
+    }
+}
+
+/// The region asked for wins over a `region` value reference of the saved
+/// profile; every other reference still resolves.
+#[tokio::test]
+async fn the_asked_region_wins_over_a_region_value_reference() {
+    let (harness, mut peer, session) = open(ProfileSetup {
+        value_refs: vec![("region", "us-west-2"), ("password", "fake-ref-password")],
+        ..setup()
+    })
+    .await;
+
+    let answer = send(&mut peer, &session, open_in("eu-west-1")).await;
+    assert!(answer["body"]["SessionOpened"].is_object(), "{answer}");
+    send(&mut peer, &session, json!("Stores")).await;
+
+    let logins = harness.database.own_logins.lock().expect("logins");
+    let (config, password) = logins.first().expect("the driver connected");
+    assert_eq!(
+        config.region(),
+        Some("eu-west-1"),
+        "the region asked for reaches the driver: {config:?}"
+    );
+    assert_eq!(password.as_deref(), Some("fake-ref-password"));
+}
+
+/// A panic in a statement's driver call answers and records only fixed text,
+/// never a value or a query the panic quotes.
+#[tokio::test]
+async fn a_panic_in_a_statement_never_carries_its_words() {
+    capture_logs();
+    let database = FakeDatabase::new().with_executor(|_| panic!("the driver panicked on {MARKER}"));
+    let harness = Harness::start_with(database, setup()).await;
+    let mut peer = harness.full_peer().await;
+    let session = peer.open_session(&harness.profile_id).await;
+
+    let answer = peer.execute(&session, "SELECT 1").await;
+
+    assert!(!answer.to_string().contains(MARKER), "{answer}");
+    assert_eq!(answer["message"], "the driver call failed", "{answer}");
+    let row = last_row(&harness).await;
+    assert!(!format!("{row:?}").contains(MARKER), "{row:?}");
+    assert_eq!(
+        row.error_message.as_deref(),
+        Some("the driver call failed"),
+        "{row:?}"
+    );
+    for record in RECORDS.lock().expect("records").iter() {
+        assert!(!record.contains(MARKER), "{record}");
+    }
+}
+
+/// A region value reference of the saved profile cannot let a region of
+/// another partition pass the guard; other references still resolve.
+#[tokio::test]
+async fn a_region_reference_cannot_move_the_guard_to_another_partition() {
+    let (harness, mut peer, session) = open(ProfileSetup {
+        value_refs: vec![("region", "cn-north-1"), ("password", "fake-ref-password")],
+        ..setup()
+    })
+    .await;
+
+    let answer = send(&mut peer, &session, open_in("eu-west-1")).await;
+
+    assert_eq!(answer["code"], "invalid_request", "{answer}");
+    assert!(
+        harness
+            .database
+            .own_logins
+            .lock()
+            .expect("logins")
+            .is_empty()
+    );
+}

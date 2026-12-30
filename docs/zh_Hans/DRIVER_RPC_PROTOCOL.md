@@ -325,11 +325,11 @@ v1.12 分块读写对象，变体追加在 `ObjectStore` 内部枚举的末尾�
 
 失败的请求以 `Failed { failure, refused }` 应答：`failure` 包含错误的种类、消息以及能否重试，`refused` 表示在调用存储之前已有规则拒绝了该请求。
 
-**值。** 值只在 `GetValue` 的应答以及 `PutValue` 和 `Create` 中传输，形式为 `Text` 或 `Binary`（驱动套接字上为原始字节，消息为 JSON 时为 base64）。两端都用 `Debug` 中隐藏、释放时擦除的类型保存它。一个请求或应答最多携带 1 MiB 的值。错误中会清除请求提交过的内容。
+**值。** 值只在 `GetValue` 的应答以及 `PutValue` 和 `Create` 中传输，形式为 `Text`（普通字符串）或 `Binary`（驱动套接字上为原始字节，消息为 JSON 时为 base64）。两端都用 `Debug` 中隐藏、释放时擦除的类型保存它。一个请求或应答最多携带 1 MiB 的值。错误中会清除载荷、描述和标签值，而不是请求发送的全部内容。
 
 **上限。** 一次列表最多包含 10,000 个条目和子路径，版本列表最多 10,000 个版本，区域列表最多 1,000 个；超出时直接失败，而不是截断。
 
-**区域。** 当服务器保存着配置时，其客户端发送 `OpenInRegion` 以代替 `OpenSession`。服务器把已保存的配置移到该区域，其余保持不变；区域必须是区域名称（小写字母、数字和连字符，最多 32 个字符）。外部驱动宿主不处理该请求。
+**区域。** 当服务器保存着配置时，其客户端发送 `OpenInRegion` 以代替 `OpenSession`。服务器把会话的配置副本移到该区域，其余保持不变，已保存的配置不变；区域必须以小写字母开头并与已保存的配置处于同一分区（小写字母、数字和连字符，最多 32 个字符）。外部驱动宿主不处理该请求。
 
 对于协商了更旧次版本号的会话，宿主以 `VersionMismatch`（`secret store requests require driver RPC protocol 1.13 or newer`）拒绝这些请求。在这样的会话中，`IpcConnection` 会清除 `SECRET_STORE` 和 `REGION_SWITCH`，且不发送任何内容。`IpcConnection` 在会话打开时发送一次 `Stores`。
 

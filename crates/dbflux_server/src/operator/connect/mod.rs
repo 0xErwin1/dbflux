@@ -314,7 +314,7 @@ fn unresolved(lock_observed: &AtomicBool, error: &PipelineError) -> ChannelError
 
 /// The profile's value refs, resolved through the same registry the MCP layer
 /// uses, which on this daemon holds the encrypted store (C5).
-async fn resolve_values(
+pub(super) async fn resolve_values(
     state: &ServerState,
     store: &SecretStoreHandle,
     profile: &ConnectionProfile,
@@ -366,4 +366,23 @@ fn tunnel_secret(
             ),
         }),
     }
+}
+
+/// The region the profile would open without an override: a `region` value
+/// reference wins over the config's own region, as it does when resolved.
+pub(super) async fn saved_region(
+    state: &ServerState,
+    store: &SecretStoreHandle,
+    profile: &ConnectionProfile,
+) -> Result<Option<String>, ChannelError> {
+    let Some(region_ref) = profile.value_refs.get("region") else {
+        return Ok(profile.config.region().map(str::to_string));
+    };
+    let mut probe = profile.clone();
+    probe.value_refs.clear();
+    probe
+        .value_refs
+        .insert("region".to_string(), region_ref.clone());
+    let (resolved, _) = resolve_values(state, store, &probe).await?;
+    Ok(resolved.config.region().map(str::to_string))
 }

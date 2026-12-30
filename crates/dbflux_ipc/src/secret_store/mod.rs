@@ -280,6 +280,49 @@ mod tests {
             ),
         ];
 
+        let sentinel = "sentinel-9d4e-value";
+        let sentinels = [
+            SecretStoreRequest::Create {
+                store_id: "flat".to_string(),
+                request: CreateRequest {
+                    name: "app/db".to_string(),
+                    payload: WirePayload(dbflux_core::SecretPayload::Text(
+                        sentinel.to_string().into(),
+                    )),
+                    description: Some(sentinel.to_string()),
+                    value_type: None,
+                    tier: None,
+                    encryption_key: None,
+                    tags: vec![dbflux_core::SecretTag::new("team", sentinel)],
+                },
+            },
+            SecretStoreRequest::PutValue {
+                store_id: "flat".to_string(),
+                name: "app/db".to_string(),
+                payload: WirePayload(dbflux_core::SecretPayload::Text(
+                    sentinel.to_string().into(),
+                )),
+                stage: None,
+            },
+            SecretStoreRequest::UpdateTags {
+                store_id: "flat".to_string(),
+                update: dbflux_core::SecretTagsUpdate::new("app/db")
+                    .set("team", sentinel)
+                    .remove("old"),
+            },
+            SecretStoreRequest::UpdateDescription {
+                store_id: "flat".to_string(),
+                update: dbflux_core::SecretDescriptionUpdate::new("app/db", sentinel),
+            },
+        ];
+        for request in sentinels {
+            let summary = request.summary();
+            assert!(
+                !summary.contains(sentinel),
+                "{summary} must not carry the submitted sentinel"
+            );
+        }
+
         for (request, expected) in cases {
             let summary = request.summary();
             for part in expected {

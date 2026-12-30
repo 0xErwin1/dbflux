@@ -467,11 +467,11 @@ Un host rechaza estas solicitudes en una sesión que negoció una versión menor
 
 Una solicitud que falla se responde con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén.
 
-**Valores.** Un valor viaja solo en la respuesta de `GetValue` y en `PutValue` y `Create`, como `Text` o `Binary` (bytes sin codificar en el socket del driver, base64 donde los mensajes son JSON). Ambos lados lo guardan en tipos que `Debug` oculta y que se borran al liberarse. Una solicitud o respuesta lleva como máximo 1 MiB de valor. De los errores se elimina lo que la solicitud envió.
+**Valores.** Un valor viaja solo en la respuesta de `GetValue` y en `PutValue` y `Create`, como `Text` (una cadena simple) o `Binary` (bytes sin codificar en el socket del driver, base64 donde los mensajes son JSON). Ambos lados lo guardan en tipos que `Debug` oculta y que se borran al liberarse. Una solicitud o respuesta lleva como máximo 1 MiB de valor. De los errores se eliminan los payloads, las descripciones y los valores de las etiquetas, no todo lo que envió la solicitud.
 
 **Límites.** Un listado contiene como máximo 10.000 entradas y subrutas, una lista de versiones 10.000 versiones y una de regiones 1.000; por encima de eso falla en lugar de recortarse.
 
-**Región.** Un cliente de un servidor que guarda el perfil envía `OpenInRegion` en lugar de `OpenSession`. El servidor mueve el perfil guardado a esa región y conserva todo lo demás; la región debe ser un nombre de región (letras minúsculas, dígitos y guiones, 32 como máximo). Un host de driver externo no la atiende.
+**Región.** Un cliente de un servidor que guarda el perfil envía `OpenInRegion` en lugar de `OpenSession`. El servidor mueve la copia de la sesión del perfil a esa región y conserva todo lo demás; el perfil guardado no cambia. La región debe ser un nombre de región que empiece con una letra minúscula y siga en la partición del perfil guardado (letras minúsculas, dígitos y guiones, 32 como máximo). Un host de driver externo no la atiende.
 
 Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). En una sesión así `IpcConnection` retira `SECRET_STORE` y `REGION_SWITCH` y no envía nada. `IpcConnection` envía `Stores` una vez al abrir la sesión.
 

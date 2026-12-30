@@ -12,9 +12,6 @@ use super::super::audit::AuditTarget;
 
 const MAX_REGION_LENGTH: usize = 32;
 
-/// Whether `region` is shaped like a cloud region name. A driver puts it into
-/// the host name of the service, so nothing that could name another host gets
-/// that far.
 /// The partition a region belongs to. The same explicit prefix rule the AWS
 /// drivers of this repository use; the AWS crates carry no partition table.
 pub(super) fn partition_of(region: &str) -> &'static str {
@@ -38,6 +35,9 @@ fn audit_name(name: &str) -> &str {
     }
 }
 
+/// Whether `region` is shaped like a cloud region name. A driver puts it into
+/// the host name of the service, so nothing that could name another host gets
+/// that far.
 pub(super) fn is_region_name(region: &str) -> bool {
     region.len() <= MAX_REGION_LENGTH
         && region.starts_with(|first: char| first.is_ascii_lowercase())
@@ -56,6 +56,9 @@ pub(in crate::operator) fn in_region(
     let config = driver?.with_region(&profile.config, region)?;
     let mut moved = profile.clone();
     moved.config = config;
+    // A value reference for `region` resolves after the move and would
+    // overwrite the region asked for; every other reference still resolves.
+    moved.value_refs.remove("region");
     Some(moved)
 }
 

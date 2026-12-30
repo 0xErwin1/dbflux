@@ -60,6 +60,11 @@ const MAX_CHALLENGES: usize = 3;
 const RATE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const MAX_RATE_WAITS: usize = 300;
 
+/// How a dropped session's close retries when the machine is rate limiting:
+/// a few short waits with a small backoff, so the thread ends soon.
+const CLOSE_RATE_WAITS: usize = 4;
+const CLOSE_RATE_FIRST: std::time::Duration = std::time::Duration::from_millis(25);
+
 pub(crate) struct Tunnel {
     /// Set while the session on the machine is to be closed with this tunnel.
     close_on_drop: std::sync::atomic::AtomicBool,
@@ -423,13 +428,51 @@ impl Drop for Tunnel {
         // thread.
         let spawned = std::thread::Builder::new()
             .name("close-region-session".to_string())
-            .spawn(move || {
-                if let Err(error) = transport.request(OperatorOp::CloseSession { session_id }) {
-                    log::debug!("could not close a session a region switch left: {error}");
-                }
-            });
+            .spawn(move || close_dropped_session(transport, &session_id));
         if let Err(error) = spawned {
             log::warn!("could not start the close of a session a region switch left: {error}");
+        }
+    }
+}
+
+/// Closes the session a dropped connection left. A rate-limited reply is sent
+/// again after a short bounded wait; a session already gone is closed; any
+/// other answer is logged.
+fn close_dropped_session(transport: Arc<dyn RemoteTransport>, session_id: &str) {
+    let mut wait = CLOSE_RATE_FIRST;
+    for attempt in 0..=CLOSE_RATE_WAITS {
+        let reply = transport.request(OperatorOp::CloseSession {
+            session_id: session_id.to_string(),
+        });
+        match reply {
+            Ok(OperatorReply::SessionClosed { .. }) => return,
+            Ok(OperatorReply::Error { code, .. }) if code == error_code::SESSION_NOT_FOUND => {
+                return;
+            }
+            Ok(OperatorReply::Error { code, message, .. }) if code == error_code::RATE_LIMITED => {
+                if attempt == CLOSE_RATE_WAITS {
+                    log::warn!(
+                        "closing a session a region switch left stayed rate limited: {message}"
+                    );
+                    return;
+                }
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(200));
+            }
+            Ok(OperatorReply::Error { code, message, .. }) => {
+                log::warn!(
+                    "closing a session a region switch left was refused ({code}): {message}"
+                );
+                return;
+            }
+            Ok(_) => {
+                log::warn!("closing a session a region switch left got an unexpected reply");
+                return;
+            }
+            Err(error) => {
+                log::debug!("could not close a session a region switch left: {error}");
+                return;
+            }
         }
     }
 }
