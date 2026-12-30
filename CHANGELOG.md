@@ -50,6 +50,7 @@ All notable changes to DBFlux will be documented in this file.
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts
 - The border of inputs, selects, cards and dialogs now follows the cut corners instead of breaking off at them
+- Fields that were still drawn with a square frame (dialog and wizard inputs, query builder fields and selects, search fields, date pickers, file pickers and multi-line editors) now have the cut shape of the other fields
 - On Linux, the context menu of the code editor and of text fields now looks like every other menu of the app
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor
 - The cancel and dismiss buttons of the tasks panel no longer overflow their rows, and **Clear finished** is a smaller text button

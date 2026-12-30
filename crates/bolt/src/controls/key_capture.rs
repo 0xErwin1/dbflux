@@ -14,9 +14,9 @@ use gpui::{
 };
 use gpui_component::ActiveTheme;
 
-use crate::primitives::{Chamfer, ChamferRing};
+use crate::controls::field_shape;
 use crate::selector::id_selector;
-use crate::tokens::{ChamferCut, ChromeColors, Fields};
+use crate::tokens::Fields;
 
 /// The handler a host supplies to [`KeyCapture::start`]: it is invoked once
 /// with the captured chord and the string a config file can store — the same
@@ -163,12 +163,7 @@ impl Render for KeyCapture {
             KeyCaptureState::Capturing { hint, .. } => (hint.clone(), true),
         };
 
-        let mut shape = Chamfer::new(ChamferCut::INPUT)
-            .fill(theme.secondary)
-            .border(theme.border);
-        if capturing {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
+        let shape = field_shape(theme.secondary, theme.border, capturing, false, cx);
 
         div()
             .id(self.id.clone())

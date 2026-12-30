@@ -111,6 +111,7 @@ impl QueryBuilderPanel {
                     .items(fn_items)
                     .selected_index(fn_selected)
                     .toolbar_style(true)
+                    .trigger_height(dbflux_components::tokens::Heights::ROW_COMPACT)
             });
 
             let fn_sub = cx.subscribe(

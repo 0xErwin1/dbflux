@@ -487,9 +487,13 @@ impl Workspace {
         let divider = cx.theme().table_row_border;
         let muted = cx.theme().muted_foreground;
 
-        let rows = start_actions()
+        let actions = start_actions();
+        let last = actions.len().saturating_sub(1);
+
+        let rows = actions
             .into_iter()
-            .map(|action| {
+            .enumerate()
+            .map(|(index, action)| {
                 let workspace = cx.entity().clone();
                 let command = action.command;
 
@@ -500,8 +504,8 @@ impl Workspace {
                     .gap(ShellMetrics::START_ROW_GAP)
                     .h(ShellMetrics::START_ROW_HEIGHT)
                     .px(ShellMetrics::CARD_PADDING_X)
-                    .border_b_1()
-                    .border_color(divider)
+                    // The card's own cut border closes the last row.
+                    .when(index < last, |row| row.border_b_1().border_color(divider))
                     .child(
                         Icon::new(action.icon)
                             .size(ShellMetrics::START_ROW_ICON)
@@ -527,6 +531,8 @@ impl Workspace {
         let muted = theme.muted_foreground;
         let strong = dbflux_components::tokens::ChromeColors::strong(theme);
 
+        let last = recent.len().saturating_sub(1);
+
         let rows = recent
             .into_iter()
             .enumerate()
@@ -541,8 +547,7 @@ impl Workspace {
                     .gap(ShellMetrics::RECENT_ROW_GAP)
                     .h(ShellMetrics::RECENT_ROW_HEIGHT)
                     .px(ShellMetrics::CARD_PADDING_X)
-                    .border_b_1()
-                    .border_color(divider)
+                    .when(index < last, |row| row.border_b_1().border_color(divider))
                     .child(
                         Icon::new(AppIcon::File)
                             .size(ShellMetrics::RECENT_ROW_ICON)

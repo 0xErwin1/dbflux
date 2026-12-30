@@ -4,8 +4,9 @@ use gpui::prelude::*;
 use gpui::{App, ClickEvent, ElementId, Rems, Role, SharedString, Window, div};
 use gpui_component::ActiveTheme;
 
-use super::{field_shape, field_shell};
+use super::field_shell;
 use crate::composites::ShellIcons;
+use crate::controls::field_shape;
 use crate::icon::IconSource;
 use crate::primitives::{Icon, Kbd};
 use crate::selector::id_selector;
@@ -107,7 +108,13 @@ impl RenderOnce for SearchTrigger {
             .role(Role::Button)
             .aria_label(name)
             .cursor_pointer()
-            .child(field_shape(&theme, theme.border))
+            .child(field_shape(
+                theme.background,
+                theme.border,
+                false,
+                false,
+                cx,
+            ))
             .child(
                 div().flex_none().child(
                     Icon::new(icon)

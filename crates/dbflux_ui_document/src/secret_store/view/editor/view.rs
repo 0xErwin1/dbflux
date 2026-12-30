@@ -7,13 +7,13 @@
 //! the footer carry counts, sizes and the version id, never the text.
 
 use dbflux_app::keymap::Command;
-use dbflux_components::controls::Button;
+use dbflux_components::controls::{Button, FieldFrame};
 use dbflux_components::fonts;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, SegmentedControl, SegmentedItem, Text,
+    Badge, BadgeTone, BannerBlock, BannerVariant, SegmentedControl, SegmentedItem, Text,
 };
-use dbflux_components::tokens::{ChamferCut, DocumentMetrics, SecretStoreMetrics};
+use dbflux_components::tokens::{DocumentMetrics, SecretStoreMetrics, Spacing};
 use dbflux_components::vim::VimBinding;
 use dbflux_core::secrecy::ExposeSecret;
 use gpui::prelude::*;
@@ -222,7 +222,6 @@ impl SecretView {
 
         let theme = cx.theme();
         let background = theme.background;
-        let border = theme.border;
         let input_id = edit.editor.entity_id();
         let saving = edit.saving;
         let focus = edit.focus.clone();
@@ -235,7 +234,9 @@ impl SecretView {
             .min_w_0()
             .aria_hidden(true)
             .frame_redacted(true)
-            .bg(background)
+            // A capped editor sits in a field frame that paints the ground; a
+            // fill of its own would cover the frame's cut corners.
+            .when(fill, |editor| editor.bg(background))
             .child(
                 edit.vim
                     .editor(saving || self.draft_is_locked())
@@ -259,12 +260,9 @@ impl SecretView {
             return body.size_full().into_any_element();
         }
 
-        div()
-            .h(line_height * VIEWER_VISIBLE_LINES)
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(border)
+        FieldFrame::area()
+            .focus_within(&edit.editor.read(cx).focus_handle(cx))
+            .h(line_height * VIEWER_VISIBLE_LINES + Spacing::XS * 2.0)
             .child(body)
             .into_any_element()
     }

@@ -444,12 +444,9 @@ impl Sidebar {
                     .pt(Spacing::SM)
                     .child(Text::caption(subtitle).font_size(FontSizes::XS)),
             )
-            .child(
-                div()
-                    .px(Spacing::MD)
-                    .py(Spacing::SM)
-                    .child(Input::new(&picker.filter_input).cleanable(true)),
-            )
+            .child(div().px(Spacing::MD).py(Spacing::SM).child(
+                dbflux_components::controls::Input::new(&picker.filter_input).cleanable(true),
+            ))
             .child(
                 div()
                     .flex()

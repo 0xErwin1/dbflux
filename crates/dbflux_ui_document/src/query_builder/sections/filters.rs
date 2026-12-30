@@ -498,15 +498,14 @@ fn remove_button(
         .on_click(on_click)
 }
 
-/// Wraps a dropdown trigger in a bordered, themed chip so the selected
-/// label and the chevron read as a single discrete control.
-fn comparator_chip(dropdown: Entity<Dropdown>, _cx: &mut Context<QueryBuilderPanel>) -> gpui::Div {
+/// The comparator of a filter row, in the select field shape.
+fn comparator_chip(dropdown: Entity<Dropdown>, cx: &mut Context<QueryBuilderPanel>) -> gpui::Div {
     use gpui::prelude::*;
 
     div()
         .w(BuilderMetrics::FILTER_COMPARATOR_WIDTH)
         .flex_shrink_0()
-        .child(dropdown)
+        .child(super::compact_select(dropdown, cx))
 }
 
 fn path_id(prefix: &str, path: &[usize]) -> ElementId {

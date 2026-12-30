@@ -1,12 +1,12 @@
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_app::sync::worker::Reason;
 use dbflux_components::composites::help;
-use dbflux_components::controls::{Button, Checkbox, Input, InputIndentInline, InputOutdentInline};
+use dbflux_components::controls::{
+    Button, Checkbox, FieldFrame, Input, InputIndentInline, InputOutdentInline,
+};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{Modal, ModalVariant};
-use dbflux_components::primitives::{
-    BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon, Text, TitleLook,
-};
+use dbflux_components::primitives::{BannerBlock, BannerVariant, Chamfer, Icon, Text, TitleLook};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, ModalMetrics, Spacing, ui};
 use dbflux_storage::SyncCollection;
 use dbflux_ui_base::keymap::shortcut_label;
@@ -692,25 +692,12 @@ impl FlowDialog {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let focused = words.read(cx).focus_handle(cx).contains_focused(window, cx);
         let theme = cx.theme();
-        let border = if error.is_some() {
-            theme.danger
-        } else {
-            theme.border
-        };
-        let tint = ChromeColors::tint(theme);
-        let background = theme.background;
         let danger = theme.danger;
-
-        let mut frame = Chamfer::new(ChamferCut::CONTROL)
-            .fill(background)
-            .border(border);
-        if error.is_some() {
-            frame = frame.ring(ChamferRing::outline(danger));
-        } else if focused {
-            frame = frame.ring(ChamferRing::focus(tint));
-        }
+        let frame = FieldFrame::area()
+            .focused(words.read(cx).focus_handle(cx).contains_focused(window, cx))
+            .error(error.is_some())
+            .ringed_errors();
         let area = div()
             .debug_selector(|| "sync-words-input".to_owned())
             .id("sync-words-input")
@@ -725,14 +712,15 @@ impl FlowDialog {
                 cx.stop_propagation();
                 window.focus_prev(cx);
             })
-            .child(frame)
             .child(
-                Textarea::new(words)
-                    .appearance(false)
-                    .redacted(true)
-                    .disabled(busy)
-                    .aria_label(dbflux_i18n::t!("sync.recovery.words"))
-                    .h(ui(88.0)),
+                frame.child(
+                    Textarea::new(words)
+                        .appearance(false)
+                        .redacted(true)
+                        .disabled(busy)
+                        .aria_label(dbflux_i18n::t!("sync.recovery.words"))
+                        .h(ui(88.0)),
+                ),
             );
         let caption = error.map(|error| {
             div()

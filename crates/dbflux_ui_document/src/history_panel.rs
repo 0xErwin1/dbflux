@@ -12,7 +12,7 @@ use dbflux_components::actions::{
     Cancel, Delete, Execute, FocusSearch, Rename, SaveQuery, SelectNext, SelectPrev, ToggleFavorite,
 };
 use dbflux_components::composites::PopoverState;
-use dbflux_components::controls::{Button, GpuiInput as Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, SegmentedControl, SegmentedItem, Text};
 use dbflux_components::tokens::{ChromeColors, Heights, HistoryPanelMetrics, Radii};
@@ -27,7 +27,6 @@ use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::Sizable;
 use uuid::Uuid;
 
 #[derive(Clone)]

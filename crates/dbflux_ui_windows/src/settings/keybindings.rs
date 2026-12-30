@@ -4,13 +4,13 @@ use dbflux_app::keymap::{
     BindingSlot, ContextId, KeySequence, KeymapOverrides, RecordingState, default_slots,
 };
 use dbflux_components::composites::ListRow;
-use dbflux_components::controls::{Button, Checkbox, Input};
+use dbflux_components::controls::{Button, Checkbox, FieldFrame, Input};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::Text;
 use dbflux_components::primitives::{
-    Badge, BadgeTone, BannerBlock, BannerVariant, Chamfer, ChamferRing, Icon as FluxIcon, Kbd,
+    Badge, BadgeTone, BannerBlock, BannerVariant, Icon as FluxIcon, Kbd,
 };
-use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields, Spacing, ui};
+use dbflux_components::tokens::{ChromeColors, Spacing, ui};
 use dbflux_ui_base::keymap::{
     binds_typed_text, chord_display_parts, default_keymap, key_sequence_label, validate_predicate,
 };
@@ -1141,23 +1141,8 @@ impl KeybindingsSection {
     ) -> impl IntoElement {
         let theme = cx.theme();
 
-        let mut shape = Chamfer::new(ChamferCut::CONTROL)
-            .fill(theme.background)
-            .border(theme.border);
-
-        if focused {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
-
-        div()
-            .relative()
-            .flex()
-            .items_center()
-            .gap(Fields::GAP)
-            .h(Fields::HEIGHT)
-            .px(Fields::PADDING_X)
-            .text_size(Fields::TEXT)
-            .child(shape)
+        FieldFrame::row()
+            .focused(focused)
             .child(
                 FluxIcon::new(AppIcon::Search)
                     .size(SettingsMetrics::NAV_SEARCH_ICON)

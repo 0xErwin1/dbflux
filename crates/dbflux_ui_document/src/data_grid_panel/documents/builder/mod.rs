@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use dbflux_components::controls::{Button, InputEvent};
+use dbflux_components::controls::{Button, FieldFrame, InputEvent};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Badge, BadgeTone};
 use dbflux_core::observability::actions as audit_actions;
@@ -639,8 +639,7 @@ impl DataGridPanel {
         stages: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use dbflux_components::primitives::Chamfer;
-        use dbflux_components::tokens::{ChamferCut, ChromeColors, CollectionMetrics};
+        use dbflux_components::tokens::{ChromeColors, CollectionMetrics};
         use dbflux_components::typography::AppFonts;
         use gpui_component::ActiveTheme;
 
@@ -671,11 +670,7 @@ impl DataGridPanel {
                     .px(CollectionMetrics::SLOT_PADDING_X)
                     .font_family(dbflux_components::fonts::editor_family(cx))
                     .text_size(CollectionMetrics::SLOT_FONT)
-                    .child(
-                        Chamfer::new(ChamferCut::CONTROL)
-                            .fill(theme.background)
-                            .border(theme.input),
-                    )
+                    .child(FieldFrame::new().absolute().inset_0())
                     .child(
                         div()
                             .flex_shrink_0()

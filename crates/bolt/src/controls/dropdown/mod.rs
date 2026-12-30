@@ -21,7 +21,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{
     Anchor, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Role, ScrollHandle,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Rems, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
     deferred, div, point, px,
 };
@@ -383,6 +383,7 @@ pub struct Dropdown {
     compact_trigger: bool,
     chevron_trigger: Option<ButtonVariant>,
     toolbar_style: bool,
+    trigger_height: Rems,
     mono_label: bool,
     leading_icon: Option<IconSource>,
     label_badge: Option<BadgeLabel>,
@@ -434,6 +435,7 @@ impl Dropdown {
             compact_trigger: false,
             chevron_trigger: None,
             toolbar_style: false,
+            trigger_height: Heights::BUTTON,
             mono_label: false,
             leading_icon: None,
             label_badge: None,
@@ -570,6 +572,14 @@ impl Dropdown {
 
     pub fn toolbar_style(mut self, toolbar: bool) -> Self {
         self.toolbar_style = toolbar;
+        self
+    }
+
+    /// Height of the trigger, `Heights::BUTTON` unless set, for a trigger
+    /// inside a frame of another height: its hover fill and its click area
+    /// match the frame.
+    pub fn trigger_height(mut self, height: Rems) -> Self {
+        self.trigger_height = height;
         self
     }
 
@@ -1149,7 +1159,7 @@ impl Dropdown {
             // trigger draws nothing, and its value alone rarely says what the
             // control does.
             .aria_label(self.aria_label.clone().unwrap_or_else(|| label.clone()))
-            .h(Heights::BUTTON)
+            .h(self.trigger_height)
             .flex()
             .items_center()
             .w_full()
