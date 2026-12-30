@@ -15,6 +15,7 @@ use super::{
     Held, HeldWhy, RoundError, Run, again_for_keys, header, pull::Renames, saved::SavedCommit,
 };
 use crate::body::{Body, FORMAT, NotUnderstood};
+use crate::kind;
 use crate::plan::Notice;
 use crate::push::push_order;
 
@@ -311,10 +312,9 @@ impl<S: CopyStore> Run<'_, S> {
     fn hold(&mut self, change: &PendingChange, items: &Items<'_>, why: HeldWhy) {
         let name = items
             .get(&(change.collection, change.record_id.as_str()))
-            .map(|content| match content {
-                RecordContent::SavedSqlQuery(query) => query.name.clone(),
-                RecordContent::Snippet(snippet) => snippet.name.clone(),
-            });
+            .copied()
+            .map(kind::called)
+            .map(str::to_string);
         self.held_changes.push(change.clone());
         self.round.held.push(Held {
             collection: change.collection,

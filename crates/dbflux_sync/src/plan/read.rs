@@ -9,6 +9,7 @@ use super::{Incoming, Notice, signed};
 use crate::{
     body::{Body, DEVICE_INFO, NotUnderstood, PREFERENCES, PREFERENCES_ID, check_header},
     choice::ChoiceRecord,
+    kind,
 };
 
 /// The incoming version of an item.
@@ -128,9 +129,8 @@ fn decode(
             ChoiceRecord::of_local_id(id, kinds).is_some() && record.body.is_some()
         }
     } else {
-        // A built-in snippet is never synced, so no record is one.
-        collection != SyncCollection::Snippet.name()
-            || snapshot.built_ins.iter().all(|built_in| built_in.id != id)
+        // The kind of the record says what this device keeps out of the sync.
+        !kind::kept_out(collection, id, snapshot)
     };
     if !belongs {
         return Err(NotUnderstood::Invalid);
@@ -169,10 +169,7 @@ fn keep(
         None => None,
     };
 
-    if let Some(kind) = SyncCollection::ALL
-        .into_iter()
-        .find(|kind| kind.name() == collection)
-    {
+    if let Some(kind) = kind::of(collection) {
         read.items
             .insert((kind, id.to_string()), Version { version, content });
     }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::choice::KindPreference;
+use dbflux_storage::{SavedQueryContent, SnippetDraft};
 
 fn saved_query() -> Body {
     Body::Item(RecordContent::SavedSqlQuery(SavedQueryContent {

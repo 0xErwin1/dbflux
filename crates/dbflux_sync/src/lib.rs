@@ -15,6 +15,7 @@
 
 mod body;
 mod choice;
+mod kind;
 mod plan;
 mod push;
 mod round;

@@ -10,6 +10,7 @@ use dbflux_storage::{
 
 use super::{FirstSyncCounts, Local, Notice, read::Version};
 use crate::body::Body;
+use crate::kind;
 
 type Key = (SyncCollection, String);
 
@@ -242,7 +243,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             self.notices.push(Notice::Restored {
                 collection,
                 id: put.id.clone(),
-                name: name_of(&put.content).to_string(),
+                name: kind::called(&put.content).to_string(),
             });
         }
     }
@@ -347,11 +348,9 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
     fn conflict(&mut self, id: &str, here: &RecordContent) {
         let collection = here.collection();
         let mut content = here.clone();
-        let name = match &mut content {
-            RecordContent::SavedSqlQuery(query) => &mut query.name,
-            RecordContent::Snippet(snippet) => &mut snippet.name,
-        };
-        *name = format!("{name} ({})", self.local.device_name);
+        // What a conflict does is of the kind of the item: the copy keeps the
+        // local content and carries the name the kind gives it.
+        let copy_name = kind::conflicting_name(&mut content, self.local.device_name);
         let copy_id = (self.new_id)();
 
         self.count(collection, |counts| counts.conflicts += 1);
@@ -359,7 +358,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
             collection,
             id: id.to_string(),
             copy_id: copy_id.clone(),
-            copy_name: name.clone(),
+            copy_name,
         });
         self.adds.push(Add {
             id: copy_id,
@@ -400,7 +399,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
                     self.notices.push(Notice::KeptOverDeletion {
                         collection,
                         id: id.to_string(),
-                        name: name_of(here).to_string(),
+                        name: kind::called(here).to_string(),
                     });
                     self.raise(key, version, None);
                 } else {
@@ -485,28 +484,8 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
     }
 }
 
-fn name_of(content: &RecordContent) -> &str {
-    match content {
-        RecordContent::SavedSqlQuery(query) => &query.name,
-        RecordContent::Snippet(snippet) => &snippet.name,
-    }
-}
-
 fn sameness(content: &RecordContent) -> Sameness {
-    let fields = match content {
-        RecordContent::SavedSqlQuery(query) => {
-            [query.name.as_str(), &query.sql, "", ""].map(str::to_string)
-        }
-        RecordContent::Snippet(snippet) => [
-            &snippet.name,
-            &snippet.prefix,
-            &snippet.language,
-            &snippet.body,
-        ]
-        .map(Clone::clone),
-    };
-
-    (content.collection(), fields)
+    (content.collection(), kind::equal_by(content))
 }
 
 /// Whether `here` is what was last synced, apart from a prefix that sync gave

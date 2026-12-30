@@ -15,6 +15,7 @@ use dbflux_sync_protocol::{LocalId, RecordId, limits::MAX_CIPHERTEXT_BYTES};
 use super::{ChoiceError, Difference, KindPreview, Preview};
 use crate::body::{Body, FORMAT, NotUnderstood};
 use crate::choice::{ChoiceRecord, Choices, choice_records, saved_records};
+use crate::kind;
 use crate::plan::{Incoming, Local, Notice, Plan, equal_names, plan_with_kinds};
 use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_read};
 
@@ -467,8 +468,8 @@ fn differences(planned: &Plan, snapshot: &Snapshot, records: &[Record]) -> Vec<D
                 };
                 Some(Difference::Both {
                     collection: *collection,
-                    here: name(mine),
-                    account: name(&theirs),
+                    here: kind::called(mine).to_string(),
+                    account: kind::called(&theirs).to_string(),
                     here_becomes: copy_name.clone(),
                 })
             }
@@ -523,7 +524,7 @@ fn held(id: &str, content: &RecordContent, why: HeldWhy) -> Held {
     Held {
         collection: content.collection(),
         id: id.to_string(),
-        name: Some(name(content)),
+        name: Some(kind::called(content).to_string()),
         why,
     }
 }
@@ -587,11 +588,4 @@ fn queries_of(records: &BTreeMap<(&str, &str), &Record>) -> Vec<SavedQueryConten
             }
         })
         .collect()
-}
-
-fn name(content: &RecordContent) -> String {
-    match content {
-        RecordContent::SavedSqlQuery(query) => query.name.clone(),
-        RecordContent::Snippet(snippet) => snippet.name.clone(),
-    }
 }

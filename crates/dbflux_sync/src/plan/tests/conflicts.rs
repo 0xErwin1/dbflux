@@ -1,4 +1,5 @@
 use super::*;
+use crate::kind;
 
 #[test]
 fn a_conflict_copy_keeps_the_local_connection_and_folder_and_is_told() {
@@ -36,6 +37,159 @@ fn a_conflict_copy_keeps_the_local_connection_and_folder_and_is_told() {
         }]
     );
     assert!(device.dirty(QUERY, "laptop-1"));
+}
+
+/// A local item of each kind, as the tests below store it.
+fn kept(device: &Device, collection: SyncCollection, id: &str) {
+    match collection {
+        SyncCollection::SavedSqlQuery => device.query(id, "n", "a"),
+        SyncCollection::Snippet => device.snippet(id, "s", "p", "body"),
+    }
+}
+
+/// How two items are equal is what the kind of their content says, and the
+/// plan makes one item of what the kind says equal and nothing else.
+#[test]
+fn items_equal_as_their_kind_says_become_one_and_nothing_else() {
+    let query_equal = RecordContent::SavedSqlQuery(SavedQueryContent {
+        name: "n".into(),
+        sql: "a".into(),
+        is_favorite: true,
+        created_at: "2020-01-01T00:00:00Z".into(),
+    });
+    let cases = [
+        (
+            QUERY,
+            query_content("n", "a"),
+            query_equal,
+            query_content("n", "b"),
+        ),
+        (
+            SNIPPET,
+            snippet_content("s", "p", "body"),
+            snippet_content("s", "p", "body"),
+            snippet_content("s", "p", "other"),
+        ),
+    ];
+
+    for (collection, local, equal, apart) in cases {
+        // The descriptor of the kind says which items are equal.
+        assert_eq!(
+            kind::equal_by(&local),
+            kind::equal_by(&equal),
+            "equal by {collection:?}"
+        );
+        assert_ne!(
+            kind::equal_by(&local),
+            kind::equal_by(&apart),
+            "apart by {collection:?}"
+        );
+
+        // The real plan makes one item of what the kind says equal, and the
+        // values of the account are the ones that stay.
+        let mut merged = Device::first_sync();
+        kept(&merged, collection, "l");
+        let plan = merged.pull(&[record("a", 1, &Body::Item(equal.clone()))]);
+        assert_eq!(
+            contents(&merged).keys().collect::<Vec<_>>(),
+            [&(collection, "a".to_string())],
+            "merged"
+        );
+        assert_eq!(plan.notices, Vec::new(), "merged");
+        let counts = |plan: &Plan, collection: SyncCollection| {
+            plan.first_sync
+                .iter()
+                .find(|(kind, _)| *kind == collection)
+                .map(|(_, counts)| *counts)
+        };
+        assert_eq!(
+            counts(&plan, collection),
+            Some(FirstSyncCounts {
+                equal: 1,
+                ..FirstSyncCounts::default()
+            }),
+            "merged"
+        );
+        if collection == QUERY {
+            let favorite = test_support::query_i64(
+                &merged.runtime,
+                "SELECT is_favorite FROM st_saved_queries WHERE id = 'a'",
+                &[],
+            )
+            .expect("favorite");
+            assert_eq!(favorite, 1, "the values of the account");
+        }
+
+        // The real plan keeps apart what the kind says apart.
+        let mut separate = Device::first_sync();
+        kept(&separate, collection, "l");
+        let plan = separate.pull(&[record("a", 1, &Body::Item(apart.clone()))]);
+        assert_eq!(contents(&separate).len(), 2, "apart");
+        assert_eq!(
+            counts(&plan, collection),
+            Some(FirstSyncCounts {
+                added_here: 1,
+                added_to_account: 1,
+                ..FirstSyncCounts::default()
+            }),
+            "apart"
+        );
+    }
+}
+
+/// What a conflict does is what the kind of the item says: the local copy
+/// keeps its content and carries the name the kind gives it.
+#[test]
+fn a_conflict_copy_carries_the_name_its_kind_gives_it() {
+    // The saved-query kind.
+    let mut device = Device::on();
+    device.synced("x", 1, query_content("Name", "a"));
+    device.set_sql("x", "b");
+    let plan = device.pull(&[record("x", 2, &query_body("Name", "c"))]);
+
+    let mut copy = query_content("Name", "b");
+    let copy_name = kind::conflicting_name(&mut copy, device.name);
+    assert_eq!(
+        plan.notices,
+        [Notice::Conflict {
+            collection: QUERY,
+            id: "x".into(),
+            copy_id: "laptop-1".into(),
+            copy_name: copy_name.clone(),
+        }]
+    );
+    assert_eq!(device.queries()["laptop-1"], (copy_name, "b".into()));
+
+    // The snippet kind.
+    let mut device = Device::on();
+    device.synced("x", 1, snippet_content("s", "p", "a"));
+    device.sql("UPDATE snp_snippets SET body = 'b' WHERE id = 'x'", &[]);
+    let plan = device.pull(&[record("x", 2, &snippet_body("s", "p", "c"))]);
+
+    let mut copy = snippet_content("s", "p", "b");
+    let copy_name = kind::conflicting_name(&mut copy, device.name);
+    assert_eq!(
+        plan.notices,
+        [
+            Notice::Conflict {
+                collection: SNIPPET,
+                id: "x".into(),
+                copy_id: "laptop-1".into(),
+                copy_name: copy_name.clone(),
+            },
+            Notice::PrefixRenamed {
+                id: "laptop-1".into(),
+                from: "p".into(),
+                to: "p-2".into(),
+            },
+        ]
+    );
+    assert_eq!(device.prefixes()["laptop-1"], "p-2");
+    let copies = contents(&device);
+    let Some(RecordContent::Snippet(copy)) = copies.get(&(SNIPPET, "laptop-1".to_string())) else {
+        panic!("no conflict copy: {copies:?}");
+    };
+    assert_eq!(copy.name, copy_name);
 }
 
 #[test]
