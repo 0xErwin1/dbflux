@@ -137,8 +137,11 @@ impl OperatorServer {
     }
 
     #[cfg(test)]
-    pub(super) fn with_transfer_limits(mut self, limits: dbflux_ipc::TransferLimits) -> Self {
-        let directory = self.transfers.directory().to_path_buf();
+    pub(super) fn with_transfers(
+        mut self,
+        directory: std::path::PathBuf,
+        limits: dbflux_ipc::TransferLimits,
+    ) -> Self {
         self.transfers = dbflux_ipc::ObjectTransfers::new(directory, limits);
         self
     }

@@ -89,11 +89,13 @@ pub(crate) fn serve(
             }
         }
         body => {
-            if let DriverRequestBody::ObjectStore(request) = &body
-                && let Err(error) = transfers.refuse_while_writing(request)
-            {
-                return db_error_to_response(error);
-            }
+            let _held = match &body {
+                DriverRequestBody::ObjectStore(request) => match transfers.reserve(request) {
+                    Ok(reservation) => reservation,
+                    Err(error) => return db_error_to_response(error),
+                },
+                _ => None,
+            };
             dispatch(conn.as_ref(), negotiated_version, body)
         }
     }

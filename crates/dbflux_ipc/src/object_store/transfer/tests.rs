@@ -3,7 +3,6 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::fs::TryLockError;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -17,7 +16,6 @@ use dbflux_core::{
 };
 use uuid::Uuid;
 
-use super::spool::SpoolFile;
 use super::{Handled, ObjectTransfers, TransferEnd, TransferLimits, TransferRecorder, Work};
 use crate::object_store::{Content, ObjectStoreRequest as Request, ObjectStoreResponse};
 
@@ -356,8 +354,10 @@ fn only_the_files_no_process_holds_are_removed_at_start() {
 
     let second = ObjectTransfers::new(fixture.directory.clone(), TransferLimits::default());
 
-    assert!(!abandoned.exists(), "the left over file stayed");
-    assert_eq!(files(&fixture.directory), 1, "the live file was removed");
+    // Only a Unix server keeps its directory across processes and clears it.
+    assert_eq!(abandoned.exists(), !cfg!(unix));
+    let left = if cfg!(unix) { 1 } else { 2 };
+    assert_eq!(files(&fixture.directory), left, "the live file was removed");
     drop(second);
 }
 
@@ -536,7 +536,7 @@ fn a_commit_waiting_for_a_chunk_on_disk_does_not_hold_the_state() {
 
     let transfers = Arc::clone(&fixture.transfers);
     let delete = within(move || {
-        transfers.refuse_while_writing(&Request::Delete {
+        transfers.reserve(&Request::Delete {
             bucket: "b".to_string(),
             key: "other".to_string(),
         })
@@ -550,6 +550,10 @@ fn a_commit_waiting_for_a_chunk_on_disk_does_not_hold_the_state() {
 #[cfg(unix)]
 #[test]
 fn a_file_system_without_locks_still_holds_transfer_files() {
+    use std::fs::TryLockError;
+
+    use super::spool::SpoolFile;
+
     let fixture = Fixture::new();
     let unsupported =
         |_: &std::fs::File| Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into()));
@@ -561,4 +565,73 @@ fn a_file_system_without_locks_still_holds_transfer_files() {
     let failing = |_: &std::fs::File| Err(TryLockError::WouldBlock);
     assert!(SpoolFile::create_locked(&fixture.directory, failing).is_err());
     assert_eq!(files(&fixture.directory), 0, "an empty file stayed");
+}
+
+#[test]
+fn an_empty_read_of_a_store_without_ranges_is_finished_at_once() {
+    let fixture = Fixture::new();
+    fixture.store.no_ranges.store(true, Ordering::SeqCst);
+
+    let read = fixture
+        .ask(
+            Request::ReadBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                range: Some((16, 17)),
+            },
+            None,
+        )
+        .expect("read");
+
+    assert!(
+        matches!(
+            read.response,
+            ObjectStoreResponse::ReadStarted {
+                transfer_id: None,
+                size: 0,
+                ..
+            }
+        ),
+        "{:?}",
+        read.response
+    );
+    assert_eq!(files(&fixture.directory), 0);
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0.error, None);
+}
+
+/// A begin the daemon admitted before its session closed may arrive here after.
+#[test]
+fn nothing_begins_for_a_closed_session_or_a_stopped_server() {
+    for stop_all in [false, true] {
+        let fixture = Fixture::new();
+        if stop_all {
+            fixture.transfers.close_all();
+        } else {
+            fixture.transfers.close_owner("session");
+        }
+
+        let write = fixture.ask(
+            Request::WriteBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                content_type: None,
+                size: 3,
+            },
+            None,
+        );
+        fixture.store.no_ranges.store(true, Ordering::SeqCst);
+        let read = fixture.ask(
+            Request::ReadBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                range: None,
+            },
+            None,
+        );
+
+        assert!(write.is_err() && read.is_err(), "{stop_all}");
+        assert_eq!(files(&fixture.directory), 0, "{stop_all}");
+    }
 }

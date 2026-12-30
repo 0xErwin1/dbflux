@@ -11,10 +11,11 @@
 //! No request names a file: the temporary files are named here.
 
 mod read;
+mod reserve;
 mod spool;
 mod write;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -23,10 +24,17 @@ use std::time::{Duration, Instant};
 use dbflux_core::{Connection, DbError, ObjectStoreConnection};
 use uuid::Uuid;
 
+pub use self::reserve::Reservation;
+use self::reserve::{Claim, Claims};
 use self::spool::SpoolFile;
 use super::{CONTENT_CHUNK_BYTES, ObjectStoreRequest, ObjectStoreResponse};
 
 const GIB: u64 = 1024 * 1024 * 1024;
+
+/// How many closed sessions are remembered, to refuse a begin that was
+/// admitted before its session closed and arrives after. Far more than can
+/// close while one request is on its way here.
+const CLOSED_OWNERS_KEPT: usize = 4096;
 
 /// How often idle transfers are looked for, at most.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -137,6 +145,11 @@ struct State {
     /// ranges of one opened object make one record.
     recorded: HashSet<RangedRead>,
     sweeping: bool,
+    /// What the changes under way claim, besides the uploads.
+    reserved: HashMap<Uuid, Claims>,
+    /// The sessions that closed last, oldest first.
+    closed: VecDeque<String>,
+    stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -333,22 +346,6 @@ fn still_finishing(bucket: &str, key: &str) -> DbError {
     ))
 }
 
-impl State {
-    /// The key of `bucket` that `matches` and that the store is being written
-    /// to. The bucket and key alone name it: two profiles may reach one bucket
-    /// through other addresses and credentials.
-    fn written_key(&self, bucket: &str, matches: impl Fn(&str) -> bool) -> Option<&str> {
-        self.transfers
-            .values()
-            .find(|transfer| {
-                transfer.subject.bucket == bucket
-                    && matches(&transfer.subject.key)
-                    && transfer.committing()
-            })
-            .map(|transfer| transfer.subject.key.as_str())
-    }
-}
-
 fn not_running() -> DbError {
     DbError::query_failed(
         "This transfer is no longer running: it ended, or went too long without a request. \
@@ -389,37 +386,6 @@ impl ObjectTransfers {
     /// Where temporary files wait.
     pub fn directory(&self) -> &Path {
         &self.directory
-    }
-
-    /// Refuses an object request that would replace, move or remove a key
-    /// while an earlier write of it is still under way: that write would end
-    /// after it and undo it.
-    #[allow(clippy::result_large_err)]
-    pub fn refuse_while_writing(&self, request: &ObjectStoreRequest) -> Result<(), DbError> {
-        use ObjectStoreRequest as Request;
-
-        let state = lock(&self.state);
-        let refuse = |bucket: &str, matches: &dyn Fn(&str) -> bool| match state
-            .written_key(bucket, matches)
-        {
-            Some(key) => Err(still_finishing(bucket, key)),
-            None => Ok(()),
-        };
-
-        match request {
-            Request::Copy {
-                bucket,
-                source_key,
-                target_key,
-            } => refuse(bucket, &|key| key == source_key || key == target_key),
-            Request::CreateEmpty { bucket, key, .. } | Request::Delete { bucket, key } => {
-                refuse(bucket, &|written| written == key)
-            }
-            Request::DeletePrefix { bucket, prefix } => {
-                refuse(bucket, &|key| key.starts_with(prefix.as_str()))
-            }
-            _ => Ok(()),
-        }
     }
 
     /// Ends a write whose profile no longer allows it, before it is committed.
@@ -516,6 +482,9 @@ impl ObjectTransfers {
         let refused = |message: String| Err(DbError::query_failed(message));
 
         let mut state = lock(&self.state);
+        if state.stopped || state.closed.contains(owner) {
+            return refused("the session is closed, so nothing was started".to_string());
+        }
         let held = |of_owner: bool| {
             state
                 .transfers
@@ -645,10 +614,17 @@ impl ObjectTransfers {
     /// Ends the transfers of `owner`, whose session is over. A commit under
     /// way goes on and records its own outcome. Blocking.
     pub fn close_owner(&self, owner: &str) {
+        // Marked before the sweep, under the lock `admit` takes: a begin is
+        // either swept or refused.
+        {
+            let mut state = lock(&self.state);
+            if state.closed.len() == CLOSED_OWNERS_KEPT {
+                state.closed.pop_front();
+            }
+            state.closed.push_back(owner.to_string());
+            state.recorded.retain(|read| read.owner != owner);
+        }
         let ended = self.take(|_, transfer| transfer.subject.owner == owner);
-        lock(&self.state)
-            .recorded
-            .retain(|read| read.owner != owner);
         for transfer in ended.iter().filter(|transfer| !transfer.committing()) {
             transfer.finish("the session ended before the transfer finished".to_string());
         }
@@ -656,11 +632,15 @@ impl ObjectTransfers {
 
     /// Ends every transfer, for a process that is stopping. Blocking.
     pub fn close_all(&self) {
-        let ended: Vec<Arc<Transfer>> = lock(&self.state)
-            .transfers
-            .drain()
-            .map(|(_, transfer)| transfer)
-            .collect();
+        let ended: Vec<Arc<Transfer>> = {
+            let mut state = lock(&self.state);
+            state.stopped = true;
+            state
+                .transfers
+                .drain()
+                .map(|(_, transfer)| transfer)
+                .collect()
+        };
         for transfer in ended {
             let error = if transfer.committing() {
                 "the server stopped before the store answered: the object may or may not have \

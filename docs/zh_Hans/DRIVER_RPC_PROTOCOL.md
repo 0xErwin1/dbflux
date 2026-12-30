@@ -293,7 +293,7 @@ v1.12 分块读写对象，变体追加在 `ObjectStore` 内部枚举的末尾�
 
 **写入。** `WriteBegin` 声明大小。分块按顺序到达，并在服务端的临时文件中等待；`WriteCommit` 之前没有任何内容进入存储，`WriteCommit` 会把整个文件交给 `upload_object`。只要响应是 `Committing`，就再次发送 `WriteCommit`。正在进行的提交无法放弃。
 
-**每个键同时只有一个写入。** 当存储正在写入时，针对同一存储桶和键的 `WriteBegin` 和 `WriteCommit` 会被拒绝，并说明之前的写入尚未完成；以该键为源或目标的 `Copy`、`CreateEmpty`、`Delete` 以及覆盖该键的 `DeletePrefix` 同样会被拒绝。响应丢失的提交可能已经存储了对象。
+**每个键同时只有一个写入。** 当存储正在写入时，针对同一存储桶和键的 `WriteBegin` 和 `WriteCommit` 会被拒绝，并说明之前的写入尚未完成；以该键为源或目标的 `Copy`、`CreateEmpty`、`Delete` 以及覆盖该键的 `DeletePrefix` 同样会被拒绝。响应丢失的提交可能已经存储了对象。 反过来，`Copy`、`CreateEmpty`、`Delete` 或 `DeletePrefix` 会一直占用其键，直到存储返回结果：期间 `WriteBegin`、`WriteCommit` 以及写入这些键的其他更改都会被拒绝。删除之间互不拒绝，同一来源的两次复制也是如此。
 
 **清理。** 任一步骤失败都会结束传输。`EndTransfer`、关闭会话、连接丢失、停止服务以及 10 分钟没有请求同样如此。被结束的写入不会存储任何内容，其临时文件会被删除。
 

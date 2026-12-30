@@ -79,7 +79,8 @@ impl ObjectTransfers {
         let start = start.min(end);
         subject.size = end - start;
 
-        if !store.supports_range_reads() {
+        // Nothing to read needs no copy: it is answered, and over, at once.
+        if !store.supports_range_reads() && subject.size > 0 {
             return self.begin_copy(connection, subject, &version, start);
         }
 

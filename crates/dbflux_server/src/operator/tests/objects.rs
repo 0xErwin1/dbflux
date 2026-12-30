@@ -31,6 +31,7 @@ pub(super) struct Bucket {
     pub(super) panic_in_transfer: AtomicBool,
     pub(super) no_writes: AtomicBool,
     upload_gate: Mutex<Option<Receiver<()>>>,
+    change_gate: Mutex<Option<Receiver<()>>>,
 }
 
 impl Bucket {
@@ -65,6 +66,32 @@ impl Bucket {
         });
         if due && let Some((_, bytes)) = replacement.take() {
             self.put(key, &bytes);
+        }
+    }
+
+    /// Holds the next copy, deletion or empty create until the returned
+    /// sender says so.
+    pub(super) fn hold_changes(&self) -> Sender<()> {
+        let (release, gate) = channel();
+        *self
+            .change_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate);
+        release
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn held_change(&self) -> Result<(), DbError> {
+        let gate = self
+            .change_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match gate {
+            Some(gate) => gate
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .map_err(|error| DbError::query_failed(error.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -167,7 +194,7 @@ impl ObjectStoreConnection for FakeConnection {
         _content_type: Option<&str>,
     ) -> Result<(), DbError> {
         self.database.record(&format!("put_object:{}", bytes.len()));
-        Ok(())
+        self.database.bucket.held_change()
     }
 
     fn upload_object(
@@ -206,17 +233,18 @@ impl ObjectStoreConnection for FakeConnection {
 
     fn delete_object(&self, _bucket: &str, _key: &str) -> Result<(), DbError> {
         self.database.record("delete_object");
-        Ok(())
+        self.database.bucket.held_change()
     }
 
     fn delete_prefix(&self, _bucket: &str, _prefix: &str) -> Result<DeletePrefixOutcome, DbError> {
         self.database.record("delete_prefix");
+        self.database.bucket.held_change()?;
         Ok(DeletePrefixOutcome { deleted_count: 3 })
     }
 
     fn copy_object(&self, _bucket: &str, _src: &str, _dest: &str) -> Result<(), DbError> {
         self.database.record("copy_object");
-        Ok(())
+        self.database.bucket.held_change()
     }
 
     fn presign(

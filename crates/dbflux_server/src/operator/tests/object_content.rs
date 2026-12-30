@@ -657,6 +657,7 @@ async fn a_newer_write_of_a_key_waits_for_the_one_that_is_still_finishing() {
     )
     .await;
     assert!(refusal(&commit).contains("still finishing"), "{commit}");
+    let reached = machine.harness.database.calls();
     for request in [
         write_begin("k", 2),
         json!({"Delete": {"bucket": "reports", "key": "k"}}),
@@ -671,6 +672,11 @@ async fn a_newer_write_of_a_key_waits_for_the_one_that_is_still_finishing() {
             "{request}: {answer}"
         );
     }
+    assert_eq!(
+        machine.harness.database.calls(),
+        reached,
+        "a refused request reached the store"
+    );
     assert_eq!(machine.spooled().len(), 1, "the file of the slow write");
 
     release.send(()).expect("release the upload");
@@ -856,4 +862,115 @@ async fn content_that_is_no_base64_and_an_impossible_size_are_refused() {
     assert!(huge.expect_err("too large").contains("larger"));
     assert_eq!(fresh.spooled(), Vec::<std::path::PathBuf>::new());
     assert_eq!(machine.stored("k"), None);
+}
+
+#[tokio::test]
+async fn transfer_files_wait_inside_the_harness_directory() {
+    let machine = Machine::start().await;
+
+    let directory = machine.harness.server.transfers.directory();
+
+    assert!(
+        directory.starts_with(machine.harness.scratch()),
+        "{}",
+        directory.display()
+    );
+}
+
+/// A change of `bucket` that is inside its store call while the test goes on.
+struct Held {
+    peer: Peer,
+    id: u64,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl Held {
+    async fn start(machine: &Machine, request: Json) -> Self {
+        let release = machine.harness.database.bucket.hold_changes();
+        let (mut peer, session) = second(machine).await;
+        let before = machine.harness.database.calls().len();
+        let id = peer
+            .send(json!({"op": "driver_request", "session_id": session,
+                "body": {"ObjectStore": request}}))
+            .await;
+        eventually("the store call", || {
+            machine.harness.database.calls().len() > before
+        })
+        .await;
+        Self { peer, id, release }
+    }
+
+    async fn finish(mut self) {
+        self.release.send(()).expect("release the store call");
+        let answer = self.peer.answer(self.id).await;
+        assert!(answer["body"]["ObjectStore"] != Json::Null, "{answer}");
+    }
+}
+
+fn copy(source: &str, target: &str) -> Json {
+    json!({"Copy": {"bucket": "reports", "source_key": source, "target_key": target}})
+}
+
+fn delete(key: &str) -> Json {
+    json!({"Delete": {"bucket": "reports", "key": key}})
+}
+
+fn delete_prefix(prefix: &str) -> Json {
+    json!({"DeletePrefix": {"bucket": "reports", "prefix": prefix}})
+}
+
+#[tokio::test]
+async fn a_change_under_way_holds_its_keys_until_the_store_has_answered() {
+    for change in [
+        delete("dir/k"),
+        delete_prefix("dir/"),
+        delete_prefix(""),
+        copy("z", "dir/k"),
+        copy("dir/k", "z"),
+        json!({"CreateEmpty": {"bucket": "reports", "key": "dir/k", "content_type": null}}),
+    ] {
+        let mut machine = Machine::start().await;
+        let id = machine.begin_write("dir/k", 3).await.expect("begin");
+        machine.chunk(&id, 0, b"new").await.expect("chunk");
+        let held = Held::start(&machine, change.clone()).await;
+
+        let commit = machine.commit(&id).await;
+        let again = machine.begin_write("dir/k", 3).await;
+        held.finish().await;
+
+        for refused in [commit.map(drop), again.map(drop)] {
+            let failure = refused.expect_err(&change.to_string());
+            assert!(failure.contains("still finishing"), "{change}: {failure}");
+        }
+        assert_eq!(machine.stored("dir/k"), None, "{change}");
+        machine.write("dir/k", b"new").await.expect("free again");
+    }
+}
+
+#[tokio::test]
+async fn changes_that_touch_different_keys_or_only_remove_run_together() {
+    for (change, others, written) in [
+        (delete("a"), vec![delete("b"), delete("a")], "c"),
+        (delete_prefix("dir/"), vec![delete("dir/x")], "elsewhere/k"),
+        (copy("source", "one"), vec![copy("source", "two")], "other"),
+    ] {
+        let mut machine = Machine::start().await;
+        let held = Held::start(&machine, change.clone()).await;
+
+        for other in others {
+            let answer = machine.ask(other.clone()).await;
+            assert!(answer.is_ok(), "{change} then {other}: {answer:?}");
+        }
+        machine.write(written, b"new").await.expect("written");
+        held.finish().await;
+    }
+}
+
+/// The desktop renames by copying and then deleting.
+#[tokio::test]
+async fn a_rename_is_not_refused_by_its_own_copy() {
+    let mut machine = Machine::start().await;
+
+    machine.ask(copy("old", "new")).await.expect("copied");
+    machine.ask(delete("old")).await.expect("deleted");
 }

@@ -724,13 +724,22 @@ impl OperatorServer {
                 shape,
                 read_only,
             } => {
-                if let DriverRequestBody::ObjectStore(request) = &body
-                    && let Err(error) = self.transfers.refuse_while_writing(request)
-                {
-                    let body = call::db_error_response(&error);
-                    return Ok(Answer { body, page: None });
-                }
+                let held = match &body {
+                    DriverRequestBody::ObjectStore(request) => {
+                        match self.transfers.reserve(request) {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                let body = call::db_error_response(&error);
+                                return Ok(Answer { body, page: None });
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let body = tokio::task::spawn_blocking(move || {
+                    // Given back when the store call has returned, not when
+                    // this request stops waiting for it.
+                    let _held = held;
                     call::call(connection.as_ref(), body, read_only)
                 })
                 .await

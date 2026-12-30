@@ -354,3 +354,30 @@ fn a_commit_whose_answer_is_lost_says_the_object_may_have_been_stored() {
         );
     }
 }
+
+#[test]
+fn a_chunk_past_the_end_of_the_read_is_rejected_before_it_is_written() {
+    let directory = tempfile::tempdir().expect("directory");
+    let destination = directory.path().join("out");
+    for (answers, kept) in [
+        (vec![started(None, 3, b"abcd")], &b"kept"[..]),
+        (
+            vec![
+                started(Some(TRANSFER), 3, b"a"),
+                data(b"bcd"),
+                Ok(Response::Done),
+            ],
+            b"a",
+        ),
+    ] {
+        std::fs::write(&destination, b"kept").expect("an existing file");
+        let (_machine, connection) = connection(answers);
+        let store = connection.object_store_api().expect("store");
+
+        store
+            .download_object("b", "k", &destination)
+            .expect_err("more than was announced");
+
+        assert_eq!(std::fs::read(&destination).expect("read"), kept);
+    }
+}

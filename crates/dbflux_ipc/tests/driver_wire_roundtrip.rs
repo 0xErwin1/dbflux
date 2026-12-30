@@ -2126,6 +2126,12 @@ fn every_object_content_request_round_trips_on_both_channels() {
 
         assert_eq!(format!("{decoded:?}"), shown);
         assert_eq!(format!("{parsed:?}"), shown);
+        // `Debug` shows only how much content there is.
+        for received in [&decoded, &parsed] {
+            if let ObjectStoreRequest::WriteChunk { data: received, .. } = received {
+                assert_eq!(received.0, data.0);
+            }
+        }
         assert!(!shown.contains("116, 111"), "{shown}");
         assert!(!text.contains("topsecret"), "{text}");
     }
@@ -2137,6 +2143,15 @@ fn every_object_content_request_round_trips_on_both_channels() {
     let binary = postcard::to_allocvec(&response).expect("encode");
     let text = serde_json::to_string(&response).expect("encode as text");
 
+    for received in [
+        postcard::from_bytes::<ObjectStoreResponse>(&binary).expect("decode"),
+        serde_json::from_str(&text).expect("decode the text"),
+    ] {
+        let ObjectStoreResponse::ReadData { data } = received else {
+            panic!("read data");
+        };
+        assert_eq!(data.0, chunk);
+    }
     assert!(binary.len() < chunk.len() + 16, "{}", binary.len());
     assert!(text.len() < chunk.len() * 3 / 2, "{}", text.len());
 }

@@ -65,8 +65,8 @@ pub use envelope::{
 };
 pub use framing::{recv_msg, send_msg};
 pub use object_store::transfer::{
-    Handled, ObjectTransfers, TransferDirection, TransferEnd, TransferFailure, TransferLimits,
-    TransferRecorder,
+    Handled, ObjectTransfers, Reservation, TransferDirection, TransferEnd, TransferFailure,
+    TransferLimits, TransferRecorder,
 };
 pub use object_store::{
     CONTENT_CHUNK_BYTES, Content, ObjectStoreRequest, ObjectStoreResponse, SignedUrl,

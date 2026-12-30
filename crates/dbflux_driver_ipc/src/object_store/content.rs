@@ -69,11 +69,16 @@ impl IpcConnection {
                 transfer_id,
                 size,
                 data,
-            } => Ok(Reading {
-                transfer_id,
-                size,
-                first: data.0,
-            }),
+            } => {
+                if data.0.len() as u64 > size {
+                    return Err(self.give_up(transfer_id, unexpected()));
+                }
+                Ok(Reading {
+                    transfer_id,
+                    size,
+                    first: data.0,
+                })
+            }
             Response::Preparing { transfer_id, size } => Ok(Reading {
                 transfer_id: Some(transfer_id),
                 size,
@@ -102,7 +107,9 @@ impl IpcConnection {
                     offset: received,
                 };
                 match self.object_store_call(request)? {
-                    Response::ReadData { data } if !data.0.is_empty() => {
+                    Response::ReadData { data }
+                        if !data.0.is_empty() && data.0.len() as u64 <= size - received =>
+                    {
                         sink(&data.0)?;
                         received += data.0.len() as u64;
                     }

@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use super::spool::SpoolFile;
 use super::{
-    Handled, Job, ObjectTransfers, Running, Subject, Transfer, TransferFailure, Unrecorded, Work,
-    lock, not_running, size_text, still_finishing, store_of,
+    Claim, Handled, Job, ObjectTransfers, Running, Subject, Transfer, TransferFailure, Unrecorded,
+    Work, lock, not_running, size_text, store_of,
 };
 use crate::object_store::ObjectStoreResponse;
 
@@ -71,12 +71,7 @@ impl ObjectTransfers {
                 "this connection's driver cannot write object content".to_string(),
             ));
         }
-        if lock(&self.state)
-            .written_key(&subject.bucket, |key| key == subject.key)
-            .is_some()
-        {
-            return Err(still_finishing(&subject.bucket, &subject.key));
-        }
+        lock(&self.state).free_for(&Claim::write(&subject.bucket, &subject.key))?;
         let size = subject.size;
         if size > self.limits.max_object_bytes {
             return Err(DbError::query_failed(format!(
@@ -177,15 +172,14 @@ impl ObjectTransfers {
                 Err(DbError::query_failed(
                     "not all of the content arrived, so nothing was written",
                 ))
-            } else if state
-                .written_key(&subject.bucket, |key| key == subject.key)
-                .is_some()
-            {
-                Err(still_finishing(&subject.bucket, &subject.key))
             } else {
-                let job = Arc::new(Job::default());
-                *lock(&write.commit) = Some(Arc::clone(&job));
-                Ok(job)
+                state
+                    .free_for(&Claim::write(&subject.bucket, &subject.key))
+                    .map(|()| {
+                        let job = Arc::new(Job::default());
+                        *lock(&write.commit) = Some(Arc::clone(&job));
+                        job
+                    })
             }
         };
 

@@ -984,6 +984,11 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    /// The directory removed with the harness.
+    pub(super) fn scratch(&self) -> &std::path::Path {
+        self._scratch.path()
+    }
+
     pub(super) async fn start(database: FakeDatabase) -> Self {
         Self::start_with(database, ProfileSetup::default()).await
     }
@@ -1315,9 +1320,10 @@ impl Harness {
         if let Some(bytes) = setup.retained_budget {
             server = server.with_retained_budget(bytes);
         }
-        if let Some(limits) = setup.transfer_limits {
-            server = server.with_transfer_limits(limits);
-        }
+        server = server.with_transfers(
+            scratch.path().join("object-transfers"),
+            setup.transfer_limits.unwrap_or_default(),
+        );
         let server = Arc::new(server);
         Self {
             server,
