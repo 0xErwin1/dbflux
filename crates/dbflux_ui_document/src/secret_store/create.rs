@@ -10,8 +10,8 @@
 //! does not show is refused by the store, never overwritten.
 
 use crate::secret_store::view::{
-    DialogHost, DialogShell, FooterSpec, TagRow, WriteDialog, WriteEffect, dialog_footer,
-    dialog_modal, new_tag_row,
+    DialogHost, DialogShell, FooterSpec, TagRow, WriteDialog, WriteEffect, choice_frame,
+    dialog_footer, dialog_modal, new_tag_row,
 };
 use crate::secret_store::{SecretRowKey, SecretStoreDocument};
 use dbflux_components::controls::{Button, FieldFrame, Input, InputEvent, InputState};
@@ -22,7 +22,6 @@ use dbflux_components::tokens::{ModalMetrics, Spacing};
 use dbflux_core::{MAX_TAGS, SecretCreateChoices, SecretCreateRequest, SecretStoreCapabilities};
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::ActiveTheme;
 use gpui_component::input::{Textarea, TextareaState};
 
 /// The capabilities a creation needs: the same pair the seam requires.
@@ -642,10 +641,6 @@ impl SecretStoreDocument {
         locked: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let theme = cx.theme();
-        let fill = theme.secondary;
-        let border = theme.border;
-
         let buttons: Vec<Button> = choices
             .iter()
             .map(|choice| {
@@ -660,19 +655,7 @@ impl SecretStoreDocument {
             })
             .collect();
 
-        div().flex().child(
-            div()
-                .id(id)
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(Spacing::XS)
-                .p(Spacing::XS)
-                .bg(fill)
-                .border_1()
-                .border_color(border)
-                .children(buttons),
-        )
+        choice_frame(id, buttons)
     }
 
     /// The tag rows of the dialog and the button that adds one.

@@ -32,9 +32,10 @@ use std::collections::HashSet;
 use dbflux_components::components::tree_nav::{
     TreeNav, TreeNavAction, TreeNavNode, render_gutter, tree_line_color,
 };
+use dbflux_components::controls::CheckIndicator;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, Text};
-use dbflux_components::tokens::{ChromeColors, Heights, Spacing, ui};
+use dbflux_components::tokens::{ChromeColors, Heights, Spacing};
 use dbflux_core::keymap_types::Command;
 use dbflux_core::{TableRef, transfer_compatible};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
@@ -1179,7 +1180,7 @@ impl SourceTargetPhase {
             .flex_1()
             .min_w(px(0.0))
             .when(is_checkable, |parent| {
-                parent.child(checkbox_glyph(is_checked, theme))
+                parent.child(CheckIndicator::new(is_checked))
             })
             .when_some(row.icon.clone(), |parent, icon| {
                 parent.child(Icon::new(icon).small().color(icon_color))
@@ -1196,6 +1197,16 @@ impl SourceTargetPhase {
 
         div()
             .id(row_id.clone())
+            .when(is_checkable, |parent| {
+                parent
+                    .role(Role::CheckBox)
+                    .aria_label(row.label.clone())
+                    .aria_toggled(if is_checked {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+            })
             .flex()
             .items_center()
             .h(ROW_HEIGHT)
@@ -1211,27 +1222,6 @@ impl SourceTargetPhase {
             }))
             .into_any_element()
     }
-}
-
-/// A small bordered checkbox glyph drawn over the wizard-owned checked set —
-/// `TreeNav` holds no checkbox state, so the wizard renders its own.
-fn checkbox_glyph(checked: bool, theme: &gpui_component::Theme) -> impl IntoElement {
-    div()
-        .size(ui(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .rounded(px(3.0))
-        .border_color(if checked { theme.primary } else { theme.border })
-        .when(checked, |parent| parent.bg(theme.primary))
-        .when(checked, |parent| {
-            parent.child(
-                Icon::new(AppIcon::Check)
-                    .small()
-                    .color(theme.primary_foreground),
-            )
-        })
 }
 
 #[cfg(test)]

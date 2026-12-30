@@ -12,12 +12,13 @@ use std::sync::Arc;
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::common::time_range::{TimestampDisplayMode, format_timestamp_ms};
 use dbflux_components::composites::{RailMark, RailNav, rail_scroll_area};
+use dbflux_components::controls::{Button, CheckIndicator, FieldFrame};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{
     ModalMutationConfirmHard, MutationConfirmHardRequest, MutationConfirmOutcome,
 };
 use dbflux_components::primitives::{Badge, BadgeTone, Icon, Text};
-use dbflux_components::tokens::{ChromeColors, Fields, FontSizes, Heights, Radii, Spacing};
+use dbflux_components::tokens::{ChromeColors, Heights, Radii, Spacing};
 use dbflux_core::{
     CodeGenCapabilities, ConnectedProfile, Connection, EventSink, ExecutionClassification,
     MutationPolicy, QueryLanguage, RefreshPolicy, ReviewRow, RiskedChange, SchemaChange,
@@ -2026,24 +2027,12 @@ impl SchemaDiffDocument {
         enabled: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let (primary, primary_foreground) = {
-            let theme = cx.theme();
-            (theme.primary, theme.primary_foreground)
-        };
-        div()
-            .id(id)
-            .px(Spacing::MD)
-            .py(Spacing::SM)
-            .rounded(Radii::SM)
-            .bg(primary)
-            .text_size(FontSizes::SM)
-            .when(enabled, |d| d.cursor_pointer().hover(|h| h.opacity(0.9)))
-            .when(!enabled, |d| d.opacity(0.4))
-            .child(Text::caption(label).color(primary_foreground))
-            .when(enabled, move |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            })
+    ) -> Button {
+        Button::new(id, label)
+            .primary()
+            .disabled(!enabled)
+            .tab_stop(false)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
     fn secondary_button(
@@ -2053,23 +2042,11 @@ impl SchemaDiffDocument {
         enabled: bool,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl IntoElement {
-        let (secondary, muted) = {
-            let theme = cx.theme();
-            (theme.secondary, theme.muted)
-        };
-        div()
-            .id(id)
-            .px(Spacing::MD)
-            .py(Spacing::SM)
-            .rounded(Radii::SM)
-            .bg(secondary)
-            .when(enabled, |d| d.cursor_pointer().hover(move |h| h.bg(muted)))
-            .when(!enabled, |d| d.opacity(0.4))
-            .child(Text::body(label).font_size(FontSizes::SM))
-            .when(enabled, move |d| {
-                d.on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-            })
+    ) -> Button {
+        Button::new(id, label)
+            .disabled(!enabled)
+            .tab_stop(false)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
     }
 
     fn render_source_picker(&self, mark: &RailMark, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2078,32 +2055,35 @@ impl SchemaDiffDocument {
 
         let mode_toggle = mark.fixed_row(
             super::keyboard::MODE_ROW,
-            div()
-                .flex()
-                .items_center()
-                .gap(Spacing::SM)
-                .child(mark.ring_element(
-                    super::keyboard::MODE_ROW,
-                    super::keyboard::MODE_LIVE_FIELD,
-                    self.mode_chip(
-                        "mode-live",
-                        dbflux_i18n::t!("document.schema_diff.view.mode.live"),
-                        mode == DiffMode::LiveVsLive,
-                        DiffMode::LiveVsLive,
-                        cx,
-                    ),
-                ))
-                .child(mark.ring_element(
-                    super::keyboard::MODE_ROW,
-                    super::keyboard::MODE_SNAPSHOT_FIELD,
-                    self.mode_chip(
-                        "mode-snapshot",
-                        dbflux_i18n::t!("document.schema_diff.view.mode.snapshot"),
-                        mode == DiffMode::SnapshotVsLive,
-                        DiffMode::SnapshotVsLive,
-                        cx,
-                    ),
-                )),
+            div().flex().child(
+                FieldFrame::new()
+                    .flex()
+                    .items_center()
+                    .gap(Spacing::XS)
+                    .p(Spacing::XS)
+                    .child(mark.ring_element(
+                        super::keyboard::MODE_ROW,
+                        super::keyboard::MODE_LIVE_FIELD,
+                        self.mode_chip(
+                            "mode-live",
+                            dbflux_i18n::t!("document.schema_diff.view.mode.live"),
+                            mode == DiffMode::LiveVsLive,
+                            DiffMode::LiveVsLive,
+                            cx,
+                        ),
+                    ))
+                    .child(mark.ring_element(
+                        super::keyboard::MODE_ROW,
+                        super::keyboard::MODE_SNAPSHOT_FIELD,
+                        self.mode_chip(
+                            "mode-snapshot",
+                            dbflux_i18n::t!("document.schema_diff.view.mode.snapshot"),
+                            mode == DiffMode::SnapshotVsLive,
+                            DiffMode::SnapshotVsLive,
+                            cx,
+                        ),
+                    )),
+            ),
         );
 
         let reference = match mode {
@@ -2150,34 +2130,16 @@ impl SchemaDiffDocument {
         active: bool,
         mode: DiffMode,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (primary, primary_foreground, secondary, muted) = {
-            let theme = cx.theme();
-            (
-                theme.primary,
-                theme.primary_foreground,
-                theme.secondary,
-                theme.muted,
-            )
-        };
-        div()
-            .id(id)
-            .px(Spacing::SM)
-            .py(Spacing::XS)
-            .rounded(Radii::SM)
-            .cursor_pointer()
-            .when(active, |d| d.bg(primary).text_color(primary_foreground))
-            .when(!active, |d| d.bg(secondary).hover(move |h| h.bg(muted)))
-            .child(if active {
-                Text::caption(label).color(primary_foreground)
-            } else {
-                Text::caption(label)
-            })
+    ) -> Button {
+        Button::new(id, label)
+            .ghost()
+            .inline()
+            .selected(active)
+            .toggled(active)
+            .tab_stop(false)
             .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
     }
 
-    /// One selectable reference row (a database or a connection), styled the
-    /// same way regardless of which group it belongs to.
     /// One selectable reference row (a database, a connection or a
     /// snapshot). Its element id doubles as its keyboard cursor row id.
     fn reference_option_row(
@@ -2508,41 +2470,18 @@ impl SchemaDiffDocument {
         mark: &RailMark,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (border, primary, primary_foreground) = {
-            let theme = cx.theme();
-            (theme.border, theme.primary, theme.primary_foreground)
-        };
         let checked = self.selected.contains(&(group_index, change_index));
         let badge = RiskBadge::from_classification(change.risk);
         let description = crate::labels::schema_change_description(&change.change);
 
-        let checkbox = div()
-            .id(SharedString::from(format!(
-                "chk-{group_index}-{change_index}"
-            )))
-            .role(Role::CheckBox)
-            .aria_label(description.clone())
-            .aria_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
-            .size(Fields::CHECKBOX_SIZE)
-            .rounded(Radii::SM)
-            .border_1()
-            .border_color(border)
-            .cursor_pointer()
-            .when(checked, |d| d.bg(primary))
-            .when(checked, |d| {
-                d.child(
-                    Icon::new(AppIcon::Check)
-                        .size(Fields::CHECK_MARK)
-                        .color(primary_foreground),
-                )
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_selection(group_index, change_index, cx)
-            }));
+        let checkbox = change_checkbox(
+            SharedString::from(format!("chk-{group_index}-{change_index}")),
+            description.clone().into(),
+            checked,
+        )
+        .on_click(
+            cx.listener(move |this, _, _, cx| this.toggle_selection(group_index, change_index, cx)),
+        );
 
         let row_id = super::keyboard::change_row_id(group_index, change_index);
         mark.row(
@@ -2568,39 +2507,18 @@ impl SchemaDiffDocument {
     ) -> AnyElement {
         match outcome {
             TableActionOutcome::Applicable { action, risk } => {
-                let (border, primary, primary_foreground) = {
-                    let theme = cx.theme();
-                    (theme.border, theme.primary, theme.primary_foreground)
-                };
                 let checked = self.selected_table_actions.contains(&group_index);
                 let badge = RiskBadge::from_classification(*risk);
                 let description = crate::labels::table_action_description(action);
 
-                let checkbox = div()
-                    .id(SharedString::from(format!("chk-table-{group_index}")))
-                    .role(Role::CheckBox)
-                    .aria_label(description.clone())
-                    .aria_toggled(if checked {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .size(Fields::CHECKBOX_SIZE)
-                    .rounded(Radii::SM)
-                    .border_1()
-                    .border_color(border)
-                    .cursor_pointer()
-                    .when(checked, |d| d.bg(primary))
-                    .when(checked, |d| {
-                        d.child(
-                            Icon::new(AppIcon::Check)
-                                .size(Fields::CHECK_MARK)
-                                .color(primary_foreground),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_table_action_selection(group_index, cx)
-                    }));
+                let checkbox = change_checkbox(
+                    SharedString::from(format!("chk-table-{group_index}")),
+                    description.clone().into(),
+                    checked,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_table_action_selection(group_index, cx)
+                }));
 
                 let row_id = super::keyboard::table_action_row_id(group_index);
                 mark.row(
@@ -2699,6 +2617,22 @@ fn diff_message_container() -> Div {
         .items_center()
         .justify_center()
         .p(Spacing::LG)
+}
+
+/// The checkbox of a change row, before its click handler. It is not a Tab
+/// stop: the keyboard toggles the row under the rail cursor.
+fn change_checkbox(id: SharedString, label: SharedString, checked: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::CheckBox)
+        .aria_label(label)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .cursor_pointer()
+        .child(CheckIndicator::new(checked))
 }
 
 fn render_unsupported_row(unsupported: &UnsupportedChange) -> AnyElement {

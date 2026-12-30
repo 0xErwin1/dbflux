@@ -31,6 +31,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Checkboxes and choice groups look like the rest of the app** — The chart list in **Add panel**, the Y-column picker, the table list of the migration wizard, the schema comparison, the metric dimensions, the SQL preview options and the choices in the secret store dialogs now use the app's cut shapes, and so do the buttons of the SQL preview and of the schema comparison. The SQL preview option labels are now clickable
 * **Deleting an S3 folder reports what S3 refused** — A deletion S3 refused in part or in full ended as a success. It now fails with how many objects were deleted, how many were refused and the first reason, on the desktop and on a linked machine.
 * **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
 * **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema

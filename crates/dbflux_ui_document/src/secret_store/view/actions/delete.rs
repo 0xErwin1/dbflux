@@ -13,7 +13,8 @@
 //! [`restore_secret`](crate::secret_store::restore_secret).
 
 use super::{
-    DialogShell, FooterSpec, Landing, WriteDialog, WriteEffect, dialog_footer, dialog_modal,
+    DialogShell, FooterSpec, Landing, WriteDialog, WriteEffect, choice_frame, dialog_footer,
+    dialog_modal,
 };
 use crate::secret_store::SecretOperation;
 use crate::secret_store::render::format_time;
@@ -23,14 +24,13 @@ use dbflux_components::controls::{Button, Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::parts::{modal_field, modal_lead};
 use dbflux_components::primitives::Text;
-use dbflux_components::tokens::{ModalMetrics, Spacing};
+use dbflux_components::tokens::ModalMetrics;
 use dbflux_core::{
     DEFAULT_RECOVERY_WINDOW_DAYS, MAX_RECOVERY_WINDOW_DAYS, MIN_RECOVERY_WINDOW_DAYS,
     SecretDeleteRequest, SecretDeletion, SecretStoreCapabilities,
 };
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::ActiveTheme;
 
 /// The recovery windows the dialog offers: the shortest, a middle one and the
 /// longest the service accepts.
@@ -464,22 +464,21 @@ impl SecretView {
     /// The recovery window choice: 7, 14 or 30 days. Each choice is a
     /// button, so Tab reaches it and Space or Enter picks it.
     fn render_recovery_window(&self, selected: u32, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme();
-        let fill = theme.secondary;
-        let border = theme.border;
+        let choices = RECOVERY_WINDOW_CHOICES
+            .iter()
+            .map(|days| {
+                let days = *days;
 
-        let choices = RECOVERY_WINDOW_CHOICES.iter().map(|days| {
-            let days = *days;
-
-            Button::new(
-                SharedString::from(format!("secret-delete-window-{days}")),
-                dbflux_i18n::t!("document.secret_store.delete.window_option", count = days),
-            )
-            .ghost()
-            .selected(days == selected)
-            .toggled(days == selected)
-            .on_click(cx.listener(move |this, _, _, cx| this.set_recovery_window(days, cx)))
-        });
+                Button::new(
+                    SharedString::from(format!("secret-delete-window-{days}")),
+                    dbflux_i18n::t!("document.secret_store.delete.window_option", count = days),
+                )
+                .ghost()
+                .selected(days == selected)
+                .toggled(days == selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.set_recovery_window(days, cx)))
+            })
+            .collect();
 
         div()
             .flex()
@@ -487,18 +486,7 @@ impl SecretView {
             .gap(ModalMetrics::HEADER_GAP)
             .child(modal_field(
                 dbflux_i18n::t!("document.secret_store.delete.window_label"),
-                div().flex().child(
-                    div()
-                        .id("secret-delete-window")
-                        .flex()
-                        .items_center()
-                        .gap(Spacing::XS)
-                        .p(Spacing::XS)
-                        .bg(fill)
-                        .border_1()
-                        .border_color(border)
-                        .children(choices),
-                ),
+                choice_frame("secret-delete-window", choices),
                 cx,
             ))
             .child(
