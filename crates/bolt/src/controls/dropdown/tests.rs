@@ -1160,3 +1160,31 @@ mod menu_scroll {
         );
     }
 }
+
+mod framed_trigger {
+    use super::super::Dropdown;
+    use crate::accessibility::render_frame;
+    use crate::tokens::Heights;
+    use gpui::TestAppContext;
+    use gpui::prelude::*;
+
+    #[gpui::test]
+    fn the_trigger_takes_the_height_of_the_frame_it_sits_in(cx: &mut TestAppContext) {
+        let frame = render_frame(cx, |cx| {
+            cx.new(|_| {
+                Dropdown::new("compact")
+                    .placeholder("=")
+                    .toolbar_style(true)
+                    .framed_trigger(Heights::ROW_COMPACT)
+            })
+            .into_any_element()
+        });
+
+        let (_, trigger) = frame
+            .nodes()
+            .find(|(_, node)| node.id() == "dropdown-trigger")
+            .expect("the trigger is drawn");
+        let row = cx.update(|cx| crate::fonts::ui_px(cx, Heights::ROW_COMPACT));
+        assert_eq!(trigger.bounds().size.height, row);
+    }
+}

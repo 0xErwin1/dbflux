@@ -29,7 +29,6 @@ pub(crate) fn render_joins(
     use dbflux_core::JoinOn;
     use gpui::SharedString;
     use gpui::prelude::*;
-    use gpui_component::ActiveTheme;
     use gpui_component::input::EditorState;
 
     let show_banner =
@@ -93,19 +92,11 @@ pub(crate) fn render_joins(
             .items_center();
 
         if let Some(dropdown) = kind_dropdowns.get(i).cloned() {
-            use dbflux_components::tokens::{Heights, Radii};
-            use gpui_component::ActiveTheme;
-            let theme = cx.theme();
             header = header.child(
                 mark.ring(&join_row, "kind", div())
                     .w(gpui::px(80.0))
-                    .h(Heights::BUTTON)
                     .flex_shrink_0()
-                    .rounded(Radii::SM)
-                    .border_1()
-                    .border_color(theme.input)
-                    .bg(theme.background)
-                    .child(dropdown),
+                    .child(super::compact_select(dropdown, cx)),
             );
         }
 
@@ -242,7 +233,6 @@ fn render_join_tree(
     cx: &mut Context<QueryBuilderPanel>,
 ) -> AnyElement {
     use dbflux_components::controls::{Button, Input};
-    use dbflux_components::tokens::{Heights, Radii};
     use dbflux_core::JoinFilterNode;
     use gpui::prelude::*;
     use gpui_component::ActiveTheme;
@@ -276,17 +266,11 @@ fn render_join_tree(
             }
 
             if let Some(dd) = op_dd {
-                let theme = cx.theme();
                 row = row.child(
                     mark.ring(&condition_row, "op", div())
                         .w(gpui::px(76.0))
-                        .h(Heights::BUTTON)
                         .flex_shrink_0()
-                        .rounded(Radii::SM)
-                        .border_1()
-                        .border_color(theme.input)
-                        .bg(theme.background)
-                        .child(dd),
+                        .child(super::compact_select(dd, cx)),
                 );
             }
 

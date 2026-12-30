@@ -5,15 +5,11 @@
 
 use dbflux_components::common::time_range::{TimeRange, TimeRangePanel};
 use dbflux_components::composites::BreadcrumbSegment;
-use dbflux_components::controls::{GpuiInput, InputState};
+use dbflux_components::controls::{FieldFrame, GpuiInput, InputState};
 use dbflux_components::icon::IconSource;
 use dbflux_components::icons::{AppIcon, DriverIconTone};
-use dbflux_components::primitives::{
-    Chamfer, ChamferRing, Icon, Kbd, SegmentedControl, SegmentedItem,
-};
-use dbflux_components::tokens::{
-    ChamferCut, ChromeColors, DocumentMetrics, Fields, FontSizes, ResultMetrics,
-};
+use dbflux_components::primitives::{Icon, Kbd, SegmentedControl, SegmentedItem};
+use dbflux_components::tokens::{ChromeColors, DocumentMetrics, Fields, FontSizes, ResultMetrics};
 use dbflux_components::typography::AppFonts;
 use dbflux_ui_base::AppStateEntity;
 use gpui::prelude::*;
@@ -119,32 +115,17 @@ pub(crate) fn search_field(
     width: Option<Rems>,
     focused: bool,
     cx: &App,
-) -> Div {
+) -> FieldFrame {
     let theme = cx.theme();
     let is_empty = input.read(cx).value().is_empty();
 
-    let mut shape = Chamfer::new(ChamferCut::CONTROL)
-        .fill(theme.background)
-        .border(theme.border);
-
-    if focused {
-        shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-    }
-
-    div()
-        .relative()
-        .flex()
+    FieldFrame::row()
+        .focused(focused)
         .flex_shrink_0()
-        .items_center()
-        .gap(Fields::GAP)
-        .h(Fields::HEIGHT)
-        .px(Fields::PADDING_X)
-        .text_size(Fields::TEXT)
         .map(|field| match width {
             Some(width) => field.w(width),
             None => field.flex_1().min_w_0(),
         })
-        .child(shape)
         .child(
             Icon::new(AppIcon::Search)
                 .size(DocumentMetrics::SEARCH_ICON)

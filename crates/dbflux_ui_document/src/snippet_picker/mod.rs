@@ -13,7 +13,7 @@
 use dbflux_app::keymap::ContextId;
 use dbflux_components::actions::{Cancel, Execute, SelectNext, SelectPrev};
 use dbflux_components::composites::ListRow;
-use dbflux_components::controls::{GpuiInput as Input, InputEvent, InputState};
+use dbflux_components::controls::{Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::Modal;
 use dbflux_components::primitives::{Badge, BadgeTone, Text};
@@ -24,7 +24,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::ActiveTheme;
 
 mod preview;
 

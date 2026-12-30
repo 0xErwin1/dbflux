@@ -1,4 +1,4 @@
-use crate::controls::{GpuiInput as Input, InputEvent, InputState};
+use crate::controls::{FieldFrame, Input, InputEvent, InputState};
 use crate::icons::AppIcon;
 use crate::primitives::{Icon, Text};
 use crate::tokens::{FontSizes, Heights, Radii, Spacing, ui};
@@ -7,7 +7,6 @@ use bolt::components::document_tree::{DocumentTreeRowHost, DocumentTreeRowView, 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
-use gpui_component::Sizable;
 use gpui_component::input::EditorState;
 use std::sync::Arc;
 
@@ -197,14 +196,19 @@ impl Render for DocumentTree {
                 .flex_col()
                 .p(Spacing::SM)
                 .child(
-                    div().flex_1().min_h_0().child(
-                        vim.editor(false)
-                            .w_full()
-                            .h_full()
-                            .font_family(crate::fonts::editor_family(cx))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(FontSizes::BASE),
-                    ),
+                    FieldFrame::area()
+                        .focus_within(&vim.input().read(cx).focus_handle(cx))
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            vim.editor(false)
+                                .appearance(false)
+                                .w_full()
+                                .h_full()
+                                .font_family(crate::fonts::editor_family(cx))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(FontSizes::BASE),
+                        ),
                 )
                 .children(vim.render_indicator(cx))
         });

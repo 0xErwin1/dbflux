@@ -2,10 +2,10 @@ use super::render_tree::{RowEntry, TreeRenderParams, render_tree_item};
 use super::tree_rows::row_element;
 use super::*;
 use crate::connection_failure::ConnectionFailure;
-use dbflux_components::controls::Button;
+use dbflux_components::controls::{Button, FieldFrame};
 use dbflux_components::icons::DriverIconTone;
-use dbflux_components::primitives::{Chamfer, ChamferRing, Icon, Kbd, Text};
-use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields, HeaderMetrics, ShellMetrics};
+use dbflux_components::primitives::{Icon, Kbd, Text};
+use dbflux_components::tokens::{ChromeColors, HeaderMetrics, ShellMetrics};
 
 /// Section label of the sidebar header for `tab`, tinted while the sidebar
 /// has keyboard focus.
@@ -225,28 +225,13 @@ impl Sidebar {
     ) -> impl IntoElement {
         let theme = cx.theme();
 
-        let mut shape = Chamfer::new(ChamferCut::CONTROL)
-            .fill(theme.background)
-            .border(theme.border);
-
-        if focused {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
-
         div()
             .flex_shrink_0()
             .px(ShellMetrics::SIDEBAR_FILTER_PADDING_X)
             .pb(ShellMetrics::SIDEBAR_FILTER_PADDING_BOTTOM)
             .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(Fields::GAP)
-                    .h(Fields::HEIGHT)
-                    .px(Fields::PADDING_X)
-                    .text_size(Fields::TEXT)
-                    .child(shape)
+                FieldFrame::row()
+                    .focused(focused)
                     .child(
                         Icon::new(AppIcon::Search)
                             .size(ShellMetrics::SIDEBAR_FILTER_ICON)

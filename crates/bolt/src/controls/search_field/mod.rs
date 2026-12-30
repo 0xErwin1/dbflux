@@ -8,12 +8,12 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, Theme};
 
-use super::{Input, InputState};
+use super::{Input, InputState, field_shape};
 use crate::composites::ShellIcons;
 use crate::icon::IconSource;
-use crate::primitives::{BadgeTone, Chamfer, ChamferRing, Icon};
+use crate::primitives::{BadgeTone, ChamferRing, Icon};
 use crate::selector::id_selector;
-use crate::tokens::{ChamferCut, ChromeColors, Fields};
+use crate::tokens::{ChromeColors, Fields};
 
 /// The count at the end of a [`SearchField`]: the caller's words for where
 /// the search stands (`"3 of 12"`, `"no matches"`, `"error"`) and the tone
@@ -134,7 +134,7 @@ impl RenderOnce for SearchField {
             .is_some_and(|count| count.tone == BadgeTone::Danger);
 
         let (border, ring) = field_frame(failed, focused, &theme);
-        let mut shape = field_shape(&theme, border);
+        let mut shape = field_shape(theme.background, border, false, false, cx);
         if let Some(ring) = ring {
             shape = shape.ring(ring);
         }
@@ -185,14 +185,6 @@ impl RenderOnce for SearchField {
             .children(count)
             .children(self.trailing)
     }
-}
-
-/// The frame both a search field and its closed trigger draw: the ground fill
-/// cut 6 behind `border`.
-pub(super) fn field_shape(theme: &Theme, border: Hsla) -> Chamfer {
-    Chamfer::new(ChamferCut::CONTROL)
-        .fill(theme.background)
-        .border(border)
 }
 
 /// The metrics both a search field and its closed trigger draw: `id` as the

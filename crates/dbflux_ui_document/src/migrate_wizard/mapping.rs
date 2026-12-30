@@ -21,8 +21,7 @@
 //! `dbflux_components` abstraction.
 
 use dbflux_components::controls::{
-    Button, Dropdown, DropdownItem, DropdownSelectionChanged, GpuiInput as Input, InputEvent,
-    InputState,
+    Button, Dropdown, DropdownItem, DropdownSelectionChanged, Input, InputEvent, InputState,
 };
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{FocusShape, focus_ring};
@@ -36,7 +35,7 @@ use dbflux_ui_base::app_state_entity::AppStateEntity;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
 use crate::migrate_wizard::column_mapping::{

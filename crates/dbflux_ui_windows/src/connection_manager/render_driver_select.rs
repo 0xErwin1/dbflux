@@ -1,7 +1,7 @@
 use crate::tokens::ConnectionFormMetrics;
 use dbflux_app::keymap::Command;
 use dbflux_components::composites::Island;
-use dbflux_components::controls::{Button, Input};
+use dbflux_components::controls::{Button, FieldFrame, Input};
 use dbflux_components::icons::{AppIcon, DriverIconTone};
 use dbflux_components::primitives::{Chamfer, ChamferRing, Icon, Kbd, Text};
 use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields, IslandMetrics, ShellMetrics};
@@ -141,25 +141,10 @@ impl ConnectionManagerWindow {
         let focused = filter.focus_handle(cx).contains_focused(window, cx);
         let theme = cx.theme();
 
-        let mut shape = Chamfer::new(ChamferCut::CONTROL)
-            .fill(theme.background)
-            .border(theme.border);
-
-        if focused {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
-
-        let filter_field = div()
-            .relative()
-            .flex()
+        let filter_field = FieldFrame::row()
+            .focused(focused)
             .flex_shrink_0()
-            .items_center()
-            .gap(Fields::GAP)
             .w(ConnectionFormMetrics::PICKER_FILTER_WIDTH)
-            .h(Fields::HEIGHT)
-            .px(Fields::PADDING_X)
-            .text_size(Fields::TEXT)
-            .child(shape)
             .child(
                 Icon::new(AppIcon::Search)
                     .size(ShellMetrics::SIDEBAR_FILTER_ICON)

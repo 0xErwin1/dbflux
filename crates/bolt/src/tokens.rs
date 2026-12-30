@@ -98,9 +98,9 @@ pub struct ChamferCut;
 impl ChamferCut {
     /// Keycaps, badges, counters (4 px).
     pub const KEYCAP: Pixels = px(4.0);
-    /// Controls 24–30 px tall: buttons, selects, icon buttons (6 px).
+    /// Controls 24–34 px tall: buttons, fields, selects, icon buttons (6 px).
     pub const CONTROL: Pixels = px(6.0);
-    /// Inputs, document tabs (top-left only), segmented controls (8 px).
+    /// Result tabs (top-left only), banners, modal code blocks (8 px).
     pub const INPUT: Pixels = px(8.0);
     /// Large 44 px buttons (10 px).
     pub const LARGE_CONTROL: Pixels = px(10.0);

@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{App, Pixels, Rems, div};
 use gpui_component::ActiveTheme;
 
-use crate::primitives::Chamfer;
+use crate::controls::field_shape;
 use crate::tokens::{ChamferCut, Fields};
 
 pub(crate) const CONTROL_SHELL_HEIGHT: Rems = Fields::HEIGHT;
@@ -37,11 +37,7 @@ pub fn control_shell(child: impl IntoElement, cx: &App) -> gpui::Div {
         .flex()
         .items_center()
         .px(metrics.horizontal_padding)
-        .child(
-            Chamfer::new(metrics.cut)
-                .fill(theme.secondary)
-                .border(theme.border),
-        )
+        .child(field_shape(theme.secondary, theme.border, false, false, cx))
         .child(child)
 }
 

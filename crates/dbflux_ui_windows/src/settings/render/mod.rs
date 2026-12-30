@@ -1,10 +1,10 @@
 use crate::tokens::SettingsMetrics;
 use dbflux_components::components::tree_nav::FlatRow;
 use dbflux_components::composites::{Island, ListRow};
-use dbflux_components::controls::{Button, Input};
+use dbflux_components::controls::{Button, FieldFrame, Input};
 use dbflux_components::modals::{ConfirmOutcome, ConfirmRequest, ModalVariant};
-use dbflux_components::primitives::{Chamfer, ChamferRing, Icon, Kbd, Text};
-use dbflux_components::tokens::{ChamferCut, ChromeColors, Fields, IslandMetrics, ShellMetrics};
+use dbflux_components::primitives::{Icon, Kbd, Text};
+use dbflux_components::tokens::{ChromeColors, IslandMetrics, ShellMetrics};
 use dbflux_ui_base::keymap::{RunCommand, run_command};
 use dbflux_ui_base::platform;
 use gpui::prelude::*;
@@ -105,44 +105,30 @@ impl SettingsCoordinator {
         let query_is_empty = search.value().is_empty();
         let focused = search.focus_handle(cx).contains_focused(window, cx);
 
-        let mut shape = Chamfer::new(ChamferCut::CONTROL)
-            .fill(theme.background)
-            .border(theme.border);
-
-        if focused {
-            shape = shape.ring(ChamferRing::focus(ChromeColors::tint(theme)));
-        }
-
         div()
             .flex_shrink_0()
             .p(SettingsMetrics::NAV_SEARCH_PADDING)
             .child(
-                div()
-                    .id("settings-nav-search")
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap(Fields::GAP)
-                    .h(Fields::HEIGHT)
-                    .px(Fields::PADDING_X)
-                    .text_size(Fields::TEXT)
-                    .child(shape)
-                    .child(
-                        Icon::new(dbflux_components::icons::AppIcon::Search)
-                            .size(SettingsMetrics::NAV_SEARCH_ICON)
-                            .color(theme.muted_foreground),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.nav_search)
-                                .id("settings-nav-search-input")
-                                .aria_label(dbflux_i18n::t!("settings.nav.search_placeholder"))
-                                .small()
-                                .appearance(false)
-                                .cleanable(true),
-                        ),
-                    )
-                    .when(query_is_empty, |field| field.child(Kbd::new("/"))),
+                div().id("settings-nav-search").child(
+                    FieldFrame::row()
+                        .focused(focused)
+                        .child(
+                            Icon::new(dbflux_components::icons::AppIcon::Search)
+                                .size(SettingsMetrics::NAV_SEARCH_ICON)
+                                .color(theme.muted_foreground),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.nav_search)
+                                    .id("settings-nav-search-input")
+                                    .aria_label(dbflux_i18n::t!("settings.nav.search_placeholder"))
+                                    .small()
+                                    .appearance(false)
+                                    .cleanable(true),
+                            ),
+                        )
+                        .when(query_is_empty, |field| field.child(Kbd::new("/"))),
+                ),
             )
     }
 

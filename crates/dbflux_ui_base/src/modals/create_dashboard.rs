@@ -1,4 +1,4 @@
-use dbflux_components::controls::{Button, GpuiInput as Input, InputState};
+use dbflux_components::controls::{Button, Input, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal::{Modal, ModalFocus};
 use dbflux_components::primitives::Text;

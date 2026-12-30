@@ -1,10 +1,10 @@
 use crate::components::json_editor_view;
 use crate::controls::Button;
-use crate::controls::{GpuiInput as Input, InputState};
+use crate::controls::{FieldFrame, Input, InputState};
 use crate::icons::AppIcon;
 use crate::modals::modal::{Modal, ModalFocus, ModalVariant};
-use crate::primitives::{Icon, Text};
-use crate::tokens::{FontSizes, Heights, Spacing};
+use crate::primitives::{BannerBlock, BannerVariant, Text};
+use crate::tokens::{FontSizes, Spacing};
 use crate::vim::{VimBinding, VimHost};
 use dbflux_core::LogErr;
 use dbflux_core::keymap_types::Command;
@@ -295,17 +295,15 @@ impl Render for ModalImportDashboard {
                 "modals.import_dashboard.json_label"
             )))
             .child(
-                div()
-                    .border_1()
-                    .border_color(theme.border)
-                    .rounded(px(4.0)) // guardrail-allow: border radius
-                    .bg(theme.background)
+                FieldFrame::area()
+                    .focus_within(&self.vim.input().read(cx).focus_handle(cx))
                     .h(px(360.0))
                     .p(Spacing::SM)
                     .overflow_hidden()
                     .child(
                         self.vim
                             .editor(false)
+                            .appearance(false)
                             .w_full()
                             .h_full()
                             .font_family(crate::fonts::editor_family(cx))
@@ -316,29 +314,8 @@ impl Render for ModalImportDashboard {
             .children(self.vim.render_indicator(cx));
 
         // Validation banner (only when there is an error).
-        let validation_banner = validation_error.map(|err| {
-            div()
-                .flex()
-                .items_center()
-                .gap(Spacing::SM)
-                .px(Spacing::SM)
-                .py(Spacing::XS)
-                .bg(theme.danger.opacity(0.1))
-                .border_1()
-                .border_color(theme.danger.opacity(0.3))
-                .rounded(px(4.0)) // guardrail-allow: border radius
-                .child(
-                    Icon::new(AppIcon::CircleAlert)
-                        .size(Heights::ICON_SM)
-                        .danger(),
-                )
-                .child(
-                    div()
-                        .text_size(FontSizes::XS)
-                        .text_color(theme.danger)
-                        .child(err),
-                )
-        });
+        let validation_banner =
+            validation_error.map(|err| BannerBlock::new(BannerVariant::Danger, err));
 
         let body = div()
             .flex()

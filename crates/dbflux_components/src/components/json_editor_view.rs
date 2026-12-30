@@ -1,7 +1,7 @@
-use crate::controls::Button;
+use crate::controls::{Button, FieldFrame};
 use crate::icons::AppIcon;
-use crate::primitives::{Chamfer, Icon};
-use crate::tokens::{ChamferCut, ChromeColors, Fields, ModalMetrics};
+use crate::primitives::Icon;
+use crate::tokens::{ChromeColors, Fields, ModalMetrics};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::ActiveTheme;
@@ -182,19 +182,15 @@ impl JsonEditorView {
             .gap(ModalMetrics::BODY_GAP)
             .p(ModalMetrics::PADDING)
             .child(
-                div()
-                    .relative()
+                FieldFrame::new()
+                    .focus_within(&self.input.read(cx).focus_handle(cx))
                     .flex_1()
                     .min_h(self.min_editor_height)
                     .p(ModalMetrics::CODE_PADDING_X)
                     .overflow_hidden()
                     .child(
-                        Chamfer::new(ChamferCut::INPUT)
-                            .fill(theme.background)
-                            .border(theme.border),
-                    )
-                    .child(
                         Editor::new(&self.input)
+                            .appearance(false)
                             .readonly(self.readonly)
                             .w_full()
                             .h_full()

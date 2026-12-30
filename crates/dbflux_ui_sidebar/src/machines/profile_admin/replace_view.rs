@@ -1,6 +1,6 @@
 //! Drawing of the replacement dialog (12), one function per state.
 
-use dbflux_components::controls::{Button, Input, is_activation_key};
+use dbflux_components::controls::{Button, FieldFrame, Input, is_activation_key};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::{
     Modal, ModalVariant, modal_field, modal_hint, modal_lead, modal_warning_edge,
@@ -10,7 +10,7 @@ use dbflux_components::tokens::{ChromeColors, Heights, ModalMetrics, Spacing};
 use dbflux_ipc::daemon_socket::{ProfileImpact, SecretKind};
 use dbflux_machine_link::{AdminRefusal, ShapeProblem};
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, Div, KeyDownEvent, SharedString, Window, div, px};
+use gpui::{ClickEvent, Context, Div, Focusable as _, KeyDownEvent, SharedString, Window, div, px};
 use gpui_component::ActiveTheme;
 use gpui_component::input::{Textarea, TextareaState};
 
@@ -234,10 +234,17 @@ impl ReplaceRemoteSecretDialog {
         let label = dbflux_i18n::t!(label_key);
         modal_field(
             label,
-            div()
-                .id(id)
-                .w_full()
-                .child(Textarea::new(state).redacted(true).w_full()),
+            div().id(id).w_full().child(
+                FieldFrame::area()
+                    .focus_within(&state.read(cx).focus_handle(cx))
+                    .child(
+                        Textarea::new(state)
+                            .redacted(true)
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full(),
+                    ),
+            ),
             cx,
         )
     }

@@ -1,3 +1,4 @@
+use crate::controls::FieldFrame;
 use crate::icon::IconSource;
 use crate::primitives::Icon;
 use crate::selector::id_selector;
@@ -89,19 +90,14 @@ impl RenderOnce for FilePicker {
         };
 
         let on_browse = self.on_browse.clone();
-        let picker_button = div()
-            .id(self.id.clone())
-            .debug_selector(id_selector(&self.id))
+        let frame = FieldFrame::new()
+            .select()
+            .hoverable("file-picker-shape")
             .flex()
             .items_center()
             .gap_2()
             .h(Heights::CONTROL)
             .px_2()
-            .border_1()
-            .border_color(theme.input)
-            .rounded(Radii::SM)
-            .cursor_pointer()
-            .hover(|d| d.bg(theme.list_hover))
             .child(
                 Icon::new(self.folder_icon.clone())
                     .size(ui(14.0))
@@ -112,7 +108,12 @@ impl RenderOnce for FilePicker {
                     .text_size(FontSizes::SM)
                     .text_color(label_color)
                     .child(SharedString::from(display_label)),
-            )
+            );
+        let picker_button = div()
+            .id(self.id.clone())
+            .debug_selector(id_selector(&self.id))
+            .cursor_pointer()
+            .child(frame)
             .when_some(on_browse, |d, handler| {
                 d.on_click(move |event, window, cx| {
                     handler(event, window, cx);

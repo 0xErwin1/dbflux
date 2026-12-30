@@ -4,12 +4,13 @@
 // placeholder — stay here as extensions over the generic controls. Bolt's
 // keymap seam lives at `bolt::keymap`.
 
+mod date_field;
 mod dropdown;
 
 pub use bolt::controls::{
     BadgeLabel, Button, ButtonFills, ButtonSize, ButtonVariant, Checkbox, Dropdown,
-    DropdownDismissed, DropdownItem, DropdownSelectionChanged, LabelSegment, button_colors,
-    is_activation_key,
+    DropdownDismissed, DropdownItem, DropdownSelectionChanged, FieldFrame, LabelSegment,
+    button_colors, is_activation_key,
 };
 pub use bolt::controls::{
     CodeActionProvider, CompletionProvider, GpuiInput, INPUT_CONTEXT, Input, InputContentType,
@@ -17,6 +18,7 @@ pub use bolt::controls::{
     InputOutdentInline, InputPosition, InputSearch, InputState, ReadOnlyAccessibility,
     ReadOnlyEditor, ReadonlyTextView, Rope, RopeExt, TriggerCompletion,
 };
+pub(crate) use date_field::date_field;
 #[cfg(test)]
 pub(crate) use dropdown::bind_dropdown_keys_for_tests;
 pub use dropdown::{DropdownEnvironment, install_keymap_seams};

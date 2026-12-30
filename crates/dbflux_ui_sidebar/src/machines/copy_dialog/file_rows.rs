@@ -200,12 +200,8 @@ impl CopyConnectionDialog {
             file = dbflux_i18n::t!(file_in_sentence_key(kind)),
             machine = machine
         );
+        let refused = matches!(state, RowState::NotAbsolute | RowState::Refused);
         let input = div()
-            .border_1()
-            .border_color(match state {
-                RowState::NotAbsolute | RowState::Refused => danger,
-                _ => gpui::transparent_black(),
-            })
             .font_family(dbflux_components::fonts::editor_family(cx))
             .child(
                 Input::new(&control.path)
@@ -215,7 +211,8 @@ impl CopyConnectionDialog {
                     )))
                     .aria_label(label)
                     .small()
-                    .w_full(),
+                    .w_full()
+                    .refused(refused),
             )
             .into_any_element();
 

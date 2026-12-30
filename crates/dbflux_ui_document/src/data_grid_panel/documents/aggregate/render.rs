@@ -7,14 +7,14 @@
 
 use dbflux_app::keymap::{Command, ContextId};
 use dbflux_components::composites::{EmptyState, MenuItem, menu_frame, menu_row};
-use dbflux_components::controls::{Button, Checkbox};
+use dbflux_components::controls::{Button, Checkbox, FieldFrame};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::modals::modal::{Modal, ModalVariant};
 use dbflux_components::modals::{modal_code, modal_lead};
 use dbflux_components::primitives::{
-    BannerBlock, BannerVariant, Chamfer, Icon, SegmentedControl, SegmentedItem,
+    BannerBlock, BannerVariant, Icon, SegmentedControl, SegmentedItem,
 };
-use dbflux_components::tokens::{ChamferCut, CollectionMetrics, ModalMetrics, Spacing};
+use dbflux_components::tokens::{CollectionMetrics, ModalMetrics, Spacing};
 use dbflux_components::typography::AppFonts;
 use dbflux_components::vim::VimBinding;
 use gpui::prelude::*;
@@ -109,18 +109,17 @@ impl DataGridPanel {
             .relative()
             .h(CollectionMetrics::PIPELINE_EDITOR_HEIGHT)
             .child(
-                Chamfer::new(ChamferCut::CONTROL)
-                    .fill(theme.background)
-                    .border(if error.is_some() {
-                        theme.danger
-                    } else {
-                        theme.input
-                    }),
+                FieldFrame::new()
+                    .error(error.is_some())
+                    .focus_within(&aggregate.pipeline_vim.input().read(cx).focus_handle(cx))
+                    .absolute()
+                    .inset_0(),
             )
             .child(
                 editor_container
                     .relative()
                     .size_full()
+                    .px(Spacing::XS)
                     .py(CollectionMetrics::PIPELINE_EDITOR_PADDING_Y)
                     .font_family(dbflux_components::fonts::editor_family(cx))
                     .text_size(CollectionMetrics::SLOT_FONT)
@@ -128,6 +127,7 @@ impl DataGridPanel {
                         aggregate
                             .pipeline_vim
                             .editor(false)
+                            .appearance(false)
                             .bordered(false)
                             .size_full(),
                     ),

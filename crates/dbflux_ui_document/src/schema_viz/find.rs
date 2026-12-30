@@ -9,7 +9,7 @@
 use dbflux_app::keymap::ContextId;
 use dbflux_components::actions::{Cancel, Execute, SelectNext, SelectPrev};
 use dbflux_components::composites::ListRow;
-use dbflux_components::controls::{GpuiInput as Input, InputEvent, InputState};
+use dbflux_components::controls::{Input, InputEvent, InputState};
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, Text};
 use dbflux_components::tokens::{self, Spacing};
@@ -18,7 +18,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::{ActiveTheme, Sizable};
+use gpui_component::ActiveTheme;
 
 /// 07 draws the popover about 245 px wide, 12 px inside the canvas corner.
 const POPOVER_WIDTH: f32 = 260.0;

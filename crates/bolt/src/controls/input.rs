@@ -439,7 +439,7 @@ fn text_weight(chamfered: bool, weight: Option<FontWeight>) -> FontWeight {
 
 /// What a field's caption reports, which also colors its frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Notice {
+pub(super) enum Notice {
     Danger,
     Warning,
 }
@@ -464,12 +464,17 @@ fn frame_tone(notice: Option<Notice>, refused: bool) -> Option<Notice> {
 
 /// The ring drawn along the whole outline of a field.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Ring {
+pub(super) enum Ring {
     Focus,
     Danger,
 }
 
-fn ring_of(focused: bool, disabled: bool, ringed: bool, tone: Option<Notice>) -> Option<Ring> {
+pub(super) fn ring_of(
+    focused: bool,
+    disabled: bool,
+    ringed: bool,
+    tone: Option<Notice>,
+) -> Option<Ring> {
     if ringed && tone == Some(Notice::Danger) {
         return Some(Ring::Danger);
     }
@@ -477,7 +482,7 @@ fn ring_of(focused: bool, disabled: bool, ringed: bool, tone: Option<Notice>) ->
     (focused && !disabled).then_some(Ring::Focus)
 }
 
-fn frame_border(notice: Option<Notice>, cx: &App) -> Hsla {
+pub(super) fn frame_border(notice: Option<Notice>, cx: &App) -> Hsla {
     match notice {
         Some(Notice::Warning) => cx.theme().warning,
         Some(Notice::Danger) => field_border(true, cx),
