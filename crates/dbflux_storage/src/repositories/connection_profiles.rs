@@ -4,12 +4,20 @@
 //! create to connect to various databases.
 
 use log::info;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::changed_rows::{self, Row, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profiles",
+    owned_by: "id = ?1",
+    key: &[],
+    stamp: Some(Stamp::Sqlite),
+};
 
 pub use super::connection_driver_configs::ConnectionDriverConfigsRepository;
 pub use super::connection_profile_access_params::ConnectionProfileAccessParamsRepository;
@@ -73,6 +81,16 @@ impl ConnectionProfileRepository {
 
         transaction.commit().map_err(sqlite_error)?;
         Ok(value)
+    }
+
+    /// Runs `write`, which stores the child rows of the profile `id`, and
+    /// dates the profile when it changed any.
+    pub fn dating<T>(
+        &self,
+        id: &str,
+        write: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        changed_rows::dating(self.conn(), &ROWS, id, write)
     }
 
     /// Returns a configs repository for this profile.
@@ -389,72 +407,7 @@ impl ConnectionProfileRepository {
 
     /// Upserts a connection profile (insert or update).
     pub fn upsert(&self, profile: &ConnectionProfileDto) -> Result<(), StorageError> {
-        self.conn()
-            .execute(
-                r#"
-                INSERT INTO cfg_connection_profiles (
-                    id, name, driver_id, description, favorite, color, icon,
-                    save_password, kind, access_kind, access_provider,
-                    auth_profile_id, proxy_profile_id,
-                    ssh_tunnel_profile_id, environment, navigator_view, show_all_databases,
-                    read_only, custom_environment_id, environment_rule_override, created_at, updated_at
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-                    ?19, ?20,
-                    datetime('now'), datetime('now')
-                )
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    driver_id = excluded.driver_id,
-                    description = excluded.description,
-                    favorite = excluded.favorite,
-                    color = excluded.color,
-                    icon = excluded.icon,
-                    save_password = excluded.save_password,
-                    kind = excluded.kind,
-                    access_kind = excluded.access_kind,
-                    access_provider = excluded.access_provider,
-                    auth_profile_id = excluded.auth_profile_id,
-                    proxy_profile_id = excluded.proxy_profile_id,
-                    ssh_tunnel_profile_id = excluded.ssh_tunnel_profile_id,
-                    environment = excluded.environment,
-                    navigator_view = excluded.navigator_view,
-                    show_all_databases = excluded.show_all_databases,
-                    read_only = excluded.read_only,
-                    custom_environment_id = excluded.custom_environment_id,
-                    environment_rule_override = excluded.environment_rule_override,
-                    updated_at = datetime('now')
-                "#,
-                params![
-                    profile.id,
-                    profile.name,
-                    profile.driver_id,
-                    profile.description,
-                    profile.favorite as i32,
-                    profile.color,
-                    profile.icon,
-                    profile.save_password as i32,
-                    profile.kind,
-                    profile.access_kind,
-                    profile.access_provider,
-                    profile.auth_profile_id,
-                    profile.proxy_profile_id,
-                    profile.ssh_tunnel_profile_id,
-                    profile.environment,
-                    profile.navigator_view,
-                    profile.show_all_databases as i32,
-                    profile.read_only as i32,
-                    profile.custom_environment_id,
-                    profile.environment_rule_override,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        info!("Upserted connection profile: {}", profile.name);
-        Ok(())
+        changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()]).map(|_| ())
     }
 
     /// Deletes a connection profile by ID.
@@ -550,6 +503,45 @@ impl ConnectionProfileDto {
             custom_environment_id: None,
             environment_rule_override: None,
         }
+    }
+}
+
+impl ConnectionProfileDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("name", Value::from(self.name.clone())),
+            ("driver_id", Value::from(self.driver_id.clone())),
+            ("description", Value::from(self.description.clone())),
+            ("favorite", Value::from(self.favorite)),
+            ("color", Value::from(self.color.clone())),
+            ("icon", Value::from(self.icon.clone())),
+            ("save_password", Value::from(self.save_password)),
+            ("kind", Value::from(self.kind.clone())),
+            ("access_kind", Value::from(self.access_kind.clone())),
+            ("access_provider", Value::from(self.access_provider.clone())),
+            ("auth_profile_id", Value::from(self.auth_profile_id.clone())),
+            (
+                "proxy_profile_id",
+                Value::from(self.proxy_profile_id.clone()),
+            ),
+            (
+                "ssh_tunnel_profile_id",
+                Value::from(self.ssh_tunnel_profile_id.clone()),
+            ),
+            ("environment", Value::from(self.environment.clone())),
+            ("navigator_view", Value::from(self.navigator_view.clone())),
+            ("show_all_databases", Value::from(self.show_all_databases)),
+            ("read_only", Value::from(self.read_only)),
+            (
+                "custom_environment_id",
+                Value::from(self.custom_environment_id.clone()),
+            ),
+            (
+                "environment_rule_override",
+                Value::from(self.environment_rule_override.clone()),
+            ),
+        ]
     }
 }
 

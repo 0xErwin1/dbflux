@@ -1,10 +1,18 @@
 //! Repository for connection profile hook args in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_hook_args",
+    owned_by: "hook_id = ?1",
+    key: &["position"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileHookArgsRepository {
     conn: OwnedConnection,
@@ -113,6 +121,22 @@ impl ConnectionProfileHookArgsRepository {
             self.insert(&dto)?;
         }
         Ok(())
+    }
+    /// Stores `args` as the arguments of the hook, writing only what differs.
+    pub fn replace_for_hook(&self, hook_id: &str, args: &[String]) -> Result<(), StorageError> {
+        let rows: Vec<Row> = args
+            .iter()
+            .enumerate()
+            .map(|(position, value)| {
+                vec![
+                    ("id", Value::from(uuid::Uuid::new_v4().to_string())),
+                    ("hook_id", Value::from(hook_id.to_string())),
+                    ("position", Value::from(position as i32)),
+                    ("value", Value::from(value.clone())),
+                ]
+            })
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, hook_id, &rows).map(|_| ())
     }
 }
 

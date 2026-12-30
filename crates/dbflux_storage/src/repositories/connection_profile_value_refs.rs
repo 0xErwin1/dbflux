@@ -4,9 +4,10 @@
 //! which stores value references (secrets, params, auth) for connection profiles.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
 
@@ -48,6 +49,13 @@ impl RefKind {
         }
     }
 }
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_value_refs",
+    owned_by: "profile_id = ?1",
+    key: &["ref_key"],
+    stamp: None,
+};
 
 /// Repository for managing connection profile value references.
 /// This is always used behind a ConnectionProfileRepository.
@@ -224,16 +232,14 @@ impl ConnectionProfileValueRefsRepository {
     }
 
     /// Replaces all value refs for a profile (delete old, insert new).
+    /// Stores `rows` as all of them, writing only what differs.
     pub fn replace_for_profile(
         &self,
         profile_id: &str,
-        refs: &[ConnectionProfileValueRefDto],
+        rows: &[ConnectionProfileValueRefDto],
     ) -> Result<(), StorageError> {
-        self.delete_for_profile(profile_id)?;
-        for r in refs {
-            self.insert(r)?;
-        }
-        Ok(())
+        let rows: Vec<Row> = rows.iter().map(ConnectionProfileValueRefDto::row).collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows).map(|_| ())
     }
 }
 
@@ -398,5 +404,24 @@ impl ConnectionProfileValueRefDto {
             param_name: None,
             auth_field: Some(field),
         }
+    }
+}
+
+impl ConnectionProfileValueRefDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("ref_key", Value::from(self.ref_key.clone())),
+            ("ref_kind", Value::from(self.ref_kind.clone())),
+            ("ref_value", Value::from(self.ref_value.clone())),
+            ("ref_provider", Value::from(self.ref_provider.clone())),
+            ("ref_json_key", Value::from(self.ref_json_key.clone())),
+            ("literal_value", Value::from(self.literal_value.clone())),
+            ("env_key", Value::from(self.env_key.clone())),
+            ("secret_locator", Value::from(self.secret_locator.clone())),
+            ("param_name", Value::from(self.param_name.clone())),
+            ("auth_field", Value::from(self.auth_field.clone())),
+        ]
     }
 }

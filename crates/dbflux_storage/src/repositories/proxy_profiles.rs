@@ -6,12 +6,27 @@
 //! The auth_json column was dropped in migration v10.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::changed_rows::{self, Row, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const AUTH_ROWS: Table = Table {
+    name: "cfg_proxy_auth",
+    owned_by: "proxy_profile_id = ?1",
+    key: &[],
+    stamp: None,
+};
+
+const ROWS: Table = Table {
+    name: "cfg_proxy_profiles",
+    owned_by: "id = ?1",
+    key: &[],
+    stamp: Some(Stamp::Sqlite),
+};
 
 use super::proxy_auth::{ProxyAuthDto, ProxyAuthRepository};
 
@@ -303,87 +318,33 @@ impl ProxyProfileRepository {
         profile: &ProxyProfileDto,
         auth: Option<&ProxyAuthDto>,
     ) -> Result<(), StorageError> {
-        // Start transaction for atomic write
-        let tx = self
-            .conn()
-            .unchecked_transaction()
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
-
-        tx.execute(
-            r#"
-            INSERT INTO cfg_proxy_profiles (
-                id, name, kind, host, port, auth_kind, no_proxy, enabled, save_secret, created_at, updated_at, ca_certificate_path
-            ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), datetime('now'), ?10
-            )
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                kind = excluded.kind,
-                host = excluded.host,
-                port = excluded.port,
-                auth_kind = excluded.auth_kind,
-                no_proxy = excluded.no_proxy,
-                enabled = excluded.enabled,
-                save_secret = excluded.save_secret,
-                ca_certificate_path = excluded.ca_certificate_path,
-                updated_at = datetime('now')
-            "#,
-            params![
-                profile.id,
-                profile.name,
-                profile.kind,
-                profile.host,
-                profile.port,
-                profile.auth_kind,
-                profile.no_proxy,
-                profile.enabled as i32,
-                profile.save_secret as i32,
-                profile.ca_certificate_path,
-            ],
-        )
-        .map_err(|source| StorageError::Sqlite {
+        let sqlite_error = |source| StorageError::Sqlite {
             path: "dbflux.db".into(),
             source,
-        })?;
+        };
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
 
-        // Upsert auth credentials if provided
-        if let Some(auth_data) = auth {
-            let mut auth_dto = auth_data.clone();
-            auth_dto.proxy_profile_id = profile.id.clone();
-            tx.execute(
-                r#"
-                INSERT INTO cfg_proxy_auth (
-                    proxy_profile_id, username, domain, password_secret_ref
-                ) VALUES (
-                    ?1, ?2, ?3, ?4
-                )
-                ON CONFLICT(proxy_profile_id) DO UPDATE SET
-                    username = excluded.username,
-                    domain = excluded.domain,
-                    password_secret_ref = excluded.password_secret_ref
-                "#,
-                params![
-                    auth_dto.proxy_profile_id,
-                    auth_dto.username,
-                    auth_dto.domain,
-                    auth_dto.password_secret_ref,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
+        changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()])?;
+
+        if let Some(auth) = auth {
+            let row = vec![
+                ("proxy_profile_id", Value::from(profile.id.clone())),
+                ("username", Value::from(auth.username.clone())),
+                ("domain", Value::from(auth.domain.clone())),
+                (
+                    "password_secret_ref",
+                    Value::from(auth.password_secret_ref.clone()),
+                ),
+            ];
+            changed_rows::dating(self.conn(), &ROWS, &profile.id, || {
+                changed_rows::store(self.conn(), &AUTH_ROWS, &profile.id, &[row])
             })?;
         }
 
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: "dbflux.db".into(),
-            source,
-        })?;
+        tx.commit().map_err(sqlite_error)?;
 
-        info!("Upserted proxy profile: {}", profile.name);
+        info!("Saved proxy profile: {}", profile.name);
         Ok(())
     }
 
@@ -488,6 +449,26 @@ impl ProxyProfileDto {
     /// Returns true if this profile uses NTLM auth.
     pub fn is_ntlm_auth(&self) -> bool {
         self.auth_kind.eq_ignore_ascii_case("ntlm")
+    }
+}
+
+impl ProxyProfileDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("name", Value::from(self.name.clone())),
+            ("kind", Value::from(self.kind.clone())),
+            ("host", Value::from(self.host.clone())),
+            ("port", Value::from(self.port)),
+            ("auth_kind", Value::from(self.auth_kind.clone())),
+            ("no_proxy", Value::from(self.no_proxy.clone())),
+            ("enabled", Value::from(self.enabled)),
+            ("save_secret", Value::from(self.save_secret)),
+            (
+                "ca_certificate_path",
+                Value::from(self.ca_certificate_path.clone()),
+            ),
+        ]
     }
 }
 

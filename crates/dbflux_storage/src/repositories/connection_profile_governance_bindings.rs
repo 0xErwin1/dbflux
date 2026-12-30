@@ -1,10 +1,18 @@
 //! Repository for connection profile governance bindings in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_governance_bindings",
+    owned_by: "profile_id = ?1",
+    key: &["order_index"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileGovernanceBindingsRepository {
     conn: OwnedConnection,
@@ -110,6 +118,19 @@ impl ConnectionProfileGovernanceBindingsRepository {
 
         Ok(())
     }
+    /// Stores `rows` as all of them, writing only what differs, and returns
+    /// the id each one has.
+    pub fn replace_for_profile(
+        &self,
+        profile_id: &str,
+        rows: &[ConnectionProfileGovernanceBindingDto],
+    ) -> Result<Vec<String>, StorageError> {
+        let rows: Vec<Row> = rows
+            .iter()
+            .map(ConnectionProfileGovernanceBindingDto::row)
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,5 +149,16 @@ impl ConnectionProfileGovernanceBindingDto {
             actor_id,
             order_index,
         }
+    }
+}
+
+impl ConnectionProfileGovernanceBindingDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("actor_id", Value::from(self.actor_id.clone())),
+            ("order_index", Value::from(self.order_index)),
+        ]
     }
 }

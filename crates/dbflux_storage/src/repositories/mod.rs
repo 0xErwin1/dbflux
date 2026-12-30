@@ -12,6 +12,7 @@ pub mod traits;
 
 pub mod auth_profile_fields;
 pub mod auth_profiles;
+mod changed_rows;
 pub mod connection_driver_configs;
 pub mod connection_folders;
 pub mod connection_profile_access_params;

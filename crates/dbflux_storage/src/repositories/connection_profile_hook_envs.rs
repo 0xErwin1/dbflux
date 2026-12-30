@@ -1,11 +1,19 @@
 //! Repository for connection profile hook environment variables in dbflux.db.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_hook_envs",
+    owned_by: "hook_id = ?1",
+    key: &["key"],
+    stamp: None,
+};
 
 pub struct ConnectionProfileHookEnvsRepository {
     conn: OwnedConnection,
@@ -119,6 +127,25 @@ impl ConnectionProfileHookEnvsRepository {
             self.insert(&dto)?;
         }
         Ok(())
+    }
+    /// Stores `values` as the environment of the hook, writing only what differs.
+    pub fn replace_for_hook(
+        &self,
+        hook_id: &str,
+        values: &HashMap<String, String>,
+    ) -> Result<(), StorageError> {
+        let rows: Vec<Row> = values
+            .iter()
+            .map(|(key, value)| {
+                vec![
+                    ("id", Value::from(uuid::Uuid::new_v4().to_string())),
+                    ("hook_id", Value::from(hook_id.to_string())),
+                    ("key", Value::from(key.clone())),
+                    ("value", Value::from(value.clone())),
+                ]
+            })
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, hook_id, &rows).map(|_| ())
     }
 }
 

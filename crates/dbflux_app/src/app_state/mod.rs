@@ -4668,6 +4668,8 @@ mod tests {
 
     mod environment_writes;
 
+    mod unchanged_saves;
+
     mod remote_profiles;
 
     mod system_secret_store;

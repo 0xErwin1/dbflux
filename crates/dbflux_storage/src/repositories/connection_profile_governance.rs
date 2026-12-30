@@ -4,11 +4,19 @@
 //! which stores MCP governance settings for connection profiles.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_connection_profile_governance",
+    owned_by: "profile_id = ?1",
+    key: &["governance_key"],
+    stamp: None,
+};
 
 /// Repository for managing connection profile governance settings.
 /// This is always used behind a ConnectionProfileRepository.
@@ -148,6 +156,18 @@ impl ConnectionProfileGovernanceRepository {
 
         Ok(())
     }
+    /// Stores `rows` as all of them, writing only what differs.
+    pub fn replace_for_profile(
+        &self,
+        profile_id: &str,
+        rows: &[ConnectionProfileGovernanceDto],
+    ) -> Result<(), StorageError> {
+        let rows: Vec<Row> = rows
+            .iter()
+            .map(ConnectionProfileGovernanceDto::row)
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows).map(|_| ())
+    }
 }
 
 /// DTO for connection profile governance settings (child table).
@@ -172,5 +192,19 @@ impl ConnectionProfileGovernanceDto {
             governance_key,
             governance_value,
         }
+    }
+}
+
+impl ConnectionProfileGovernanceDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("governance_key", Value::from(self.governance_key.clone())),
+            (
+                "governance_value",
+                Value::from(self.governance_value.clone()),
+            ),
+        ]
     }
 }

@@ -196,6 +196,18 @@ impl Fixture {
             ),
         )
         .expect("install triggers");
+
+        // Dropping a field only deletes its row. The cascade of a removed
+        // profile is let through: its parent row is already gone.
+        if table == "cfg_auth_profile_fields" {
+            dbflux_storage::test_support::execute_batch_at(
+                &self.db_path(),
+                "CREATE TRIGGER refuse_field_delete BEFORE DELETE ON cfg_auth_profile_fields \
+                 WHEN EXISTS (SELECT 1 FROM cfg_auth_profiles WHERE id = OLD.auth_profile_id) \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .expect("install delete trigger");
+        }
     }
 
     fn refuse_row_deletes(&self) {
@@ -612,7 +624,10 @@ impl Fixture {
     fn accept_rows(&self, table: &str) {
         dbflux_storage::test_support::execute_batch_at(
             &self.db_path(),
-            &format!("DROP TRIGGER refuse_{table}; DROP TRIGGER refuse_{table}_edit;"),
+            &format!(
+                "DROP TRIGGER refuse_{table}; DROP TRIGGER refuse_{table}_edit; \
+                 DROP TRIGGER IF EXISTS refuse_field_delete;"
+            ),
         )
         .expect("remove triggers");
     }

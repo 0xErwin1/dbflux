@@ -4,11 +4,19 @@
 //! which stores bindings of global hooks to connection profiles by phase.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, types::Value};
 use serde::{Deserialize, Serialize};
 
+use super::changed_rows::{self, Row, Table};
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
+
+const ROWS: Table = Table {
+    name: "cfg_hook_bindings",
+    owned_by: "profile_id = ?1",
+    key: &["hook_id", "phase"],
+    stamp: None,
+};
 
 /// Repository for managing connection profile hook bindings.
 /// This is always used behind a ConnectionProfileRepository.
@@ -153,16 +161,17 @@ impl ConnectionProfileHookBindingsRepository {
     }
 
     /// Replaces all hook bindings for a profile (delete old, insert new).
+    /// Stores `rows` as all of them, writing only what differs.
     pub fn replace_for_profile(
         &self,
         profile_id: &str,
-        bindings: &[ConnectionProfileHookBindingDto],
+        rows: &[ConnectionProfileHookBindingDto],
     ) -> Result<(), StorageError> {
-        self.delete_for_profile(profile_id)?;
-        for binding in bindings {
-            self.insert(binding)?;
-        }
-        Ok(())
+        let rows: Vec<Row> = rows
+            .iter()
+            .map(ConnectionProfileHookBindingDto::row)
+            .collect();
+        changed_rows::store(self.conn(), &ROWS, profile_id, &rows).map(|_| ())
     }
 }
 
@@ -186,5 +195,17 @@ impl ConnectionProfileHookBindingDto {
             phase,
             order_index,
         }
+    }
+}
+
+impl ConnectionProfileHookBindingDto {
+    fn row(&self) -> Row {
+        vec![
+            ("id", Value::from(self.id.clone())),
+            ("profile_id", Value::from(self.profile_id.clone())),
+            ("hook_id", Value::from(self.hook_id.clone())),
+            ("phase", Value::from(self.phase.clone())),
+            ("order_index", Value::from(self.order_index)),
+        ]
     }
 }
