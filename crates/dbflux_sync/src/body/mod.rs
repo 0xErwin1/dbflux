@@ -1,14 +1,15 @@
 //! The bodies of the records, format 1.
 
-use std::{borrow::Cow, fmt};
+use std::fmt;
 
-use dbflux_storage::{Digest, RecordContent, SavedQueryContent, SnippetDraft, SyncCollection};
+use dbflux_storage::{Digest, RecordContent};
 use dbflux_sync_protocol::{DeviceName, DeviceSystem, ids::collections};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::choice::{KindPreference, Preferences};
+use crate::kind;
 
 /// The body layout this build writes and reads.
 pub const FORMAT: u32 = 1;
@@ -75,20 +76,7 @@ impl Body {
 
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, serde_json::Error> {
         let bytes = match self {
-            Self::Item(RecordContent::SavedSqlQuery(query)) => {
-                serde_json::to_vec(&SavedQueryBody {
-                    name: Cow::Borrowed(&query.name),
-                    sql: Cow::Borrowed(&query.sql),
-                    is_favorite: query.is_favorite,
-                    created_at: Cow::Borrowed(&query.created_at),
-                })?
-            }
-            Self::Item(RecordContent::Snippet(snippet)) => serde_json::to_vec(&SnippetBody {
-                name: Cow::Borrowed(&snippet.name),
-                prefix: Cow::Borrowed(&snippet.prefix),
-                language: Cow::Borrowed(&snippet.language),
-                body: Cow::Borrowed(&snippet.body),
-            })?,
+            Self::Item(content) => kind::encoded(content)?,
             Self::Preferences(preferences) => serde_json::to_vec(preferences)?,
             Self::KindChoice(choice) => serde_json::to_vec(choice)?,
         };
@@ -135,20 +123,11 @@ impl Body {
             return Ok(Self::KindChoice(choice));
         }
 
-        let body = if collection == SyncCollection::SavedSqlQuery.name() {
-            strict(bytes).map(|query: SavedQueryBody<'static>| {
-                Self::Item(RecordContent::SavedSqlQuery(SavedQueryContent {
-                    name: query.name.into_owned(),
-                    sql: query.sql.into_owned(),
-                    is_favorite: query.is_favorite,
-                    created_at: query.created_at.into_owned(),
-                }))
-            })
-        } else {
-            strict(bytes).and_then(snippet)
-        };
-
-        body.ok_or(NotUnderstood::Invalid)
+        // The kind the collection names reads the body; the body of no kind
+        // is read as another kind's.
+        kind::read(collection, bytes)
+            .map(Self::Item)
+            .ok_or(NotUnderstood::Invalid)
     }
 
     /// SHA-256 of the collection and the encoded body.
@@ -165,10 +144,7 @@ impl Body {
 
 /// Whether this build knows the collection and the layout of a record.
 pub(crate) fn check_header(collection: &str, format: u32) -> Result<(), NotUnderstood> {
-    let known = collection == PREFERENCES
-        || SyncCollection::ALL
-            .iter()
-            .any(|kind| kind.name() == collection);
+    let known = collection == PREFERENCES || kind::of(collection).is_some();
 
     match format {
         _ if !known => Err(NotUnderstood::UnknownCollection),
@@ -178,46 +154,14 @@ pub(crate) fn check_header(collection: &str, format: u32) -> Result<(), NotUnder
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SavedQueryBody<'a> {
-    name: Cow<'a, str>,
-    sql: Cow<'a, str>,
-    is_favorite: bool,
-    created_at: Cow<'a, str>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SnippetBody<'a> {
-    name: Cow<'a, str>,
-    prefix: Cow<'a, str>,
-    language: Cow<'a, str>,
-    body: Cow<'a, str>,
-}
-
-fn strict<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+/// Reads `T` strictly: the bytes have to be exactly it, in the layout format 1
+/// writes.
+pub(crate) fn strict<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     let body: T = serde_json::from_slice(bytes).ok()?;
     let written: serde_json::Value = serde_json::from_slice(bytes).ok()?;
 
     // serde also reads a struct from an array, which is not format 1.
     (written == serde_json::to_value(&body).ok()?).then_some(body)
-}
-
-/// Only what storage keeps unchanged. A prefix that begins with a control
-/// character is refused too: storage parks prefixes under one while it applies a
-/// batch.
-fn snippet(snippet: SnippetBody<'static>) -> Option<Body> {
-    let draft = SnippetDraft {
-        name: snippet.name.into_owned(),
-        prefix: snippet.prefix.into_owned(),
-        language: snippet.language.into_owned(),
-        body: snippet.body.into_owned(),
-    };
-    let storable = draft.validate().is_ok_and(|stored| stored == draft)
-        && !draft.prefix.starts_with(char::is_control);
-
-    storable.then_some(Body::Item(RecordContent::Snippet(draft)))
 }
 
 #[cfg(test)]

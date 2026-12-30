@@ -5,7 +5,9 @@ use dbflux_sync_client::records::Why;
 
 use super::*;
 use crate::body::NotUnderstood;
+use crate::kind;
 use crate::plan::Notice;
+use crate::plan::tests::snippet_content;
 
 #[test]
 fn two_devices_sync_edits_deletions_conflicts_and_prefixes() {
@@ -326,6 +328,57 @@ fn a_kind_turned_on_later_reads_from_the_start_and_keeps_the_position() {
     assert!(!round.left);
     assert_eq!(phone.enabled(), [(QUERY, true), (SNIPPET, true)]);
     assert!(phone.device.tracking.feed_position().expect("position") >= position);
+}
+
+/// What a conflict does is of the kind of the item: a round names the local
+/// copy as its kind says, in each kind of today.
+#[test]
+fn a_round_names_each_conflict_copy_as_its_kind_says() {
+    let (world, mut laptop, mut phone) = two();
+    laptop.device.query("q", "report", "base");
+    laptop.device.snippet("s", "snip", "p", "base");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    phone.device.set_sql("q", "theirs");
+    phone.device.sql(
+        "UPDATE snp_snippets SET body = 'theirs' WHERE id = 's'",
+        &[],
+    );
+    phone.sync(&world);
+    laptop.device.set_sql("q", "mine");
+    laptop
+        .device
+        .sql("UPDATE snp_snippets SET body = 'mine' WHERE id = 's'", &[]);
+
+    let round = laptop.sync(&world);
+
+    let mut query = query_content("report", "mine");
+    let mut snippet = snippet_content("snip", "p", "mine");
+    for (collection, id, name) in [
+        (QUERY, "q", kind::conflicting_name(&mut query, "laptop")),
+        (SNIPPET, "s", kind::conflicting_name(&mut snippet, "laptop")),
+    ] {
+        assert!(
+            round.notices.iter().any(|notice| matches!(
+                notice,
+                Notice::Conflict {
+                    collection: found,
+                    id: found_id,
+                    copy_name,
+                    ..
+                } if *found == collection && *found_id == id && *copy_name == name
+            )),
+            "{collection:?}: {:?}",
+            round.notices
+        );
+    }
+
+    // Both devices end with both versions of each item.
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    assert_eq!(laptop.items(), phone.items());
+    for peer in [&laptop, &phone] {
+        assert_eq!(peer.pending(), 0);
+    }
 }
 
 /// Another writer of the database gives a record a newer version than the one
