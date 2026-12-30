@@ -1,7 +1,8 @@
-// Registers DBFlux docs tools with any browser-side WebMCP host (navigator.modelContext).
+// Registers DBFlux docs tools with any browser-side WebMCP host (document.modelContext in
+// Chrome, navigator.modelContext in older polyfills).
 // No-op when the API is absent, so this file is safe to load unconditionally.
 (function () {
-  const modelContext = navigator.modelContext;
+  const modelContext = document.modelContext || navigator.modelContext;
   if (!modelContext) return;
 
   const textResult = (text) => ({ content: [{ type: 'text', text }] });
@@ -104,7 +105,11 @@
   const tools = [searchDocs, readDocsPage, openDocsPage];
 
   if (typeof modelContext.registerTool === 'function') {
-    for (const tool of tools) modelContext.registerTool(tool);
+    // registerTool throws on a name that is already registered, so drop the old ones first.
+    window.__dbfluxWebMcp?.abort();
+    window.__dbfluxWebMcp = new AbortController();
+    const { signal } = window.__dbfluxWebMcp;
+    for (const tool of tools) modelContext.registerTool(tool, { signal });
   } else if (typeof modelContext.provideContext === 'function') {
     modelContext.provideContext({ tools });
   }
