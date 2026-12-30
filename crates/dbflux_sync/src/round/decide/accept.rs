@@ -2,12 +2,14 @@
 
 use std::path::Path;
 
-use dbflux_storage::{KindChoice, PreferencesState, SyncCollection, change_tracking::QueryRename};
+use dbflux_storage::{
+    KindChoice, PreferenceRecord, PreferencesState, SyncCollection, change_tracking::QueryRename,
+};
 use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
 use crate::body::Body;
-use crate::choice::Preferences;
+use crate::choice::Choices;
 use crate::round::{PASSES, RoundError, Run};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -58,16 +60,25 @@ impl<S: CopyStore> Run<'_, S> {
             }
             return Err(error);
         }
-        let record = match self.account {
+        let records: Vec<PreferenceRecord> = match self.account.legacy_saved() {
             Some(preferences) => {
                 let body = Body::Preferences(preferences);
-                Some(PreferencesState {
-                    version: i64::try_from(self.choice_version).unwrap_or(i64::MAX),
-                    digest: body.digest()?,
-                    body: String::from_utf8_lossy(&body.encode()?).into_owned(),
-                })
+                vec![PreferenceRecord {
+                    record_id: crate::body::PREFERENCES_ID.to_string(),
+                    state: PreferencesState {
+                        version: i64::try_from(
+                            self.choice_versions
+                                .get(&crate::choice::ChoiceRecord::Shared)
+                                .copied()
+                                .unwrap_or(0),
+                        )
+                        .unwrap_or(i64::MAX),
+                        digest: body.digest()?,
+                        body: String::from_utf8_lossy(&body.encode()?).into_owned(),
+                    },
+                }]
             }
-            None => None,
+            None => Vec::new(),
         };
 
         // In the write that turns the kinds on, so that no query goes up under
@@ -78,7 +89,7 @@ impl<S: CopyStore> Run<'_, S> {
             &[]
         };
         self.tracking
-            .choose_renaming(&self.space_id.to_string(), &choices, record, renames)
+            .choose_records(&self.space_id.to_string(), &choices, &records, renames)
             .map_err(|source| ChoiceError::NotTurnedOn {
                 backup: backup.to_path_buf(),
                 source: Box::new(source),
@@ -87,22 +98,29 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(turned_on)
     }
 
+    fn choice_version(&self) -> u64 {
+        self.choice_versions
+            .get(&crate::choice::ChoiceRecord::Shared)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Makes sure that no choice of this device from before still changes
     /// `account`. With every kind off none was saved, so one whose answer was
     /// lost is not known here: writing what the account says already takes its
     /// place in the feed. A full space takes neither.
-    fn settle_choice(&mut self, account: Preferences) -> Result<(), ChoiceError> {
+    fn settle_choice(&mut self, account: Choices) -> Result<(), ChoiceError> {
         if !self.tracking.enabled()?.is_empty() {
             return Ok(());
         }
         for _ in 0..PASSES {
-            let sent = match self.send_choice(account, self.choice_version, false) {
+            let sent = match self.send_choice(account.legacy(), self.choice_version(), false) {
                 Err(ChoiceError::Round(RoundError::Flow(FlowError::Api(ApiError::Refused(
                     Refusal::SpaceFull,
                 ))))) => return Ok(()),
                 sent => sent?,
             };
-            if self.current_choice()? != account {
+            if !self.current_choice()?.same_choice(&account) {
                 return Err(ChoiceError::ChangedElsewhere);
             }
             if sent {

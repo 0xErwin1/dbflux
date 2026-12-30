@@ -248,6 +248,23 @@ pub(super) fn in_feed(
         .map(|state| (state.version, state.commit_seq))
 }
 
+/// The body of a record of the feed, as it is now.
+pub(super) fn feed_body(world: &World, peer: &Peer, collection: &str, id: &str) -> Option<Vec<u8>> {
+    let mut records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+    let record_id = records
+        .record_id(&mut replica, &mut session, &header(collection, id, FORMAT))
+        .expect("record id");
+    let (found, _) = records
+        .again(&mut replica, &mut session, &[record_id])
+        .expect("again");
+    found
+        .into_iter()
+        .find(|record| record.record_id == record_id)
+        .and_then(|record| record.body.map(|body| body.to_vec()))
+}
+
 /// Writes records into the account as another build or a person's other device
 /// would, without the loop.
 pub(super) fn write(world: &World, peer: &Peer, changes: &[(&str, &str, u32, Option<Vec<u8>>)]) {

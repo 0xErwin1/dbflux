@@ -148,6 +148,7 @@ fn send_choice(world: &World, peer: &mut Peer, body: Vec<u8>) {
     let saved = SavedCommit {
         pending,
         preferences: Some(SavedChoice {
+            record_id: PREFERENCES_ID.to_string(),
             version: i64::try_from(base).expect("version") + 1,
             digest: decoded.digest().expect("digest"),
             body: String::from_utf8(body).expect("text"),

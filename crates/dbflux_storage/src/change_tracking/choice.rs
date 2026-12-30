@@ -6,8 +6,8 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    ChangeTracking, Digest, FORMAT, SCHEMA, SyncCollection, immediate, is_on, record_existing_rows,
-    restore_triggers_in,
+    ChangeTracking, Digest, FORMAT_2, SCHEMA, SyncCollection, immediate, is_on,
+    record_existing_rows, restore_triggers_in, stored_format, upgrade_to_3,
 };
 use crate::error::StorageError;
 
@@ -55,6 +55,17 @@ pub struct PreferencesState {
     pub body: String,
 }
 
+/// A choice record and its state, under its local id in the collection
+/// `preferences`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreferenceRecord {
+    pub record_id: String,
+    pub state: PreferencesState,
+}
+
+/// The local id of the record that holds the choice of the first kinds.
+const SHARED_RECORD_ID: &str = "sync";
+
 impl ChangeTracking {
     /// Starts tracking `collection` for `space_id` and records its rows as
     /// changed. Enabling it again with the same generation changes nothing.
@@ -94,27 +105,30 @@ impl ChangeTracking {
         choices: &[KindChoice],
         preferences: Option<PreferencesState>,
     ) -> Result<(), StorageError> {
-        self.choose_renaming(space_id, choices, preferences, &[])
+        let record = preferences.map(|state| PreferenceRecord {
+            record_id: SHARED_RECORD_ID.to_string(),
+            state,
+        });
+        let records = record.as_slice();
+        self.choose_records(space_id, choices, records, &[])
     }
 
-    /// [`Self::choose`], which in the same transaction renames saved queries
-    /// once the choices are made, so that a kind they turn on records each
-    /// rename as a local change. One that is gone or has another name than
-    /// `from` is left as it is.
-    pub fn choose_renaming(
+    /// Saves the given choice records with its choices in one transaction,
+    /// and optionally renames saved queries.
+    pub fn choose_records(
         &self,
         space_id: &str,
         choices: &[KindChoice],
-        preferences: Option<PreferencesState>,
+        preferences: &[PreferenceRecord],
         renames: &[QueryRename],
     ) -> Result<(), StorageError> {
         self.change_kinds(|conn| {
             if is_on(conn)? {
                 require_space(conn, space_id)?;
-                if let Some(preferences) = &preferences
-                    && !choices.is_empty()
-                {
-                    require_current(conn, preferences)?;
+                if !choices.is_empty() {
+                    for preferences in preferences {
+                        require_current(conn, preferences)?;
+                    }
                 }
             }
 
@@ -145,35 +159,61 @@ impl ChangeTracking {
                 )?;
             }
 
-            match &preferences {
-                Some(preferences) if is_on(conn)? => save_preferences(conn, preferences),
-                _ => Ok(()),
+            if is_on(conn)? {
+                for preferences in preferences {
+                    save_preference(conn, preferences)?;
+                }
             }
+
+            Ok(())
         })
     }
 
     /// `None` until one is saved, and while tracking is off.
     pub fn preferences(&self) -> Result<Option<PreferencesState>, StorageError> {
+        self.preference(SHARED_RECORD_ID)
+    }
+
+    /// The state of the choice record `record_id`, `None` until one is saved
+    /// and while tracking is off.
+    pub fn preference(&self, record_id: &str) -> Result<Option<PreferencesState>, StorageError> {
         let tx = self.conn.unchecked_transaction()?;
 
         if !is_on(&tx)? {
             return Ok(None);
         }
 
-        let stored: (Option<i64>, Option<Digest>, Option<String>) = tx.query_row(
-            "SELECT preferences_version, preferences_digest, preferences_body FROM syn_meta",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-
-        Ok(match stored {
-            (Some(version), Some(digest), Some(body)) => Some(PreferencesState {
-                version,
-                digest,
-                body,
-            }),
-            _ => None,
-        })
+        match stored_format(&tx)? {
+            Some(FORMAT_2) if record_id == SHARED_RECORD_ID => {
+                let stored: (Option<i64>, Option<Digest>, Option<String>) = tx.query_row(
+                    "SELECT preferences_version, preferences_digest, preferences_body FROM syn_meta",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                Ok(match stored {
+                    (Some(version), Some(digest), Some(body)) => Some(PreferencesState {
+                        version,
+                        digest,
+                        body,
+                    }),
+                    _ => None,
+                })
+            }
+            Some(FORMAT_2) => Ok(None),
+            _ => Ok(tx
+                .query_row(
+                    "SELECT version, digest, body FROM syn_preferences WHERE record_id = ?1",
+                    [record_id],
+                    |row| {
+                        Ok(PreferencesState {
+                            version: row.get(0)?,
+                            digest: row.get(1)?,
+                            body: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?),
+        }
     }
 
     /// Runs `write` in one transaction and drops the tracking tables if it
@@ -217,8 +257,11 @@ fn enable(
         conn.execute_batch(SCHEMA)?;
         conn.execute(
             "INSERT INTO syn_meta (id, space_id, format) VALUES (1, ?1, ?2)",
-            params![space_id, FORMAT],
+            params![space_id, FORMAT_2],
         )?;
+    }
+    if !collection.is_shared_choice() {
+        upgrade_to_3(conn)?;
     }
 
     let enabled: Option<i64> = conn
@@ -310,36 +353,76 @@ fn drop_if_unused(conn: &Connection) -> Result<(), StorageError> {
     if kinds == 0 {
         conn.execute_batch(
             "DROP TABLE syn_sent_changes; DROP TABLE syn_sent; DROP TABLE syn_unread;
-             DROP TABLE syn_records; DROP TABLE syn_kinds; DROP TABLE syn_meta",
+             DROP TABLE syn_records; DROP TABLE syn_kinds; DROP TABLE IF EXISTS syn_preferences;
+             DROP TABLE syn_meta",
         )?;
     }
 
     Ok(())
 }
 
-fn require_current(conn: &Connection, preferences: &PreferencesState) -> Result<(), StorageError> {
-    let saved: Option<i64> =
-        conn.query_row("SELECT preferences_version FROM syn_meta", [], |row| {
-            row.get(0)
-        })?;
+fn require_current(conn: &Connection, preferences: &PreferenceRecord) -> Result<(), StorageError> {
+    let saved: Option<i64> = match stored_format(conn)? {
+        Some(FORMAT_2) if preferences.record_id == SHARED_RECORD_ID => conn
+            .query_row("SELECT preferences_version FROM syn_meta", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten(),
+        Some(FORMAT_2) => None,
+        _ => conn
+            .query_row(
+                "SELECT version FROM syn_preferences WHERE record_id = ?1",
+                [&preferences.record_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
 
     match saved {
-        Some(applied) if preferences.version < applied => Err(StorageError::StaleRemoteVersion {
-            collection: "preferences",
-            id: "sync".to_string(),
-            version: preferences.version,
-            applied,
-        }),
+        Some(applied) if preferences.state.version < applied => {
+            Err(StorageError::StaleRemoteVersion {
+                collection: "preferences",
+                id: preferences.record_id.clone(),
+                version: preferences.state.version,
+                applied,
+            })
+        }
         _ => Ok(()),
     }
 }
 
-fn save_preferences(conn: &Connection, preferences: &PreferencesState) -> Result<(), StorageError> {
-    conn.execute(
-        "UPDATE syn_meta
-         SET preferences_version = ?1, preferences_digest = ?2, preferences_body = ?3
-         WHERE preferences_version IS NULL OR preferences_version <= ?1",
-        params![preferences.version, preferences.digest, preferences.body],
-    )?;
+fn save_preference(conn: &Connection, preferences: &PreferenceRecord) -> Result<(), StorageError> {
+    if preferences.record_id != SHARED_RECORD_ID {
+        upgrade_to_3(conn)?;
+    }
+
+    if stored_format(conn)? == Some(FORMAT_2) {
+        conn.execute(
+            "UPDATE syn_meta
+             SET preferences_version = ?1, preferences_digest = ?2, preferences_body = ?3
+             WHERE preferences_version IS NULL OR preferences_version <= ?1",
+            params![
+                preferences.state.version,
+                preferences.state.digest,
+                preferences.state.body
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO syn_preferences (record_id, version, digest, body)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (record_id) DO UPDATE
+             SET version = excluded.version, digest = excluded.digest, body = excluded.body
+             WHERE syn_preferences.version <= excluded.version",
+            params![
+                preferences.record_id,
+                preferences.state.version,
+                preferences.state.digest,
+                preferences.state.body
+            ],
+        )?;
+    }
+
     Ok(())
 }

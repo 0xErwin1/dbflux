@@ -683,6 +683,127 @@ fn a_sent_commit_of_an_upload_settles_on_an_upgraded_database() {
 }
 
 #[test]
+fn a_choice_record_of_its_own_is_saved_apart_from_the_shared_one() {
+    let fixture = Fixture::enabled();
+    let shared = PreferencesState {
+        version: 2,
+        digest: [1; 32],
+        body: "shared".into(),
+    };
+    let own = |version, digest, body: &str| PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: PreferencesState {
+            version,
+            digest: [digest; 32],
+            body: body.into(),
+        },
+    };
+    fixture
+        .tracking
+        .choose("space-a", &[], Some(shared.clone()))
+        .expect("shared");
+    fixture
+        .tracking
+        .choose_records("space-a", &[], &[own(3, 2, "own")], &[])
+        .expect("own");
+
+    assert_eq!(
+        fixture.tracking.preferences().expect("shared"),
+        Some(shared.clone())
+    );
+    assert_eq!(
+        fixture.tracking.preference("sync:dream").expect("own"),
+        Some(own(3, 2, "own").state)
+    );
+    let reopened = fixture.reopen().change_tracking().expect("tracking");
+    assert_eq!(reopened.preferences().expect("shared"), Some(shared));
+    assert_eq!(
+        reopened.preference("sync:dream").expect("own"),
+        Some(own(3, 2, "own").state)
+    );
+
+    // Older and equal versions never replace it.
+    fixture
+        .tracking
+        .choose_records("space-a", &[], &[own(2, 9, "older")], &[])
+        .expect("older");
+    assert_eq!(
+        fixture.tracking.preference("sync:dream").expect("own"),
+        Some(own(3, 2, "own").state)
+    );
+    let stale = fixture
+        .tracking
+        .choose_records(
+            "space-a",
+            &[KindChoice::Disable { collection: QUERY }],
+            &[own(1, 9, "stale")],
+            &[],
+        )
+        .expect_err("stale");
+    assert!(
+        matches!(stale, StorageError::StaleRemoteVersion { ref id, version: 1, .. } if id == "sync:dream"),
+        "{stale:?}"
+    );
+    assert_eq!(generations(&fixture), [(QUERY, 0), (SNIPPET, 0)]);
+}
+
+#[test]
+fn choice_records_are_saved_together_with_the_choices_and_go_with_the_last_kind() {
+    let fixture = Fixture::enabled();
+    let own = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: PreferencesState {
+            version: 1,
+            digest: [1; 32],
+            body: "own".into(),
+        },
+    };
+    // The first later kind moves the database to format 3 in this transaction.
+    fixture
+        .tracking
+        .choose_records("space-a", &[], &[own], &[])
+        .expect("save");
+    fixture.sql(
+        "CREATE TRIGGER refuse BEFORE INSERT ON syn_preferences
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+    );
+    let another = PreferenceRecord {
+        record_id: "sync:other".into(),
+        state: PreferencesState {
+            version: 1,
+            digest: [2; 32],
+            body: "other".into(),
+        },
+    };
+    let refused = fixture.tracking.choose_records(
+        "space-a",
+        &[KindChoice::Disable {
+            collection: SNIPPET,
+        }],
+        std::slice::from_ref(&another),
+        &[],
+    );
+    assert!(refused.is_err());
+    assert_eq!(generations(&fixture), [(QUERY, 0), (SNIPPET, 0)]);
+    assert_eq!(
+        fixture.tracking.preference("sync:other").expect("other"),
+        None
+    );
+
+    fixture.sql("DROP TRIGGER refuse");
+    let choices = SyncCollection::ALL.map(|collection| KindChoice::Disable { collection });
+    fixture
+        .tracking
+        .choose("space-a", &choices, None)
+        .expect("off");
+    assert_eq!(fixture.tracking_objects(), 0);
+    assert_eq!(
+        fixture.tracking.preference("sync:dream").expect("off"),
+        None
+    );
+}
+
+#[test]
 fn a_late_settlement_or_drop_never_reaches_a_later_commit() {
     let fixture = Fixture::enabled();
     insert(&fixture, "q");
@@ -997,13 +1118,13 @@ fn a_choice_renames_what_still_has_the_name_and_records_it() {
 
     fixture
         .tracking
-        .choose_renaming(
+        .choose_records(
             "space-a",
             &[KindChoice::Enable {
                 collection: QUERY,
                 generation: 0,
             }],
-            None,
+            &[],
             &[
                 renaming(&renamed.id, "name", "name (desk)"),
                 renaming(&kept.id, "another", "another (desk)"),
@@ -1032,13 +1153,13 @@ fn a_rename_that_fails_leaves_the_names_and_the_kinds_as_they_were() {
          BEGIN SELECT RAISE(ABORT, 'refused'); END",
     );
 
-    let written = fixture.tracking.choose_renaming(
+    let written = fixture.tracking.choose_records(
         "space-a",
         &[KindChoice::Enable {
             collection: QUERY,
             generation: 0,
         }],
-        None,
+        &[],
         &[renaming(&query.id, "name", "name (desk)")],
     );
 

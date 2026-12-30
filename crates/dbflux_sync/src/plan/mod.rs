@@ -9,12 +9,14 @@ pub(crate) use names::equal_names;
 
 use std::fmt;
 
-use dbflux_storage::{EnabledCollection, PreferencesState, RemoteBatch, Snapshot, SyncCollection};
+use dbflux_storage::{
+    EnabledCollection, PreferenceRecord, PreferencesState, RemoteBatch, Snapshot, SyncCollection,
+};
 use dbflux_sync_client::records::{Record, Unread, Why};
 
 use crate::{
-    body::NotUnderstood,
-    choice::{KindStep, Preferences, kind_steps},
+    body::{Body, NotUnderstood},
+    choice::{KindStep, kind_steps, known_kinds},
 };
 
 /// One piece of the feed, planned and applied on its own.
@@ -47,20 +49,20 @@ pub struct Local<'a> {
     /// items in `snapshot`, both from `ChangeTracking::snapshot` with them as
     /// its preview.
     pub enabled: &'a [EnabledCollection],
-    /// `ChangeTracking::preferences`.
-    pub preferences: Option<&'a PreferencesState>,
+    /// The saved state of each choice record this build knows.
+    pub preferences: &'a [PreferenceRecord],
     pub device_name: &'a str,
 }
 
-/// What the preferences record that was read asks for.
+/// What a choice record that was read asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountChoice {
-    /// To save with the steps, `ChangeTracking::choose`.
+    /// To save with the steps, `ChangeTracking::choose_records`.
+    pub record_id: String,
     pub record: PreferencesState,
-    pub preferences: Preferences,
     /// None for a version that brought the choice last synced. A kind turned off
     /// for a newer counter gets its `FirstSync` from `kind_steps` once it is
-    /// off, so `preferences` has to be kept.
+    /// off, so the record has to be kept.
     pub steps: Vec<(SyncCollection, KindStep)>,
 }
 
@@ -133,7 +135,7 @@ pub struct FirstSyncCounts {
 
 pub struct Plan {
     pub batch: RemoteBatch,
-    pub account: Option<AccountChoice>,
+    pub accounts: Vec<AccountChoice>,
     pub notices: Vec<Notice>,
     /// One entry for each kind of `Local::enabled` whose first sync is not
     /// finished.
@@ -194,12 +196,22 @@ pub fn plan(
     local: &Local<'_>,
     new_id: impl FnMut() -> String,
 ) -> Result<Plan, serde_json::Error> {
-    let read = read::read(incoming, local.snapshot)?;
-    let account = account_choice(&read, local)?;
+    let kinds = known_kinds(&[]);
+    plan_with_kinds(incoming, local, &kinds, new_id)
+}
+
+pub(crate) fn plan_with_kinds(
+    incoming: &Incoming<'_>,
+    local: &Local<'_>,
+    kinds: &[&'static str],
+    new_id: impl FnMut() -> String,
+) -> Result<Plan, serde_json::Error> {
+    let read = read::read(incoming, local.snapshot, kinds)?;
+    let accounts = account_choices(&read, local)?;
     let left_alone = |collection: SyncCollection| {
-        account
-            .as_ref()
-            .is_some_and(|account| account.steps.contains(&(collection, KindStep::TurnOff)))
+        accounts
+            .iter()
+            .any(|account| account.steps.contains(&(collection, KindStep::TurnOff)))
     };
     let kinds: Vec<EnabledCollection> = local
         .enabled
@@ -226,38 +238,46 @@ pub fn plan(
             settled: read.settled,
             first_sync_done: Vec::new(),
         },
-        account,
+        accounts,
         notices,
         first_sync: planned.first_sync,
     })
 }
 
-fn account_choice(
+fn account_choices(
     read: &read::Read,
     local: &Local<'_>,
-) -> Result<Option<AccountChoice>, serde_json::Error> {
-    let Some((version, preferences, digest)) = read.preferences else {
-        return Ok(None);
-    };
-    let stored = local.preferences;
-    if stored.is_some_and(|stored| version <= stored.version) {
-        return Ok(None);
+) -> Result<Vec<AccountChoice>, serde_json::Error> {
+    let mut accounts = Vec::new();
+    for (record_id, choice) in &read.choices {
+        let stored = local
+            .preferences
+            .iter()
+            .find(|record| record.record_id == *record_id)
+            .map(|record| &record.state);
+        if stored.is_some_and(|stored| choice.version <= stored.version) {
+            continue;
+        }
+        let steps = if stored.is_some_and(|stored| stored.digest == choice.digest) {
+            Vec::new()
+        } else if let Body::Preferences(preferences) = &choice.body {
+            kind_steps(Some(preferences), local.enabled)
+        } else {
+            // The steps of a later kind wait for a real one (T6).
+            Vec::new()
+        };
+        accounts.push(AccountChoice {
+            record_id: record_id.clone(),
+            record: PreferencesState {
+                version: choice.version,
+                digest: choice.digest,
+                body: String::from_utf8_lossy(&choice.body.encode()?).into_owned(),
+            },
+            steps,
+        });
     }
-    let steps = if stored.is_some_and(|stored| stored.digest == digest) {
-        Vec::new()
-    } else {
-        kind_steps(Some(&preferences), local.enabled)
-    };
 
-    Ok(Some(AccountChoice {
-        record: PreferencesState {
-            version,
-            digest,
-            body: serde_json::to_string(&preferences)?,
-        },
-        preferences,
-        steps,
-    }))
+    Ok(accounts)
 }
 
 /// The protocol keeps versions and positions below 2^53.

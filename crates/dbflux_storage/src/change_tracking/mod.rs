@@ -16,7 +16,7 @@ use std::{path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-pub use self::choice::{KindChoice, PreferencesState, QueryRename};
+pub use self::choice::{KindChoice, PreferenceRecord, PreferencesState, QueryRename};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
 pub use self::records::{
@@ -29,7 +29,10 @@ use crate::error::StorageError;
 
 /// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
 /// so an older one can tell that tracking is not its own.
-const FORMAT: i64 = 2;
+const FORMAT: i64 = 3;
+/// Format 2 is kept until a later kind is turned on: the choice of the first
+/// kinds stays in `syn_meta`.
+const FORMAT_2: i64 = 2;
 
 /// How long [`ChangeTracking::erase_free_space`] waits for another connection.
 const ERASE_WAIT: Duration = Duration::from_millis(100);
@@ -112,6 +115,24 @@ CREATE TABLE syn_sent_changes (
     sent_id INTEGER NOT NULL, collection TEXT NOT NULL, record_id TEXT NOT NULL,
     version INTEGER NOT NULL, digest BLOB, change_counter INTEGER NOT NULL,
     life INTEGER NOT NULL, PRIMARY KEY (sent_id, collection, record_id));
+";
+
+/// Format 2 kept the shared choice record in columns of `syn_meta`; format 3
+/// keeps a row for each choice record.
+const UPGRADE_FROM_2: &str = "
+CREATE TABLE syn_preferences (
+    record_id TEXT    NOT NULL PRIMARY KEY,
+    version   INTEGER NOT NULL,
+    digest    BLOB    NOT NULL,
+    body      TEXT    NOT NULL
+);
+INSERT INTO syn_preferences (record_id, version, digest, body)
+    SELECT 'sync', preferences_version, preferences_digest, preferences_body
+    FROM syn_meta WHERE preferences_version IS NOT NULL;
+ALTER TABLE syn_meta DROP COLUMN preferences_version;
+ALTER TABLE syn_meta DROP COLUMN preferences_digest;
+ALTER TABLE syn_meta DROP COLUMN preferences_body;
+UPDATE syn_meta SET format = 3;
 ";
 
 /// A hash of the content of a record, which storage keeps and never reads.
@@ -407,7 +428,7 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    if format == FORMAT && outdated_triggers(&read)?.is_empty() {
+    if (format == FORMAT || format == FORMAT_2) && outdated_triggers(&read)?.is_empty() {
         return Ok(());
     }
     drop(read);
@@ -422,14 +443,24 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
 /// leaves no moment in which a write goes unrecorded.
 pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError> {
     match stored_format(conn)? {
-        Some(format) if format < FORMAT => conn.execute_batch(UPGRADE_FROM_1)?,
-        Some(FORMAT) => {}
+        Some(1) => conn.execute_batch(UPGRADE_FROM_1)?,
+        Some(FORMAT | FORMAT_2) => {}
         _ => return Ok(()),
     }
 
     for trigger in outdated_triggers(conn)? {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {}", trigger.name))?;
         conn.execute_batch(&trigger.sql)?;
+    }
+
+    Ok(())
+}
+
+/// Creates the table for choice records of later kinds and moves the shared
+/// one from `syn_meta`. Must be called inside the transaction that needs it.
+pub(crate) fn upgrade_to_3(conn: &Connection) -> Result<(), StorageError> {
+    if stored_format(conn)? == Some(FORMAT_2) {
+        conn.execute_batch(UPGRADE_FROM_2)?;
     }
 
     Ok(())
@@ -476,7 +507,7 @@ fn is_on(conn: &Connection) -> Result<bool, StorageError> {
 pub(crate) fn tracks(conn: &Connection, collection: SyncCollection) -> Result<bool, StorageError> {
     match stored_format(conn)? {
         None => Ok(false),
-        Some(FORMAT) => Ok(enabled_collections(conn)?
+        Some(format) if format == FORMAT || format == FORMAT_2 => Ok(enabled_collections(conn)?
             .iter()
             .any(|enabled| enabled.collection == collection)),
         Some(_) => Ok(true),

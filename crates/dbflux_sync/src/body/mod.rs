@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use crate::choice::Preferences;
+use crate::choice::{KindPreference, Preferences};
 
 /// The body layout this build writes and reads.
 pub const FORMAT: u32 = 1;
@@ -46,6 +46,7 @@ impl DeviceInfo {
 pub enum Body {
     Item(RecordContent),
     Preferences(Preferences),
+    KindChoice(KindPreference),
 }
 
 impl fmt::Debug for Body {
@@ -68,7 +69,7 @@ impl Body {
     pub fn collection(&self) -> &'static str {
         match self {
             Self::Item(content) => content.collection().name(),
-            Self::Preferences(_) => PREFERENCES,
+            Self::Preferences(_) | Self::KindChoice(_) => PREFERENCES,
         }
     }
 
@@ -89,6 +90,7 @@ impl Body {
                 body: Cow::Borrowed(&snippet.body),
             })?,
             Self::Preferences(preferences) => serde_json::to_vec(preferences)?,
+            Self::KindChoice(choice) => serde_json::to_vec(choice)?,
         };
 
         Ok(Zeroizing::new(bytes))
@@ -96,13 +98,44 @@ impl Body {
 
     /// The body of a record that is not deleted, from its header and bytes.
     pub fn decode(collection: &str, format: u32, bytes: &[u8]) -> Result<Self, NotUnderstood> {
+        let id = if collection == PREFERENCES {
+            PREFERENCES_ID
+        } else {
+            ""
+        };
+        Self::decode_record(collection, id, format, bytes)
+    }
+
+    /// The body of a record that is not deleted, with its local id.
+    pub fn decode_record(
+        collection: &str,
+        local_id: &str,
+        format: u32,
+        bytes: &[u8],
+    ) -> Result<Self, NotUnderstood> {
         check_header(collection, format)?;
 
-        let body = if collection == PREFERENCES {
-            strict(bytes)
-                .filter(Preferences::has_valid_counters)
-                .map(Self::Preferences)
-        } else if collection == SyncCollection::SavedSqlQuery.name() {
+        if collection == PREFERENCES {
+            if local_id == PREFERENCES_ID {
+                return strict(bytes)
+                    .filter(Preferences::has_valid_counters)
+                    .map(Self::Preferences)
+                    .ok_or(NotUnderstood::Invalid);
+            }
+            let kind = local_id
+                .strip_prefix(PREFERENCES_ID)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .filter(|kind| !kind.is_empty())
+                .ok_or(NotUnderstood::Invalid)?;
+            let choice: KindPreference = strict(bytes).ok_or(NotUnderstood::Invalid)?;
+            if !choice.has_valid_counter() {
+                return Err(NotUnderstood::Invalid);
+            }
+            let _ = kind;
+            return Ok(Self::KindChoice(choice));
+        }
+
+        let body = if collection == SyncCollection::SavedSqlQuery.name() {
             strict(bytes).map(|query: SavedQueryBody<'static>| {
                 Self::Item(RecordContent::SavedSqlQuery(SavedQueryContent {
                     name: query.name.into_owned(),

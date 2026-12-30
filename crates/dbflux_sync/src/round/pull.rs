@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::{RoundError, Run, again_for_keys, delete::known};
 use crate::body::PREFERENCES;
-use crate::plan::{Incoming, Local, Notice, plan};
+use crate::choice::saved_records;
+use crate::plan::{Incoming, Local, Notice, plan_with_kinds};
 
 /// Unread records asked for together: all of them are held in memory.
 const UNREAD_AT_ONCE: usize = 256;
@@ -167,7 +168,7 @@ impl<S: CopyStore> Run<'_, S> {
             .any(|record| record.header.collection.as_str() == PREFERENCES)
             || unread
                 .iter()
-                .any(|unread| Some(unread.record_id) == self.choice_id);
+                .any(|unread| self.is_choice_record(unread.record_id));
         if deletes || brings_choice || self.choice_moved() {
             self.ask_choice()?;
         }
@@ -189,9 +190,10 @@ impl<S: CopyStore> Run<'_, S> {
             if !apply {
                 as_renamed(&mut snapshot, renamed);
             }
-            let preferences = self.tracking.preferences()?;
+            let preferences = saved_records(self.tracking, &self.choice_kinds)?;
             let space_id = self.space_id.to_string();
-            let mut planned = plan(
+            let choice_kinds = self.choice_kinds.clone();
+            let mut planned = plan_with_kinds(
                 &Incoming {
                     space_id: &space_id,
                     records,
@@ -202,9 +204,10 @@ impl<S: CopyStore> Run<'_, S> {
                 &Local {
                     snapshot: &snapshot,
                     enabled: &enabled,
-                    preferences: preferences.as_ref(),
+                    preferences: &preferences,
                     device_name: self.device_name,
                 },
+                &choice_kinds,
                 &mut *self.new_id,
             )?;
 
@@ -232,9 +235,11 @@ impl<S: CopyStore> Run<'_, S> {
 
             // The choice is asked by its id, so it is not listed as unread,
             // where it would pass for a record of a kind.
-            if let Some(choice_id) = self.choice_id.map(|id| id.to_string()) {
-                planned.batch.unread.retain(|id| *id != choice_id);
-            }
+            let choice_ids = self.choice_record_ids();
+            planned
+                .batch
+                .unread
+                .retain(|id| choice_ids.iter().all(|choice| choice.to_string() != *id));
             // One may be listed from before its device was known here.
             let settled = names.iter().map(|one| one.record_id.to_string());
             planned.batch.settled.extend(settled);

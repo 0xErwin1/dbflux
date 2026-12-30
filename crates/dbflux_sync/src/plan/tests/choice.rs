@@ -30,7 +30,7 @@ fn a_kind_turned_off_is_left_alone_in_the_same_read() {
         tombstone(SNIPPET, "s", 2),
     ]);
 
-    let account = plan.account.expect("account");
+    let account = plan.accounts.into_iter().next().expect("account");
     assert_eq!(account.steps, [(QUERY, KindStep::TurnOff)]);
     assert_eq!(account.record, saved_choice(2, &body));
     assert_eq!(device.queries().len(), 1);
@@ -47,7 +47,7 @@ fn a_newer_counter_turns_the_kind_off_and_nothing_of_it_is_planned() {
         record("y", 1, &query_body("m", "b")),
     ]);
 
-    let steps = plan.account.expect("account").steps;
+    let steps = plan.accounts.into_iter().next().expect("account").steps;
     assert_eq!(steps, [(QUERY, KindStep::TurnOff)]);
     assert!(plan.batch.operations.is_empty());
     assert_eq!(device.queries().len(), 1);
@@ -63,7 +63,7 @@ fn a_kind_that_waits_for_its_first_sync_is_planned() {
     ]);
 
     let first = KindStep::FirstSync { generation: 0 };
-    let steps = plan.account.expect("account").steps;
+    let steps = plan.accounts.into_iter().next().expect("account").steps;
     assert_eq!(steps, [(QUERY, first), (SNIPPET, first)]);
     assert_eq!(device.queries().len(), 1);
 }
@@ -79,13 +79,13 @@ fn a_rotation_of_the_preferences_asks_for_nothing() {
 
     let plan = device.pull(&[choice_record(3, &body), tombstone(QUERY, "x", 2)]);
 
-    let account = plan.account.expect("account");
+    let account = plan.accounts.into_iter().next().expect("account");
     assert!(account.steps.is_empty());
     assert_eq!(account.record.version, 3);
     assert!(device.queries().is_empty(), "the kind is still on here");
 
     let plan = device.pull(&[choice_record(2, &preferences((true, 9), (true, 9)))]);
-    assert_eq!(plan.account, None, "not newer");
+    assert!(plan.accounts.is_empty(), "not newer");
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn while_the_choice_is_not_understood_a_deletion_waits() {
         let before = device.snapshot();
         let plan = device.plan_with(&records, &[], 3, in_the_piece.is_some());
 
-        assert_eq!(plan.account, None);
+        assert!(plan.accounts.is_empty());
         assert!(
             matches!(&plan.batch.operations[..], [RemoteOp::Put { id, .. }] if id == "s"),
             "{:?}",
@@ -155,8 +155,11 @@ fn the_choice_saved_with_a_plan_is_read_back_after_a_restart() {
     let body = preferences((false, 1), (true, 0));
     let account = device
         .pull(&[choice_record(2, &body)])
-        .account
+        .accounts
+        .into_iter()
+        .next()
         .expect("account");
+    let pulled = Preferences::from_saved(&account.record).expect("pulled");
     device
         .tracking
         .choose(SPACE, &[], Some(account.record))
@@ -166,5 +169,81 @@ fn the_choice_saved_with_a_plan_is_read_back_after_a_restart() {
     let state = tracking.preferences().expect("preferences").expect("saved");
 
     let saved = Preferences::from_saved(&state).expect("understood");
-    assert_eq!(saved, account.preferences);
+    assert_eq!(saved, pulled);
+}
+
+#[test]
+fn a_choice_record_of_an_unknown_kind_is_ignored_and_never_touched() {
+    let mut device = both_with_items();
+    let body = br#"{"on":true,"generation":2}"#;
+    let record = raw_record(PREFERENCES, "sync:dream", FORMAT, 2, Some(body));
+    let record_id = record_of(PREFERENCES, "sync:dream");
+    let before = device.snapshot();
+
+    let plan = device.plan_with(&[record], &[], 3, true);
+
+    assert_eq!(
+        Body::decode(PREFERENCES, FORMAT, body).err(),
+        Some(NotUnderstood::Invalid),
+        "older builds still refuse the body of a later kind"
+    );
+    assert!(!plan.batch.unread.contains(&record_id));
+    assert!(!plan.batch.settled.contains(&record_id));
+    assert!(plan.batch.operations.is_empty());
+    assert!(plan.notices.is_empty());
+    device.apply(&plan.batch);
+    assert_eq!(device.snapshot().pending, before.pending);
+    assert!(device.tracking.unread(None, 10).expect("unread").is_empty());
+
+    // Its deletion is ignored too, and nothing is deleted.
+    let gone = raw_record(PREFERENCES, "sync:dream", FORMAT, 3, None);
+    let plan = device.plan_with(&[gone], &[], 4, true);
+    assert!(plan.batch.unread.is_empty());
+    assert!(plan.batch.operations.is_empty());
+    assert!(plan.notices.is_empty());
+}
+
+#[test]
+fn a_choice_record_of_a_known_test_kind_is_read_on_its_own() {
+    let mut device = both_with_items();
+    let kinds = ["saved_sql_query", "snippet", "dream"];
+    let choice = Body::KindChoice(KindPreference {
+        on: true,
+        generation: 3,
+    });
+    let bytes = choice.encode().expect("encode");
+    let record = raw_record(PREFERENCES, "sync:dream", FORMAT, 2, Some(&bytes));
+    let record_id = record_of(PREFERENCES, "sync:dream");
+
+    let plan = device.plan_kinds(&[record], &[], 3, true, &kinds, &[]);
+
+    assert_eq!(plan.accounts.len(), 1);
+    let account = &plan.accounts[0];
+    assert_eq!(account.record_id, "sync:dream");
+    assert_eq!(account.record.version, 2);
+    assert_eq!(account.record.body.as_bytes(), bytes.as_slice());
+    assert!(account.steps.is_empty(), "later kinds wait for T6");
+    assert!(plan.batch.settled.contains(&record_id));
+    assert!(!plan.batch.unread.contains(&record_id));
+    assert!(plan.batch.operations.is_empty());
+
+    // A newer version with the same content is only a rotation.
+    let saved = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: account.record.clone(),
+    };
+    let rotated = raw_record(PREFERENCES, "sync:dream", FORMAT, 3, Some(&bytes));
+    let plan = device.plan_kinds(&[rotated], &[], 4, true, &kinds, &[saved]);
+    let account = &plan.accounts[0];
+    assert!(account.steps.is_empty());
+    assert_eq!(account.record.version, 3);
+
+    // An older version changes nothing.
+    let older = raw_record(PREFERENCES, "sync:dream", FORMAT, 1, Some(&bytes));
+    let saved = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: account.record.clone(),
+    };
+    let plan = device.plan_kinds(&[older], &[], 5, true, &kinds, &[saved]);
+    assert!(plan.accounts.is_empty());
 }

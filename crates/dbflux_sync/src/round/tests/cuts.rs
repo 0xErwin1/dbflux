@@ -39,8 +39,9 @@ fn a_round_goes_on_after_any_request_was_done_and_its_answer_lost() {
     every_cut(true);
 }
 
-const TABLES: [&str; 8] = [
+const TABLES: [&str; 9] = [
     "syn_meta",
+    "syn_preferences",
     "syn_kinds",
     "syn_records",
     "syn_unread",
@@ -56,7 +57,15 @@ pub(super) fn fail_writes_after(peer: &Peer, left: usize) {
         "CREATE TABLE fail_after (left INTEGER NOT NULL);
          INSERT INTO fail_after VALUES ({left});"
     );
-    for table in TABLES {
+    for table in TABLES.into_iter().filter(|table| {
+        test_support::query_i64(
+            &peer.device.runtime,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            &[(*table).into()],
+        )
+        .expect("tables")
+            > 0
+    }) {
         for operation in ["INSERT", "UPDATE", "DELETE"] {
             sql.push_str(&format!(
                 "CREATE TRIGGER fail_{table}_{operation} BEFORE {operation} ON {table}

@@ -75,7 +75,7 @@ impl<S: CopyStore> Run<'_, S> {
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .map(RecordId::new)
                 // The choice and the names are not records of a kind.
-                .filter(|id| Some(*id) != self.choice_id)
+                .filter(|id| !self.is_choice_record(*id))
                 .partition(|id| self.name_records.contains(id));
             settled.extend(names.iter().map(RecordId::to_string));
             let (records, unread) =

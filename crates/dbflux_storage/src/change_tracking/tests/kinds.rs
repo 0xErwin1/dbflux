@@ -2,7 +2,7 @@
 
 use super::*;
 
-const FUTURE: i64 = 3;
+const FUTURE: i64 = 4;
 
 fn schema(fixture: &Fixture) -> Vec<String> {
     test_support::query_column(
@@ -118,6 +118,51 @@ fn opening_upgrades_an_older_format_and_keeps_every_state() {
     assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
     fixture.queries.delete(&query.id).expect("delete");
     assert_eq!(fixture.pending().len(), 2);
+}
+
+#[test]
+fn a_format_2_database_opens_uses_and_opens_again_by_format_2_rules() {
+    let fixture = Fixture::enabled();
+    let query = fixture.query();
+    fixture.snippet();
+    fixture.settle();
+    let shared = PreferencesState {
+        version: 4,
+        digest: [0; 32],
+        body: "the shared choice".into(),
+    };
+    fixture
+        .tracking
+        .choose("space-a", &[], Some(shared.clone()))
+        .expect("save");
+    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'syn_preferences'"),
+        0
+    );
+    assert_eq!(
+        fixture.count(
+            "SELECT COUNT(*) FROM pragma_table_info('syn_meta') WHERE name LIKE 'preferences_%'"
+        ),
+        3
+    );
+    let before_schema = schema(&fixture);
+
+    for _ in 0..2 {
+        let reopened = fixture.reopen();
+        let tracking = reopened.change_tracking().expect("tracking");
+        assert_eq!(
+            tracking.enabled().expect("enabled").len(),
+            SyncCollection::ALL.len()
+        );
+        assert_eq!(
+            tracking.preferences().expect("preferences"),
+            Some(shared.clone())
+        );
+        reopened.saved_queries().delete(&query.id).expect("delete");
+        assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
+        assert_eq!(schema(&fixture), before_schema, "no schema change");
+    }
 }
 
 #[test]
@@ -390,8 +435,8 @@ fn every_tracked_column_exists_after_all_migrations() {
 fn a_new_kind_raises_the_format() {
     assert_eq!(
         (FORMAT, SyncCollection::ALL.map(SyncCollection::name)),
-        (2, ["saved_sql_query", "snippet"]),
-        "raise FORMAT together with the collections, and give the upgrade from the old one"
+        (3, ["saved_sql_query", "snippet"]),
+        "raise FORMAT together with the collections or tables, and give the upgrade from the old one"
     );
 }
 
@@ -461,4 +506,134 @@ fn the_count_of_a_kind_is_that_of_its_rows_without_the_built_ins() {
         }
         assert_eq!(fixture.tracking.count(QUERY).expect("count"), 2);
     }
+}
+
+fn format_2_with_shared_choice(fixture: &Fixture) -> PreferencesState {
+    let shared = PreferencesState {
+        version: 4,
+        digest: [0; 32],
+        body: "the shared choice".into(),
+    };
+    fixture
+        .tracking
+        .choose("space-a", &[], Some(shared.clone()))
+        .expect("save");
+    shared
+}
+
+#[test]
+fn turning_on_a_later_kind_upgrades_format_2_and_keeps_the_shared_choice() {
+    let fixture = Fixture::enabled();
+    let shared = format_2_with_shared_choice(&fixture);
+    let own = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: PreferencesState {
+            version: 1,
+            digest: [2; 32],
+            body: r#"{"on":true,"generation":1}"#.into(),
+        },
+    };
+
+    fixture
+        .tracking
+        .choose_records("space-a", &[], std::slice::from_ref(&own), &[])
+        .expect("own");
+
+    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 3);
+    assert_eq!(
+        fixture.tracking.preferences().expect("shared"),
+        Some(shared)
+    );
+    assert_eq!(
+        fixture.tracking.preference("sync:dream").expect("own"),
+        Some(own.state)
+    );
+    assert_eq!(
+        fixture.count(
+            "SELECT COUNT(*) FROM pragma_table_info('syn_meta') WHERE name LIKE 'preferences_%'"
+        ),
+        0
+    );
+}
+
+#[test]
+fn upgrading_to_format_3_is_atomic_at_each_statement() {
+    let steps: Vec<&str> = UPGRADE_FROM_2
+        .split(';')
+        .filter(|step| !step.trim().is_empty())
+        .collect();
+    for k in 0..=steps.len() {
+        let fixture = Fixture::enabled();
+        let shared = format_2_with_shared_choice(&fixture);
+        let conn = fixture.runtime.open_dbflux_db().expect("connection");
+        conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+        for step in &steps[..k] {
+            conn.execute_batch(step).expect("step");
+        }
+        if k == steps.len() {
+            conn.execute_batch("COMMIT").expect("commit");
+        } else {
+            conn.execute_batch("ROLLBACK").expect("rollback");
+        }
+        drop(conn);
+        let _reopened = fixture.reopen();
+
+        if k == steps.len() {
+            assert_eq!(fixture.count("SELECT format FROM syn_meta"), 3, "step {k}");
+            assert_eq!(
+                fixture.tracking.preferences().expect("shared"),
+                Some(shared),
+                "step {k}"
+            );
+        } else {
+            assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2, "step {k}");
+            assert_eq!(
+                fixture.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'syn_preferences'"),
+                0,
+                "step {k}"
+            );
+            assert_eq!(
+                fixture.tracking.preferences().expect("shared"),
+                Some(shared),
+                "step {k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_choice_whose_upgrade_cannot_be_written_changes_nothing() {
+    let fixture = Fixture::enabled();
+    let shared = format_2_with_shared_choice(&fixture);
+    let own = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: PreferencesState {
+            version: 1,
+            digest: [2; 32],
+            body: r#"{"on":true,"generation":1}"#.into(),
+        },
+    };
+    fixture.sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF format ON syn_meta
+         BEGIN SELECT RAISE(ABORT, 'no'); END",
+    );
+
+    let refused = fixture
+        .tracking
+        .choose_records("space-a", &[], std::slice::from_ref(&own), &[]);
+
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
+    assert_eq!(
+        fixture.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'syn_preferences'"),
+        0
+    );
+    assert_eq!(
+        fixture.tracking.preferences().expect("shared"),
+        Some(shared)
+    );
+    assert_eq!(
+        fixture.tracking.preference("sync:dream").expect("own"),
+        None
+    );
 }
