@@ -554,12 +554,7 @@ async fn cleanup_connection_without_hooks(
         .pending_session_shutdowns()
         .take_variants(connection_id);
     drop(dispatch_session_shutdown(recovered));
-    terminate_detached_process_variants_with_outcomes(
-        state,
-        connection_id,
-        termination_outcomes,
-        terminate_shared_detached_process,
-    );
+    terminate_detached_process_variants_blocking(state, connection_id, termination_outcomes).await;
 }
 
 /// What a bounded teardown found, split by what each line means.
@@ -635,6 +630,7 @@ impl TeardownFindings {
 #[derive(Default)]
 struct TerminationOutcomes {
     failures_by_handle: Vec<(usize, String)>,
+    unkeyed: Vec<String>,
 }
 
 impl TerminationOutcomes {
@@ -643,7 +639,10 @@ impl TerminationOutcomes {
     /// removes it, so only final failures surface and a transient first
     /// failure is omitted.
     fn record(&mut self, shared: &Arc<SharedDetachedProcess>, error: Option<String>) {
-        let handle = Arc::as_ptr(shared) as usize;
+        self.record_by_handle(Arc::as_ptr(shared) as usize, error);
+    }
+
+    fn record_by_handle(&mut self, handle: usize, error: Option<String>) {
         let existing = self
             .failures_by_handle
             .iter()
@@ -662,23 +661,26 @@ impl TerminationOutcomes {
         }
     }
 
+    fn record_unkeyed(&mut self, error: String) {
+        self.unkeyed.push(error);
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (handle, error) in other.failures_by_handle {
+            self.record_by_handle(handle, Some(error));
+        }
+        self.unkeyed.extend(other.unkeyed);
+    }
+
     fn into_final_errors(self) -> Vec<String> {
-        self.failures_by_handle
+        let mut errors: Vec<String> = self
+            .failures_by_handle
             .into_iter()
             .map(|(_, error)| error)
-            .collect()
+            .collect();
+        errors.extend(self.unkeyed);
+        errors
     }
-}
-
-fn terminate_detached_process_variants(state: &ServerState, profile_id: &str) -> Vec<String> {
-    let mut outcomes = TerminationOutcomes::default();
-    terminate_detached_process_variants_with_outcomes(
-        state,
-        profile_id,
-        &mut outcomes,
-        terminate_shared_detached_process,
-    );
-    outcomes.into_final_errors()
 }
 
 /// One termination pass over a profile's detached process variants. Every
@@ -711,6 +713,51 @@ fn terminate_detached_process_variants_with_outcomes<F>(
         state
             .detached_processes
             .register(&connection_id, failed_processes);
+    }
+}
+
+/// Terminates a profile's detached hooks off the async worker: a hook stuck in
+/// unkillable I/O can block the termination call, and the caller's deadline
+/// must still be able to stop waiting for this task.
+async fn terminate_detached_process_variants_blocking(
+    state: &ServerState,
+    profile_id: &str,
+    outcomes: &mut TerminationOutcomes,
+) {
+    let state = state.clone();
+    let target = profile_id.to_string();
+    let label = profile_id.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut local = TerminationOutcomes::default();
+        terminate_detached_process_variants_with_outcomes(
+            &state,
+            &target,
+            &mut local,
+            terminate_shared_detached_process,
+        );
+        local
+    })
+    .await;
+    match result {
+        Ok(local) => outcomes.merge(local),
+        Err(error) => outcomes.record_unkeyed(format!(
+            "terminating detached hooks for '{label}' did not finish cleanly: {error}"
+        )),
+    }
+}
+
+async fn terminate_detached_processes_blocking(
+    state: &ServerState,
+    connection_id: &str,
+) -> Vec<String> {
+    let state = state.clone();
+    let target = connection_id.to_string();
+    let label = connection_id.to_string();
+    match tokio::task::spawn_blocking(move || terminate_detached_processes(&state, &target)).await {
+        Ok(errors) => errors,
+        Err(error) => vec![format!(
+            "terminating detached hooks for '{label}' did not finish cleanly: {error}"
+        )],
     }
 }
 
@@ -2268,7 +2315,9 @@ impl DbFluxServer {
             .detached_processes
             .pending_session_shutdowns()
             .register(&retired_connections);
-        let mut errors = terminate_detached_process_variants(&state, connection_id);
+        let mut outcomes = TerminationOutcomes::default();
+        terminate_detached_process_variants_blocking(&state, connection_id, &mut outcomes).await;
+        let mut errors = outcomes.into_final_errors();
         if retired_connections.is_empty() {
             return if errors.is_empty() {
                 Ok(())
@@ -2337,9 +2386,12 @@ impl DbFluxServer {
                     Err(error) => errors.push(error),
                 }
             }
-            errors.extend(terminate_detached_processes(&state, connection_key));
+            errors.extend(terminate_detached_processes_blocking(&state, connection_key).await);
         }
-        errors.extend(terminate_detached_process_variants(&state, connection_id));
+        let mut last_outcomes = TerminationOutcomes::default();
+        terminate_detached_process_variants_blocking(&state, connection_id, &mut last_outcomes)
+            .await;
+        errors.extend(last_outcomes.into_final_errors());
 
         if errors.is_empty() {
             Ok(())
@@ -2439,12 +2491,12 @@ impl DbFluxServer {
                     timeout.as_millis()
                 ));
                 state.detached_processes.cancel_running_hooks();
-                terminate_detached_process_variants_with_outcomes(
+                terminate_detached_process_variants_blocking(
                     &state,
                     &connection_id,
                     &mut termination_outcomes,
-                    terminate_shared_detached_process,
-                );
+                )
+                .await;
                 cleanup_connection_without_hooks(&state, &connection_id, &mut termination_outcomes)
                     .await;
                 continue;
@@ -2464,12 +2516,12 @@ impl DbFluxServer {
                         timeout.as_millis()
                     ));
                     state.detached_processes.cancel_running_hooks();
-                    terminate_detached_process_variants_with_outcomes(
+                    terminate_detached_process_variants_blocking(
                         &state,
                         &connection_id,
                         &mut termination_outcomes,
-                        terminate_shared_detached_process,
-                    );
+                    )
+                    .await;
                     cleanup_connection_without_hooks(
                         &state,
                         &connection_id,
@@ -2488,12 +2540,12 @@ impl DbFluxServer {
 
         let remaining_process_ids = state.detached_processes.connection_ids();
         for connection_id in remaining_process_ids {
-            terminate_detached_process_variants_with_outcomes(
+            terminate_detached_process_variants_blocking(
                 &state,
                 &connection_id,
                 &mut termination_outcomes,
-                terminate_shared_detached_process,
-            );
+            )
+            .await;
         }
         findings.extend_failures(termination_outcomes.into_final_errors());
 

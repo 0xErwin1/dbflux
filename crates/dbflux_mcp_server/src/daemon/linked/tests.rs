@@ -219,6 +219,7 @@ async fn a_linked_teardown_that_misses_its_bound_is_aborted_and_forced() {
         .push(super::LinkedTeardown {
             state: state.clone(),
             handle,
+            finished_cleanly: Arc::new(AtomicBool::new(false)),
         });
 
     let started = Instant::now();
@@ -237,4 +238,49 @@ async fn a_linked_teardown_that_misses_its_bound_is_aborted_and_forced() {
         "the timed-out task was aborted"
     );
     assert!(state.is_closing(), "the retained state was forced to close");
+}
+
+#[tokio::test]
+async fn a_panicked_linked_teardown_is_forced_and_reported_once() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_linked_panicked_task.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    let state = daemon.state.for_operator_link(4242, "claude");
+    let shutdown_calls = Arc::new(AtomicUsize::new(0));
+    cache_observed_session(&state, Arc::clone(&shutdown_calls), None).await;
+    let handle = tokio::spawn(async move {
+        panic!("the linked teardown panicked");
+    });
+    daemon
+        .linked_teardowns
+        .lock()
+        .expect("the teardown registry")
+        .push(super::LinkedTeardown {
+            state: state.clone(),
+            handle,
+            finished_cleanly: Arc::new(AtomicBool::new(false)),
+        });
+
+    let errors = daemon
+        .stop_linked_teardowns(Instant::now() + Duration::from_secs(5))
+        .await;
+
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|error| error.contains("teardown panicked"))
+            .count(),
+        1,
+        "the panic is reported once: {errors:?}"
+    );
+    assert!(state.is_closing(), "forced cleanup ran after the panic");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shutdown_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
 }

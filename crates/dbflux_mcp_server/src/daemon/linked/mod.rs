@@ -5,7 +5,8 @@
 //! task or a panic. The stream uses the ordinary agent transport and guarded
 //! bridge, so its idle limit, frame cap and task cleanup match the agent socket.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rmcp::ServiceExt;
 use tokio::task::JoinHandle;
@@ -24,6 +25,9 @@ use super::{DaemonServer, agent_transport, initialize_error_kind};
 pub(super) struct LinkedTeardown {
     pub(super) state: ServerState,
     pub(super) handle: JoinHandle<Result<(), String>>,
+    /// Set when the task finished its cleanup, including after a normal error;
+    /// a panicked task leaves it false so prune does not drop its state.
+    pub(super) finished_cleanly: Arc<AtomicBool>,
 }
 
 /// A per-link client state registered while its operator link is served.
@@ -31,6 +35,23 @@ pub(super) struct LinkedTeardown {
 pub(super) struct LinkedClient {
     pub(super) label: String,
     pub(super) state: ServerState,
+}
+
+/// Runs the forced step under the same bound as the graceful one, so a
+/// termination call that cannot be reaped cannot hold the teardown.
+async fn force_linked_teardown(state: ServerState) -> Result<(), String> {
+    match tokio::time::timeout(
+        CLIENT_TEARDOWN_TIMEOUT,
+        DbFluxServer::force_shutdown_client(state),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "the forced teardown did not finish within {}ms",
+            CLIENT_TEARDOWN_TIMEOUT.as_millis()
+        )),
+    }
 }
 
 /// Removes a link's state and tears its sessions down on every exit, including
@@ -87,33 +108,52 @@ impl DaemonServer {
             Ok(teardowns) => teardowns,
             Err(poisoned) => poisoned.into_inner(),
         };
-        teardowns.retain(|entry| !entry.handle.is_finished());
+        teardowns.retain(|entry| {
+            !(entry.handle.is_finished() && entry.finished_cleanly.load(Ordering::SeqCst))
+        });
         let teardown_state = state.clone();
+        let finished_cleanly = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&finished_cleanly);
         let handle = tokio::spawn(async move {
             let result = DaemonServer::teardown_linked_state(teardown_state).await;
             if let Err(error) = &result {
                 log::warn!("an agent link's teardown left work behind: {error}");
             }
+            finished.store(true, Ordering::SeqCst);
             result
         });
-        teardowns.push(LinkedTeardown { state, handle });
+        teardowns.push(LinkedTeardown {
+            state,
+            handle,
+            finished_cleanly,
+        });
     }
 
+    /// Runs the graceful teardown in a task of its own so a panic becomes a
+    /// join error and the forced cleanup still runs. Termination of detached
+    /// hooks runs on the blocking pool, so the bounds below hold even when a
+    /// hook cannot be reaped promptly.
     async fn teardown_linked_state(state: ServerState) -> Result<(), String> {
-        let first = match tokio::time::timeout(
-            CLIENT_TEARDOWN_TIMEOUT,
-            DbFluxServer::shutdown_client(state.clone()),
-        )
-        .await
-        {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => error,
-            Err(_) => format!(
-                "teardown did not finish within {}ms",
-                CLIENT_TEARDOWN_TIMEOUT.as_millis()
-            ),
+        let mut graceful = tokio::spawn({
+            let state = state.clone();
+            async move { DbFluxServer::shutdown_client(state).await }
+        });
+        let first = match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful).await {
+            Ok(Ok(Ok(()))) => return Ok(()),
+            Ok(Ok(Err(error))) => error,
+            Ok(Err(error)) => format!("the graceful teardown panicked: {error}"),
+            Err(_) => {
+                graceful.abort();
+                match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful).await {
+                    Ok(Ok(Ok(()))) | Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {}
+                }
+                format!(
+                    "teardown did not finish within {}ms",
+                    CLIENT_TEARDOWN_TIMEOUT.as_millis()
+                )
+            }
         };
-        match DbFluxServer::force_shutdown_client(state).await {
+        match force_linked_teardown(state).await {
             Ok(()) => Err(first),
             Err(forced) => Err(format!(
                 "{first}; the forced teardown also failed: {forced}"
@@ -134,9 +174,16 @@ impl DaemonServer {
             std::mem::take(&mut *teardowns)
         };
         let mut errors = Vec::new();
-        for (index, LinkedTeardown { state, mut handle }) in pending.into_iter().enumerate() {
+        for (
+            index,
+            LinkedTeardown {
+                state, mut handle, ..
+            },
+        ) in pending.into_iter().enumerate()
+        {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let mut needs_forced = remaining.is_zero();
+            let mut completed = false;
             if needs_forced {
                 errors.push(format!(
                     "operator link {index}: the shutdown bound expired before its teardown finished"
@@ -144,11 +191,22 @@ impl DaemonServer {
             } else {
                 let bound = CLIENT_TEARDOWN_TIMEOUT.min(remaining);
                 match tokio::time::timeout(bound, &mut handle).await {
-                    Ok(Ok(Ok(()))) => {}
-                    Ok(Ok(Err(error))) => errors.push(format!("operator link {index}: {error}")),
-                    Ok(Err(error)) if error.is_cancelled() => {}
+                    Ok(Ok(Ok(()))) => completed = true,
+                    Ok(Ok(Err(error))) => {
+                        completed = true;
+                        errors.push(format!("operator link {index}: {error}"));
+                    }
+                    Ok(Err(error)) if error.is_cancelled() => {
+                        completed = true;
+                        needs_forced = true;
+                        errors.push(format!(
+                            "operator link {index} teardown was cancelled: {error}"
+                        ));
+                    }
                     Ok(Err(error)) => {
-                        errors.push(format!("operator link {index} teardown failed: {error}"))
+                        completed = true;
+                        needs_forced = true;
+                        errors.push(format!("operator link {index} teardown panicked: {error}"));
                     }
                     Err(_) => {
                         needs_forced = true;
@@ -162,28 +220,24 @@ impl DaemonServer {
             if !needs_forced {
                 continue;
             }
-            handle.abort();
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!("operator link {index}: {error}")),
-                Err(error) if !error.is_cancelled() => {
-                    errors.push(format!("operator link {index} teardown failed: {error}"))
+            if !completed {
+                handle.abort();
+                match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut handle).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(error))) => errors.push(format!("operator link {index}: {error}")),
+                    Ok(Err(error)) if !error.is_cancelled() => {
+                        errors.push(format!("operator link {index} teardown panicked: {error}"))
+                    }
+                    Err(_) => errors.push(format!(
+                        "operator link {index} teardown did not stop after abort"
+                    )),
+                    _ => {}
                 }
-                _ => {}
             }
-            let forced = tokio::time::timeout(
-                CLIENT_TEARDOWN_TIMEOUT,
-                DbFluxServer::force_shutdown_client(state),
-            )
-            .await;
-            match forced {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!(
+            match force_linked_teardown(state).await {
+                Ok(()) => {}
+                Err(error) => errors.push(format!(
                     "operator link {index}: the forced teardown also failed: {error}"
-                )),
-                Err(_) => errors.push(format!(
-                    "operator link {index}: the forced teardown did not finish within {}ms",
-                    CLIENT_TEARDOWN_TIMEOUT.as_millis()
                 )),
             }
         }
