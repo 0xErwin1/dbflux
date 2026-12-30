@@ -460,7 +460,7 @@ The signature shape is a 45° cut on the **top-left and bottom-right** corners (
 Rules:
 
 - **Controls and surfaces are cut; data never is.** Grid cells, rows, list items, code editors and charts keep square edges.
-- **Borders run on the straight edges only.** `Chamfer::border` paints a 1 px inset line on the four straight sides; the diagonals stay borderless. A focus ring, an island's hairline and the edge of floating chrome (`primitives::floating_frame`: menus, dropdown lists, popovers) are the strokes that follow the diagonals. `floating_frame` also shapes the large shadow to the cut: GPUI shadows are rectangular, so a plain `.shadow_lg()` shows through the cut corners.
+- **Borders follow the cut.** `Chamfer::border` strokes a 1 px inset line along the full outline, diagonals included, so the border of a field, a card or a dialog never breaks off at a cut corner. `primitives::floating_frame` (menus, dropdown lists, popovers) also shapes the large shadow to the cut: GPUI shadows are rectangular, so a plain `.shadow_lg()` shows through the cut corners.
 - Radii stay 0 in Default density. Compact keeps its 2–3 px radii for non-chamfered gpui-component widgets; the cut does not change with density.
 
 ### Using `Chamfer` in code
@@ -609,7 +609,7 @@ hand in the repository settings on GitHub.
 - Do keep one primary button per toolbar or dialog, and keep toolbar controls at 30 px.
 - Do give interactive elements a stable `.id(...)` so UI automation can target them.
 - Don't write byzantine text on the dark ground, or `theme.primary` as a text color.
-- Don't put a border on a diagonal, a radius on a cut control, or a cut on a grid cell.
+- Don't leave a border open at a cut, put a radius on a cut control, or a cut on a grid cell.
 - Don't ring a composite container or show a ring after a mouse click.
 - Don't mark selection with a ring. Selection is a fill.
 - Don't use Archivo Expanded for body text or JetBrains Mono for interface copy.

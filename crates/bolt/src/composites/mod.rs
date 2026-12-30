@@ -16,6 +16,7 @@ mod menu_item;
 mod menu_popup;
 mod menu_tree;
 mod popover;
+mod popup_menu;
 mod scroll_strip;
 mod shell_bar;
 mod split_button;
@@ -50,6 +51,7 @@ pub use popover::{
     HOVER_DELAY, HOVER_GRACE, Help, Popover, PopoverPlacement, PopoverSide, PopoverState,
     place_popover,
 };
+pub use popup_menu::install_popup_menu_look;
 pub use scroll_strip::{StripReveal, scroll_strip};
 pub use shell_bar::{
     BellUrgency, COMMAND_SEARCH_KEY_CONTEXT, CommandSearch, NotificationBell, ShellIcons,

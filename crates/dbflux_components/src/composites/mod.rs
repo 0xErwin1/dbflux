@@ -21,6 +21,36 @@ pub fn install_shell_icons(cx: &mut gpui::App) {
     });
 }
 
+/// Gives the context menu of inputs and code editors the look of the app's own
+/// menus. `theme::init` calls it.
+pub fn install_popup_menu_look(cx: &mut gpui::App) {
+    bolt::composites::install_popup_menu_look(|action| popup_menu_icon(action).map(Into::into), cx);
+}
+
+/// The icon of an input's context menu row, by the action it runs.
+fn popup_menu_icon(action: &dyn gpui::Action) -> Option<crate::icons::AppIcon> {
+    use crate::icons::AppIcon;
+    use gpui_component::input::{Copy, Cut, GoToDefinition, Paste, SelectAll, ToggleCodeActions};
+
+    let action = action.as_any();
+
+    if action.is::<GoToDefinition>() {
+        Some(AppIcon::ArrowRight)
+    } else if action.is::<ToggleCodeActions>() {
+        Some(AppIcon::Zap)
+    } else if action.is::<Cut>() {
+        Some(AppIcon::Scissors)
+    } else if action.is::<Copy>() {
+        Some(AppIcon::Copy)
+    } else if action.is::<Paste>() {
+        Some(AppIcon::Clipboard)
+    } else if action.is::<SelectAll>() {
+        Some(AppIcon::TextSelect)
+    } else {
+        None
+    }
+}
+
 // The generic composites moved to `bolt`; re-exported at these paths so call
 // sites keep compiling.
 pub use bolt::composites::{

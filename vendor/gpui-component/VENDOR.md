@@ -52,6 +52,8 @@ What a vendor bump must re-check: the accessibility arm — suppressing the `ari
   `cargo check -p gpui-component` and by hand: on a machine whose `.SystemUIFont` resolves to
   a system family, the theme names that family once the loader finishes.
 
+- `src/menu/popup_menu.rs`, `src/menu/menu_item.rs`, `src/menu/mod.rs` and `src/kbd.rs`: an application can install the global `PopupMenuLook`, whose `frame` replaces the theme's popover style and whose `row` draws plain items and separators (`PopupMenuRow`); `MenuItemElement::bare` turns off the row's own padding and highlight, and `Kbd::text` is visible in the crate for the shortcut text. Navigation, focus, dismissal and action dispatch are unchanged, and without the global a menu draws as upstream. Labels, element items, links, submenu rows and items with their own icon keep the upstream row. DBFlux installs it with `bolt::composites::install_popup_menu_look`, so the context menu of inputs and editors on Linux (`src/native_menu/fallback.rs`) matches the app's menus. Covered by `composites::popup_menu` in `crates/bolt`.
+
 
 ## Dropped on the move to 1.0.0
 

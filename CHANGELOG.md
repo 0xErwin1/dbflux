@@ -49,6 +49,8 @@ All notable changes to DBFlux will be documented in this file.
 - Importing connections now applies the auth profile you pick for a required reference. A disabled or missing profile is reported and nothing is bound
 - A saved query that could not be stored is no longer shown as saved. Saving, renaming, deleting or changing the favorite of one now says when it fails, and the name you typed stays in the form
 - Menus and dropdown lists no longer show a square shadow behind their cut corners, and their border now follows the cuts
+- The border of inputs, selects, cards and dialogs now follows the cut corners instead of breaking off at them
+- On Linux, the context menu of the code editor and of text fields now looks like every other menu of the app
 - Pressing Enter to rename a saved query no longer also loads that query over the text in the editor
 - The cancel and dismiss buttons of the tasks panel no longer overflow their rows, and **Clear finished** is a smaller text button
 - Renaming a saved query no longer removes it from its folder or writes back older text, and the history panel keeps the same query selected when the list changes

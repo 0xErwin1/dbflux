@@ -19,6 +19,8 @@ pub(crate) struct MenuItemElement {
     disabled: bool,
     danger: bool,
     selected: bool,
+    /// The row's children draw its highlight.
+    bare: bool,
     checked: Option<bool>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Option<Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
@@ -38,6 +40,7 @@ impl MenuItemElement {
             disabled: false,
             danger: false,
             selected: false,
+            bare: false,
             checked: None,
             on_click: None,
             on_hover: None,
@@ -49,6 +52,12 @@ impl MenuItemElement {
     pub(crate) fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
+    }
+
+    /// Draw no padding and no highlight: the row's children draw both.
+    pub(crate) fn bare(mut self) -> Self {
+        self.bare = true;
+        self.p_0().rounded_none()
     }
 
     /// Style the item as a destructive action using danger colors on hover and selection.
@@ -171,9 +180,11 @@ impl RenderOnce for MenuItemElement {
                 // element before registering its group, and that fallback keeps
                 // the pointer's item lit after a key moves the highlight away.
                 this.when(self.danger, |this| this.text_color(cx.theme().danger))
-                    .hover(|this| this.bg(highlight_bg).text_color(highlight_fg))
-                    .when(self.selected, |this| {
-                        this.bg(highlight_bg).text_color(highlight_fg)
+                    .when(!self.bare, |this| {
+                        this.hover(|this| this.bg(highlight_bg).text_color(highlight_fg))
+                            .when(self.selected, |this| {
+                                this.bg(highlight_bg).text_color(highlight_fg)
+                            })
                     })
                     .when_some(self.on_click, |this, on_click| {
                         this.on_mouse_down(MouseButton::Left, move |_, _, cx| {

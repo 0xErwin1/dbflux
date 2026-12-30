@@ -2,8 +2,7 @@ use std::f32::consts::FRAC_1_SQRT_2;
 
 use gpui::{Hsla, ParentElement, Pixels, Styled, px};
 
-use super::{Chamfer, ChamferRing};
-use crate::tokens::Borders;
+use super::Chamfer;
 
 #[cfg(test)]
 mod tests;
@@ -28,7 +27,7 @@ pub fn floating_frame<E: Styled + ParentElement>(
         .rounded_tl(radius)
         .rounded_br(radius)
         .shadow_lg()
-        .child(Chamfer::new(cut).fill(fill).ring(hairline(edge)))
+        .child(Chamfer::new(cut).fill(fill).border(edge))
 }
 
 /// The corner radius whose arc touches the diagonal of a cut `cut` deep at its
@@ -36,14 +35,4 @@ pub fn floating_frame<E: Styled + ParentElement>(
 /// shape.
 fn shadow_radius(cut: Pixels) -> Pixels {
     px(f32::from(cut) * (1.0 + FRAC_1_SQRT_2))
-}
-
-/// A 1 px stroke inside the bounds along the whole outline.
-fn hairline(color: Hsla) -> ChamferRing {
-    ChamferRing {
-        color,
-        thickness: Borders::THIN,
-        offset: -Borders::THIN,
-        focus_visible: false,
-    }
 }

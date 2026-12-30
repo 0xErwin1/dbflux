@@ -24,9 +24,9 @@ pub use badge::{Badge, BadgeTone};
 pub use banner::{BannerBlock, BannerVariant, BodySegment, TitleLook};
 pub use chamfer::{
     Chamfer, ChamferColors, ChamferCorners, ChamferEdge, ChamferFillKind, ChamferRing,
-    chamfer_border_polygons, chamfer_bottom_edge_polygon, chamfer_left_edge_polygon,
-    chamfer_outside_polygons, chamfer_points, chamfer_ring_points, chamfer_top_edge_polygon,
-    clamp_cut, motion_ease, snap_bounds_to_device, snap_length_to_device, transition_color,
+    chamfer_bottom_edge_polygon, chamfer_left_edge_polygon, chamfer_outside_polygons,
+    chamfer_points, chamfer_ring_points, chamfer_top_edge_polygon, clamp_cut, motion_ease,
+    snap_bounds_to_device, snap_length_to_device, transition_color,
 };
 pub use code_view::CodeView;
 pub(crate) use code_view::highlight_styles;
