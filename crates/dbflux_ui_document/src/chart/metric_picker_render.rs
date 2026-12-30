@@ -19,13 +19,13 @@ use super::metric_picker::{DimensionsState, MetricPickerState};
 use super::shell::{ChartShell, ChartShellEvent};
 use dbflux_app::MetricCatalogCache;
 use dbflux_app::keymap::Command;
-use dbflux_components::controls::{Button, Input, InputEvent, InputState};
+use dbflux_components::controls::{Button, CheckIndicator, Input, InputEvent, InputState};
 use dbflux_components::primitives::{Text, hdivider};
-use dbflux_components::tokens::{ChromeColors, Heights, Spacing, ui};
+use dbflux_components::tokens::{Heights, Spacing, ui};
 use dbflux_core::DimensionFilter;
 use dbflux_ui_base::keymap::RunCommand;
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, SharedString, Window, div, px};
+use gpui::{AnyElement, Context, Entity, Role, SharedString, Toggled, Window, div};
 use gpui_component::ActiveTheme;
 use std::sync::Arc;
 
@@ -496,15 +496,17 @@ where
     } else {
         theme.popover
     };
-    let dot_color = if is_selected {
-        ChromeColors::tint(theme)
-    } else {
-        theme.border
-    };
     let row_fg = theme.muted_foreground;
 
     div()
         .id(("dim-row", id_suffix))
+        .role(Role::RadioButton)
+        .aria_label(label.clone())
+        .aria_toggled(if is_selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
         .h(Heights::ROW_COMPACT)
         .flex()
         .items_center()
@@ -520,15 +522,7 @@ where
             }
         })
         .on_click(cx.listener(on_click))
-        .child(
-            div()
-                .w(px(10.0))
-                .h(px(10.0))
-                .rounded_full()
-                .border_1()
-                .border_color(dot_color)
-                .when(is_selected, |d| d.bg(dot_color)),
-        )
+        .child(CheckIndicator::radio(is_selected))
         .child(
             div()
                 .flex_1()

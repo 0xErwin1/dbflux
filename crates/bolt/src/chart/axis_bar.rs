@@ -20,10 +20,11 @@
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnyElement, App, ElementId, Rems, SharedString, Window, anchored, deferred, div, point,
-    px,
+    Anchor, AnyElement, App, ElementId, Rems, Role, SharedString, Toggled, Window, anchored,
+    deferred, div, point, px,
 };
 
+use crate::controls::CheckIndicator;
 use crate::data::ColumnKind;
 use crate::icon::IconSource;
 use crate::primitives::{Chamfer, Icon, floating_frame};
@@ -664,12 +665,17 @@ where
         .map(|(row, (col_idx, label, checked))| {
             let handler = on_toggle.clone();
             let hover_bg = colors.hover_bg;
-            let pill_border = colors.pill_border;
-            let checkbox_checked = colors.checkbox_checked;
             let value_fg = colors.value_fg;
 
             div()
                 .id(ElementId::Name(format!("y-pick-{}", col_idx).into()))
+                .role(Role::CheckBox)
+                .aria_label(label.clone())
+                .aria_toggled(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
                 .when(highlighted == Some(row), |d| d.bg(colors.panel_border))
                 .flex()
                 .flex_row()
@@ -683,18 +689,7 @@ where
                 .on_click(move |_, window, cx| {
                     handler(col_idx, !checked, window, cx);
                 })
-                .child(
-                    // Checkbox indicator
-                    div()
-                        .size(Fields::CHECKBOX_SIZE)
-                        .border_1()
-                        .border_color(pill_border)
-                        .bg(if checked {
-                            checkbox_checked
-                        } else {
-                            gpui::transparent_black()
-                        }),
-                )
+                .child(CheckIndicator::new(checked))
                 .child(
                     div()
                         .text_size(FontSizes::BASE)

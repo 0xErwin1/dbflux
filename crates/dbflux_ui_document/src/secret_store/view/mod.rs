@@ -24,7 +24,9 @@ pub(super) use pane_actions::callback_action;
 pub(crate) use actions::WriteEffect;
 #[cfg(test)]
 pub(super) use actions::{DeleteKind, Landing};
-pub(super) use actions::{DialogHost, DialogShell, FooterSpec, dialog_footer, dialog_modal};
+pub(super) use actions::{
+    DialogHost, DialogShell, FooterSpec, choice_frame, dialog_footer, dialog_modal,
+};
 pub(super) use actions::{DialogPin, TagRow, WriteDialog, new_tag_row};
 pub(crate) use editor::land_save_answer;
 

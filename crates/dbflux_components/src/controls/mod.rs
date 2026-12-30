@@ -8,7 +8,7 @@ mod date_field;
 mod dropdown;
 
 pub use bolt::controls::{
-    BadgeLabel, Button, ButtonFills, ButtonSize, ButtonVariant, Checkbox, Dropdown,
+    BadgeLabel, Button, ButtonFills, ButtonSize, ButtonVariant, CheckIndicator, Checkbox, Dropdown,
     DropdownDismissed, DropdownItem, DropdownSelectionChanged, FieldFrame, LabelSegment,
     button_colors, is_activation_key,
 };

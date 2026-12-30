@@ -32,9 +32,10 @@ use std::collections::HashSet;
 use dbflux_components::components::tree_nav::{
     TreeNav, TreeNavAction, TreeNavNode, render_gutter, tree_line_color,
 };
+use dbflux_components::controls::CheckIndicator;
 use dbflux_components::icons::AppIcon;
 use dbflux_components::primitives::{Icon, Text};
-use dbflux_components::tokens::{ChromeColors, Heights, Spacing, ui};
+use dbflux_components::tokens::{ChromeColors, Heights, Spacing};
 use dbflux_core::keymap_types::Command;
 use dbflux_core::{TableRef, transfer_compatible};
 use dbflux_ui_base::app_state_entity::AppStateEntity;
@@ -49,7 +50,9 @@ use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
 use crate::migrate_wizard::phases::can_advance_from_source_target;
-use crate::migrate_wizard::tree_model::{TreeModel, TreePayload, object_tree_node_id};
+use crate::migrate_wizard::tree_model::{
+    TreeModel, TreePayload, object_tree_node_id, table_node_id,
+};
 
 const ROW_HEIGHT: Rems = Heights::ROW_COMPACT;
 const INDENT_PX: f32 = 14.0;
@@ -258,7 +261,9 @@ fn object_node_to_nav(
         ObjectTreeKey::Table { .. } => {
             TreeNavNode::leaf(id, node.label.clone(), Some(AppIcon::Table))
         }
-        ObjectTreeKey::Schema { .. } => {
+        ObjectTreeKey::Schema { schema, .. } => {
+            adopt_folder_checks(schema, &node.children, model);
+
             let children = node
                 .children
                 .iter()
@@ -309,6 +314,24 @@ fn object_node_to_nav(
                 ));
             }
             TreeNavNode::group(id, node.label.clone(), Some(AppIcon::Server), children)
+        }
+    }
+}
+
+/// Moves the checks of tables asked for as `folder.table` to their rows, for a
+/// driver that lists tables without a schema inside a schema folder (SQLite).
+/// The sidebar names the folder, while the row's id carries no schema.
+fn adopt_folder_checks(folder: &str, tables: &[ObjectTreeNode], model: &mut TreeModel) {
+    for node in tables {
+        if let ObjectTreeKey::Table {
+            profile_id,
+            database,
+            schema: None,
+            table,
+        } = &node.key
+        {
+            let asked = table_node_id(*profile_id, database, Some(folder), table);
+            model.move_check(&asked, &object_tree_node_id(&node.key));
         }
     }
 }
@@ -549,7 +572,15 @@ impl SourceTargetPhase {
             );
             let mut source_tree = TreeNav::new(source_nodes, seed.expand);
             if let Some(cursor) = seed.cursor {
-                source_tree.select_by_id(&cursor);
+                // The check may have moved to the id the tree lists.
+                let row = if source_model.is_checked(&cursor) {
+                    Some(cursor)
+                } else {
+                    source_model.checked_ids().min().cloned()
+                };
+                if let Some(row) = row {
+                    source_tree.select_by_id(&row);
+                }
             }
 
             let target_roots = target_roots(&snapshot, source_profile_id, state);
@@ -1179,7 +1210,7 @@ impl SourceTargetPhase {
             .flex_1()
             .min_w(px(0.0))
             .when(is_checkable, |parent| {
-                parent.child(checkbox_glyph(is_checked, theme))
+                parent.child(CheckIndicator::new(is_checked))
             })
             .when_some(row.icon.clone(), |parent, icon| {
                 parent.child(Icon::new(icon).small().color(icon_color))
@@ -1196,6 +1227,16 @@ impl SourceTargetPhase {
 
         div()
             .id(row_id.clone())
+            .when(is_checkable, |parent| {
+                parent
+                    .role(Role::CheckBox)
+                    .aria_label(row.label.clone())
+                    .aria_toggled(if is_checked {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+            })
             .flex()
             .items_center()
             .h(ROW_HEIGHT)
@@ -1211,27 +1252,6 @@ impl SourceTargetPhase {
             }))
             .into_any_element()
     }
-}
-
-/// A small bordered checkbox glyph drawn over the wizard-owned checked set —
-/// `TreeNav` holds no checkbox state, so the wizard renders its own.
-fn checkbox_glyph(checked: bool, theme: &gpui_component::Theme) -> impl IntoElement {
-    div()
-        .size(ui(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .rounded(px(3.0))
-        .border_color(if checked { theme.primary } else { theme.border })
-        .when(checked, |parent| parent.bg(theme.primary))
-        .when(checked, |parent| {
-            parent.child(
-                Icon::new(AppIcon::Check)
-                    .small()
-                    .color(theme.primary_foreground),
-            )
-        })
 }
 
 #[cfg(test)]
@@ -1374,6 +1394,61 @@ mod tests {
             table_node_id(profile_id, "app", Some("public"), "users")
         );
         assert!(model.payload(&schema.children[0].id).is_some());
+    }
+
+    /// SQLite reports its tables without a schema, yet the tree lists them
+    /// under the `main` folder, and the sidebar names that folder when it asks
+    /// for a table.
+    #[test]
+    fn a_table_asked_for_by_its_folder_is_the_checked_row() {
+        let profile_id = uuid(1);
+        let roots = vec![profile_root(
+            profile_id,
+            "Shop",
+            NodeContent::Loaded,
+            vec![database_root(
+                profile_id,
+                "main",
+                NodeContent::Loaded,
+                vec![schema_node(
+                    profile_id,
+                    "main",
+                    "main",
+                    vec![
+                        table_leaf(profile_id, "main", None, "orders"),
+                        table_leaf(profile_id, "main", None, "users"),
+                    ],
+                )],
+            )],
+        )];
+        let users = TableRef {
+            schema: None,
+            name: "users".to_string(),
+        };
+        let users_row = table_node_id(profile_id, "main", None, "users");
+
+        let mut model = TreeModel::new();
+        model.seed_source_selection(
+            profile_id,
+            "main",
+            &[TableRef {
+                schema: Some("main".to_string()),
+                name: "users".to_string(),
+            }],
+        );
+        build_side_nodes(TreeSide::Source, &roots, &loading_status, &mut model);
+
+        assert!(model.is_checked(&users_row));
+        assert_eq!(model.checked_count(), 1, "the row is counted once");
+        assert_eq!(checked_tables_in_database(&model, "main"), vec![users]);
+
+        model.toggle_checked(&users_row);
+        build_side_nodes(TreeSide::Source, &roots, &loading_status, &mut model);
+        assert_eq!(
+            model.checked_count(),
+            0,
+            "a rebuild does not check it again"
+        );
     }
 
     #[test]

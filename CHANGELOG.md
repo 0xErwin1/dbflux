@@ -32,6 +32,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Checkboxes and choice groups look like the rest of the app** — The chart list in **Add panel**, the Y-column picker, the table list of the migration wizard, the schema comparison, the metric dimensions, the SQL preview options and the choices in the secret store dialogs now use the app's cut shapes, and so do the buttons of the SQL preview and of the schema comparison. The SQL preview option labels are now clickable
 * **Deleting an S3 folder reports what S3 refused** — A deletion S3 refused in part or in full ended as a success. It now fails with how many objects were deleted, how many were refused and the first reason, on the desktop and on a linked machine.
 * **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
 * **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema
@@ -40,6 +41,7 @@ All notable changes to DBFlux will be documented in this file.
 - A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect
 - The first connection after a slow start of the headless server is no longer refused. Connections that were given up while it was starting no longer count against the limit per user
 - A connection of an external driver keeps its settings after DBFlux restarts. It was loaded as an empty connection of a built-in driver
+- **Migrate table…** on a SQLite table now opens the wizard with that table checked. It counted one checked table and showed none
 - A query that returns no result set, such as `UPDATE` or `CREATE TABLE`, now confirms it ran with a toast that says how many rows it affected, instead of only changing the status bar
 - In the headless server, a connection copy is now recorded in the audit log before anything is written, so a daemon that stops in the middle leaves a record of who asked
 - **Copy to machine…** no longer says a copy was not sent when it was sent and no reply came back. It says the machine may have copied the connection

@@ -38,15 +38,17 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AccessibleAction, AnyElement, App, Div, ElementId, FocusHandle, Hsla, KeyDownEvent, Rems, Role,
+    AccessibleAction, AnyElement, App, Div, ElementId, FocusHandle, KeyDownEvent, Rems, Role,
     SharedString, Toggled, Window, div, relative,
 };
 use gpui_component::{ActiveTheme, Theme};
 
 use crate::density;
-use crate::primitives::{Chamfer, ChamferFillKind, ChamferRing, Text};
+use crate::primitives::Text;
 use crate::selector::id_selector;
-use crate::tokens::{ChamferCut, ChromeColors, Fields, FontSizes};
+use crate::tokens::{Fields, FontSizes};
+
+use super::CheckIndicator;
 
 type OptionChangeHandler = Rc<dyn Fn(&SharedString, &mut Window, &mut App)>;
 
@@ -205,7 +207,6 @@ struct RowContext<'a> {
     selected: &'a SharedString,
     focused: bool,
     theme: &'a Theme,
-    tint: Hsla,
     label_size: Rems,
     on_change: OptionChangeHandler,
 }
@@ -217,11 +218,6 @@ impl RowContext<'_> {
         let item_id = option_group_item_id(self.group, item.id.as_ref());
         let is_selected = item.id == *self.selected;
         let disabled = item.disabled;
-        let opacity = if disabled {
-            Fields::DISABLED_OPACITY
-        } else {
-            1.0
-        };
         let label_color = if disabled {
             theme.muted_foreground
         } else {
@@ -299,48 +295,13 @@ impl RowContext<'_> {
                         on_change(&click_id, window, cx);
                     })
             })
-            .child(self.indicator(is_selected, opacity))
+            .child(
+                CheckIndicator::radio(is_selected)
+                    .disabled(disabled)
+                    .focused(self.focused && is_selected),
+            )
             .child(text)
             .into_any_element()
-    }
-
-    /// The radio box of one option, with its dot and its focus ring.
-    fn indicator(&self, is_selected: bool, opacity: f32) -> Div {
-        let theme = self.theme;
-        let fill_kind = if is_selected {
-            ChamferFillKind::Filled
-        } else {
-            ChamferFillKind::Surface
-        };
-        let shape = if is_selected {
-            Chamfer::new(ChamferCut::KEYCAP).fill(theme.primary.opacity(opacity))
-        } else {
-            Chamfer::new(ChamferCut::KEYCAP)
-                .ring(ChamferRing::outline(theme.input.opacity(opacity)))
-        };
-
-        div()
-            .relative()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(Fields::CHECKBOX_SIZE)
-            .child(shape)
-            .when(is_selected, |this| {
-                this.child(
-                    div()
-                        .size(Fields::RADIO_DOT)
-                        .rounded_full()
-                        .bg(theme.primary_foreground.opacity(opacity)),
-                )
-            })
-            .when(self.focused && is_selected, |this| {
-                this.child(
-                    Chamfer::new(ChamferCut::KEYCAP)
-                        .ring(ChamferRing::focus_for(self.tint, fill_kind)),
-                )
-            })
     }
 }
 
@@ -425,7 +386,6 @@ impl RenderOnce for OptionGroup {
                 selected: &self.selected,
                 focused,
                 theme: cx.theme(),
-                tint: ChromeColors::tint(cx.theme()),
                 label_size: density::font_base(cx),
                 on_change: self.on_change.clone(),
             };
