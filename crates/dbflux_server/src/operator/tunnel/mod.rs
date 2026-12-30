@@ -31,6 +31,7 @@
 mod call;
 mod classify;
 mod object_store;
+mod transfer;
 
 use std::sync::Arc;
 
@@ -47,7 +48,8 @@ use dbflux_ipc::driver_protocol::{
     DriverRpcErrorCode, QueryRequestDto,
 };
 use dbflux_ipc::{
-    ProtocolVersion, RpcApiFamily, driver_rpc_supported_versions, negotiate_highest_mutual_version,
+    ObjectStoreRequest, ProtocolVersion, RpcApiFamily, driver_rpc_supported_versions,
+    negotiate_highest_mutual_version,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -101,6 +103,14 @@ enum Ready {
         with_handle: bool,
         read_only: ReadOnlyEnforcement,
     },
+    /// Object content: a step of a transfer of the session.
+    Transfer {
+        connection: Arc<dyn Connection>,
+        request: ObjectStoreRequest,
+        session_id: String,
+        /// Why the profile no longer allows the commit this request asks.
+        refused: Option<String>,
+    },
     Call {
         connection: Arc<dyn Connection>,
         body: DriverRequestBody,
@@ -120,6 +130,9 @@ struct AuditPlan {
     classification: String,
     environment: &'static str,
     target: Option<audit::AuditTarget>,
+    /// The row is written when the transfer this request begins ends; this
+    /// request writes one only when it is refused or fails.
+    ends_with_transfer: bool,
 }
 
 impl AuditPlan {
@@ -131,6 +144,7 @@ impl AuditPlan {
             classification: "unclassified".to_string(),
             environment: "n/a",
             target: None,
+            ends_with_transfer: false,
         }
     }
 
@@ -142,8 +156,15 @@ impl AuditPlan {
             classification: format!("{:?}", ExecutionClassification::Metadata),
             environment: "allow",
             target: None,
+            ends_with_transfer: false,
         }
     }
+}
+
+/// Whether the dispatch writes the request-level audit row. A transfer that
+/// recorded its own end does not get a second row.
+fn records_request_row(audit: &AuditPlan, failed: bool, recorded: bool) -> bool {
+    audit.audited && !(audit.ends_with_transfer && (!failed || recorded))
 }
 
 /// A request's way through the cancellable stage: what it will do, or why it
@@ -275,7 +296,10 @@ impl OperatorServer {
                     audit: AuditPlan::metadata("open_session"),
                 }
             }
-            Verdict::Run(rated) => self.plan_run(session, profile, gate, body, rated).await,
+            Verdict::Run(rated) => {
+                self.plan_run(session, profile, gate, session_id, body, rated)
+                    .await
+            }
             Verdict::RootSectionAction {
                 section_id,
                 item_id,
@@ -297,7 +321,8 @@ impl OperatorServer {
                                 "action_id": action_id,
                             }),
                         });
-                        self.plan_run(session, profile, gate, body, rated).await
+                        self.plan_run(session, profile, gate, session_id, body, rated)
+                            .await
                     }
                     Err(error) => Planned::refused(error, AuditPlan::unrated(kind, true)),
                 }
@@ -402,6 +427,7 @@ impl OperatorServer {
         session: &OperatorSession,
         profile: &ConnectionProfile,
         gate: &mut ConfirmationGate,
+        session_id: &str,
         body: DriverRequestBody,
         rated: Rated,
     ) -> Planned {
@@ -415,6 +441,12 @@ impl OperatorServer {
             environment,
         };
         let target = rated.target.clone();
+        let ends_with_transfer = matches!(
+            &body,
+            DriverRequestBody::ObjectStore(
+                ObjectStoreRequest::ReadBegin { .. } | ObjectStoreRequest::WriteBegin { .. }
+            )
+        );
         let audit_for = |rating: &Rating| AuditPlan {
             target: target.clone(),
             kind: rated.kind,
@@ -422,6 +454,7 @@ impl OperatorServer {
             statement: matches!(rated.shape, ResultShape::Statement { .. }),
             classification: format!("{:?}", rating.classification),
             environment: rating.environment_text(),
+            ends_with_transfer,
         };
 
         // Raw text that reads like a change meets the rules of a change
@@ -450,6 +483,12 @@ impl OperatorServer {
         } else {
             ReadOnlyEnforcement::None
         };
+        let refused = match &body {
+            DriverRequestBody::ObjectStore(ObjectStoreRequest::WriteCommit { .. }) => {
+                self.write_refusal(profile).await
+            }
+            _ => None,
+        };
         let ready = gated.and_then(|connection| match (rated.shape, body) {
             (
                 ResultShape::Statement { with_handle },
@@ -466,6 +505,14 @@ impl OperatorServer {
                 error_code::INTERNAL,
                 "a statement shape without a statement",
             )),
+            (_, DriverRequestBody::ObjectStore(request)) if request.is_content() => {
+                Ok(Ready::Transfer {
+                    connection,
+                    request,
+                    session_id: session_id.to_string(),
+                    refused,
+                })
+            }
             (shape, body) => Ok(Ready::Call {
                 connection,
                 body,
@@ -491,11 +538,28 @@ impl OperatorServer {
             planned,
             confirmation,
         } = prepared;
-        let Planned { ready, audit } = planned;
+        let Planned { ready, mut audit } = planned;
+        let mut transfer_notice = None;
+        let mut transfer_recorded = false;
         let outcome = match ready {
+            Ok(Ready::Transfer {
+                connection,
+                request,
+                session_id,
+                refused,
+            }) => {
+                let row = transfer::TransferRow::new(identity.uid, &profile, &audit, confirmation);
+                let (outcome, notice, recorded) = self
+                    .run_transfer(&session, session_id, connection, request, row, refused)
+                    .await;
+                transfer_notice = notice;
+                transfer_recorded = recorded;
+                outcome
+            }
             Ok(ready) => self.run_ready(&session, features, ready).await,
             Err(failure) => Err(failure),
         };
+        transfer::name_deleted_count(audit.target.as_mut(), &outcome);
 
         // A request that failed because its tunnel died says so. One that only
         // waits to be confirmed keeps its challenge, and the dead tunnel goes
@@ -521,7 +585,8 @@ impl OperatorServer {
             Ok(_) => (None, None),
             Err(failure) => (Some(failure.code), Some(failure.message.clone())),
         };
-        let audit_unavailable = if audit.audited {
+        let records_here = records_request_row(&audit, failure_code.is_some(), transfer_recorded);
+        let audit_unavailable = if records_here {
             self.record_statement(
                 identity.uid,
                 &profile,
@@ -542,7 +607,7 @@ impl OperatorServer {
             )
             .await
         } else {
-            None
+            transfer_notice
         };
 
         let response = match outcome {
@@ -574,6 +639,10 @@ impl OperatorServer {
         ready: Ready,
     ) -> Result<Answer, ChannelError> {
         match ready {
+            Ready::Transfer { .. } => Err(ChannelError::new(
+                error_code::INTERNAL,
+                "a transfer is served by the dispatch itself",
+            )),
             Ready::Hello { driver, version } => Ok(Answer {
                 body: DriverResponseBody::Hello(DriverHelloResponse {
                     server_name: "dbflux-server".to_string(),
@@ -663,7 +732,22 @@ impl OperatorServer {
                 shape,
                 read_only,
             } => {
+                let held = match &body {
+                    DriverRequestBody::ObjectStore(request) => {
+                        match self.transfers.reserve(request) {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                let body = call::db_error_response(&error);
+                                return Ok(Answer { body, page: None });
+                            }
+                        }
+                    }
+                    _ => None,
+                };
                 let body = tokio::task::spawn_blocking(move || {
+                    // Given back when the store call has returned, not when
+                    // this request stops waiting for it.
+                    let _held = held;
                     call::call(connection.as_ref(), body, read_only)
                 })
                 .await
@@ -782,3 +866,6 @@ impl OperatorServer {
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -3,9 +3,11 @@
 //!
 //! No request names a file: `download_object` and `upload_object` take a local
 //! path, which would be read or written on the serving machine, so they have no
-//! request. No request carries or returns an object's content either; reading
-//! and writing it will be further variants of these enums in a later minor,
-//! which is why the enums are only ever appended to.
+//! request. Content moves in chunks (v1.12), which [`transfer`] serves. The
+//! enums are only ever appended to.
+
+mod content;
+pub mod transfer;
 
 use std::time::Duration;
 
@@ -15,6 +17,13 @@ use dbflux_core::{
     ObjectVersionSummary, PresignMethod,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub use content::{Content, SignedUrl};
+
+/// The most content bytes one request or response carries (v1.12). It stays
+/// well inside a frame once encoded, so a slow link is never held for long.
+pub const CONTENT_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The most buckets one reply lists.
 pub const MAX_BUCKETS: usize = 10_000;
@@ -81,6 +90,60 @@ pub enum ObjectStoreRequest {
     DeleteBucket {
         bucket: String,
     },
+    // v1.12: content, appended after the last v1.11 variant.
+    /// Starts reading an object, or the half-open byte `range` of it, and
+    /// answers with the first chunk.
+    ReadBegin {
+        bucket: String,
+        key: String,
+        range: Option<(u64, u64)>,
+    },
+    /// The chunk at `offset`, counted from the start of what is being read.
+    ReadChunk {
+        transfer_id: Uuid,
+        offset: u64,
+    },
+    /// Starts writing an object of `size` bytes. Nothing is stored before
+    /// `WriteCommit`.
+    WriteBegin {
+        bucket: String,
+        key: String,
+        content_type: Option<String>,
+        size: u64,
+    },
+    WriteChunk {
+        transfer_id: Uuid,
+        offset: u64,
+        data: Content,
+    },
+    /// Stores what the chunks carried. Repeated while the answer is
+    /// `Committing`.
+    WriteCommit {
+        transfer_id: Uuid,
+    },
+    /// Gives a transfer up; nothing of an uncommitted write is stored.
+    EndTransfer {
+        transfer_id: Uuid,
+    },
+    /// Whether the store reads byte ranges.
+    RangeReads,
+}
+
+impl ObjectStoreRequest {
+    /// Whether the request moves content (v1.12) and is served by
+    /// [`transfer::ObjectTransfers`].
+    pub fn is_content(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadBegin { .. }
+                | Self::ReadChunk { .. }
+                | Self::WriteBegin { .. }
+                | Self::WriteChunk { .. }
+                | Self::WriteCommit { .. }
+                | Self::EndTransfer { .. }
+                | Self::RangeReads
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,10 +172,35 @@ pub enum ObjectStoreResponse {
     },
     /// The URL grants access to whoever holds it: never log or persist it.
     Presigned {
-        url: String,
+        url: SignedUrl,
     },
     BucketCreated {
         outcome: BucketCreateOutcome,
+    },
+    // v1.12.
+    /// `size` is the length of what is being read and `data` its first chunk.
+    /// Without a `transfer_id` `data` is all of it.
+    ReadStarted {
+        transfer_id: Option<Uuid>,
+        size: u64,
+        data: Content,
+    },
+    /// The store cannot read ranges, and its copy of the object is not ready:
+    /// ask `ReadChunk` again.
+    Preparing {
+        transfer_id: Uuid,
+        size: u64,
+    },
+    ReadData {
+        data: Content,
+    },
+    WriteStarted {
+        transfer_id: Uuid,
+    },
+    /// The store has not answered yet: send `WriteCommit` again.
+    Committing,
+    RangeReads {
+        supported: bool,
     },
 }
 
@@ -194,7 +282,12 @@ pub fn call_object_store(
             method,
             expiry_secs,
         } => Response::Presigned {
-            url: store.presign(&bucket, &key, method, Duration::from_secs(expiry_secs))?,
+            url: SignedUrl(store.presign(
+                &bucket,
+                &key,
+                method,
+                Duration::from_secs(expiry_secs),
+            )?),
         },
         Request::CreateBucket { bucket, options } => Response::BucketCreated {
             outcome: store.create_bucket(&bucket, options)?,
@@ -202,6 +295,17 @@ pub fn call_object_store(
         Request::DeleteBucket { bucket } => {
             store.delete_bucket(&bucket)?;
             Response::Done
+        }
+        Request::ReadBegin { .. }
+        | Request::ReadChunk { .. }
+        | Request::WriteBegin { .. }
+        | Request::WriteChunk { .. }
+        | Request::WriteCommit { .. }
+        | Request::EndTransfer { .. }
+        | Request::RangeReads => {
+            return Err(DbError::NotSupported(
+                "object content is not served by this request path".to_string(),
+            ));
         }
     })
 }

@@ -77,20 +77,24 @@ impl Drop for SessionInFlight {
 /// gives the place back.
 pub(super) struct RunningTest {
     sessions: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<OperatorSession>>>>,
+    transfers: Arc<dbflux_ipc::ObjectTransfers>,
     key: String,
     pub(super) session: Arc<OperatorSession>,
 }
 
 impl Drop for RunningTest {
     fn drop(&mut self) {
-        let mut sessions = lock_or_recover(&self.sessions);
-        // Its id may be another test's by now.
-        if sessions
-            .get(&self.key)
-            .is_some_and(|held| Arc::ptr_eq(held, &self.session))
         {
-            sessions.remove(&self.key);
+            let mut sessions = lock_or_recover(&self.sessions);
+            // Its id may be another test's by now.
+            if sessions
+                .get(&self.key)
+                .is_some_and(|held| Arc::ptr_eq(held, &self.session))
+            {
+                sessions.remove(&self.key);
+            }
         }
+        self.transfers.close_owner(&self.key);
     }
 }
 
@@ -132,9 +136,11 @@ impl OperatorServer {
         }
         refuse_session_over_cap(&sessions, identity)?;
         sessions.insert(key.clone(), Arc::clone(&session));
+        self.transfers.open_owner(&key);
         drop(sessions);
         Ok(RunningTest {
             sessions: Arc::clone(&self.sessions),
+            transfers: Arc::clone(&self.transfers),
             key,
             session,
         })
@@ -201,6 +207,7 @@ impl OperatorServer {
         let mut sessions = lock_or_recover(&self.sessions);
         refuse_session_over_cap(&sessions, identity)?;
         sessions.insert(session_id.clone(), session);
+        self.transfers.open_owner(&session_id);
         Ok(session_id)
     }
 
@@ -288,6 +295,7 @@ impl OperatorServer {
         session_id: &str,
     ) -> Result<(), ChannelError> {
         let session = self.remove_session(connection_id, session_id)?;
+        self.end_transfers(session_id).await;
         close_session_connection(session).await;
         Ok(())
     }
@@ -333,6 +341,7 @@ impl OperatorServer {
             .collect();
         for (session_id, session) in owned {
             lock_or_recover(&self.sessions).remove(&session_id);
+            self.end_transfers(&session_id).await;
             close_session_connection(session).await;
         }
     }
@@ -348,6 +357,12 @@ impl OperatorServer {
 
         let mut errors = Vec::new();
         let deadline = std::time::Instant::now() + timeout;
+        if tokio::time::timeout(timeout, self.end_all_transfers())
+            .await
+            .is_err()
+        {
+            errors.push("the object transfers did not end in time".to_string());
+        }
         for (session_id, session) in sessions {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(remaining, close_session_connection(session)).await {

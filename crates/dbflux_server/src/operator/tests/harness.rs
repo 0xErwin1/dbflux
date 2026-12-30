@@ -62,6 +62,7 @@ pub(super) struct FakeDatabase {
     /// Driver calls that reached the connection beyond statements and catalog
     /// calls, by the name of the call.
     pub(super) calls: Mutex<Vec<String>>,
+    pub(super) bucket: super::objects::Bucket,
     /// The read-only enforcement each raw-SQL read call carried, by the name
     /// of the call, in order.
     pub(super) enforcements: Mutex<Vec<(String, ReadOnlyEnforcement)>>,
@@ -122,6 +123,7 @@ impl FakeDatabase {
             cannot_enforce_read_only: false,
             dialect: None,
             calls: Mutex::new(Vec::new()),
+            bucket: Default::default(),
             enforcements: Mutex::new(Vec::new()),
             transported: Mutex::new(Vec::new()),
             own_logins: Mutex::new(Vec::new()),
@@ -846,6 +848,8 @@ impl dbflux_core::KeyValueApi for FakeConnection {
 /// The settings of the one profile a test serves.
 #[derive(Default)]
 pub(super) struct ProfileSetup {
+    /// The limits of the daemon's object transfers; its defaults when `None`.
+    pub(super) transfer_limits: Option<dbflux_ipc::TransferLimits>,
     pub(super) name: Option<&'static str>,
     pub(super) read_only: bool,
     pub(super) environment_rule: Option<EnvironmentRule>,
@@ -980,6 +984,11 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    /// The directory removed with the harness.
+    pub(super) fn scratch(&self) -> &std::path::Path {
+        self._scratch.path()
+    }
+
     pub(super) async fn start(database: FakeDatabase) -> Self {
         Self::start_with(database, ProfileSetup::default()).await
     }
@@ -1311,6 +1320,10 @@ impl Harness {
         if let Some(bytes) = setup.retained_budget {
             server = server.with_retained_budget(bytes);
         }
+        server = server.with_transfers(
+            scratch.path().join("object-transfers"),
+            setup.transfer_limits.unwrap_or_default(),
+        );
         let server = Arc::new(server);
         Self {
             server,

@@ -18,8 +18,8 @@ use dbflux_core::{
 };
 use dbflux_ipc::driver_protocol::{
     DriverRequestBody, DriverResponseBody, DriverRpcErrorCode, protocol_carries_cell_expressions,
-    protocol_carries_object_store, protocol_carries_request_row_limit,
-    protocol_carries_root_sections,
+    protocol_carries_object_content, protocol_carries_object_store,
+    protocol_carries_request_row_limit, protocol_carries_root_sections,
 };
 use dbflux_ipc::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use dbflux_ipc::{DRIVER_RPC_VERSION, ProtocolVersion};
@@ -45,6 +45,7 @@ pub struct IpcConnection {
     /// Whether the remote driver declares object storage on a session that
     /// carries the v1.11 object requests.
     exposes_object_store: bool,
+    pub(crate) range_reads: bool,
     /// The remote declaration, fetched on first use. A driver declares its
     /// sections once per connection, and the sidebar reads them on every
     /// rebuild, so a round trip per read would block it on the socket.
@@ -66,6 +67,24 @@ impl Default for SqlServices {
             dialect: Box::new(dbflux_core::DefaultSqlDialect),
             language: Box::new(dbflux_core::SqlLanguageService),
         }
+    }
+}
+
+/// What an answer to an object storage request says.
+#[allow(clippy::result_large_err)]
+pub(crate) fn object_store_answer(
+    answer: DriverResponseBody,
+) -> Result<ObjectStoreResponse, DbError> {
+    match answer {
+        DriverResponseBody::ObjectStore(response) => Ok(response),
+        DriverResponseBody::Error(error) => Err(match error.code {
+            DriverRpcErrorCode::UnsupportedMethod => DbError::NotSupported(error.message),
+            DriverRpcErrorCode::Timeout => DbError::Timeout,
+            _ => DbError::query_failed(error.message),
+        }),
+        _ => Err(DbError::query_failed(
+            "Unexpected response to an object storage request",
+        )),
     }
 }
 
@@ -123,6 +142,7 @@ impl IpcConnection {
             forwards_row_limit,
             exposes_root_sections,
             exposes_object_store,
+            range_reads: false,
             root_sections: OnceLock::new(),
             sql_services: SqlServices::default(),
             snapshot_authority: dbflux_core::SchemaSnapshotAuthority::Unknown,
@@ -153,26 +173,21 @@ impl IpcConnection {
         self
     }
 
+    /// Whether the session carries object content.
+    pub(crate) fn carries_object_content(&self) -> bool {
+        self.exposes_object_store && protocol_carries_object_content(self.client.selected_version())
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn object_store_call(
         &self,
         request: ObjectStoreRequest,
     ) -> Result<ObjectStoreResponse, DbError> {
-        match self.kv_call(DriverRequestBody::ObjectStore(request))? {
-            DriverResponseBody::ObjectStore(response) => Ok(response),
-            DriverResponseBody::Error(error) => Err(match error.code {
-                DriverRpcErrorCode::UnsupportedMethod => DbError::NotSupported(error.message),
-                DriverRpcErrorCode::Timeout => DbError::Timeout,
-                _ => DbError::query_failed(error.message),
-            }),
-            _ => Err(DbError::query_failed(
-                "Unexpected response to an object storage request",
-            )),
-        }
+        object_store_answer(self.kv_call(DriverRequestBody::ObjectStore(request))?)
     }
 
     #[allow(clippy::result_large_err)]
-    fn kv_call(&self, body: DriverRequestBody) -> Result<DriverResponseBody, DbError> {
+    pub(crate) fn kv_call(&self, body: DriverRequestBody) -> Result<DriverResponseBody, DbError> {
         self.client
             .kv_call(self.session_id, body)
             .map_err(DbError::from)
@@ -1682,6 +1697,7 @@ mod tests {
             .expect("a v1.11 object store driver exposes it");
         let path = std::path::Path::new("/tmp/not-sent");
 
+        assert!(!store.supports_content_writes());
         for refused in [
             store.download_object("b", "k", path).map(drop),
             store.upload_object("b", "k", path, None),

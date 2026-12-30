@@ -487,6 +487,72 @@ pub(crate) struct S3Connection {
     config: S3ProfileConfig,
 }
 
+impl S3Connection {
+    fn get_object_body(
+        &self,
+        bucket: &str,
+        key: &str,
+        dest: &std::path::Path,
+        limit: Option<u64>,
+    ) -> Result<u64, DbError> {
+        let runtime = runtime();
+        let output = runtime
+            .block_on(self.client.get_object().bucket(bucket).key(key).send())
+            .map_err(|error| {
+                classify_query_error(S3_ERROR_FORMATTER.format_service_error(
+                    &error,
+                    &self.config,
+                    ErrorTarget::Object { bucket, key },
+                ))
+            })?;
+        stream_to_file(runtime, output.body, dest, limit)
+    }
+}
+
+fn stream_to_file(
+    runtime: &tokio::runtime::Runtime,
+    mut body: ByteStream,
+    dest: &std::path::Path,
+    limit: Option<u64>,
+) -> Result<u64, DbError> {
+    let mut file = std::fs::File::create(dest).map_err(|error| {
+        DbError::query_failed(format!("Failed to create {}: {error}", dest.display()))
+    })?;
+
+    let mut written: u64 = 0;
+
+    loop {
+        let chunk = runtime.block_on(body.try_next()).map_err(|error| {
+            DbError::query_failed(format!("Failed to read S3 object body: {error}"))
+        })?;
+
+        let Some(chunk) = chunk else { break };
+
+        if let Some(limit) = limit
+            && chunk.len() as u64 > limit.saturating_sub(written)
+        {
+            drop(file);
+            if let Err(error) = std::fs::remove_file(dest)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Failed to remove the oversized copy {}: {error}",
+                    dest.display()
+                );
+            }
+            return Err(dbflux_core::object_changed_while_read());
+        }
+
+        std::io::Write::write_all(&mut file, &chunk).map_err(|error| {
+            DbError::query_failed(format!("Failed to write {}: {error}", dest.display()))
+        })?;
+
+        written += chunk.len() as u64;
+    }
+
+    Ok(written)
+}
+
 impl Connection for S3Connection {
     fn metadata(&self) -> &DriverMetadata {
         &S3_METADATA
@@ -733,6 +799,19 @@ where
     error
         .raw_response()
         .is_some_and(|response| response.status().as_u16() == 416)
+}
+
+/// Whether a conditional ranged `GetObject` failed because the object is no
+/// longer the version asked for: another `ETag`, or too short for the range.
+fn is_changed_version<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    error.code() == Some("PreconditionFailed")
+        || error
+            .raw_response()
+            .is_some_and(|response| response.status().as_u16() == 412)
+        || is_range_not_satisfiable(error)
 }
 
 /// Encryption to report when `GetBucketEncryption` fails: a bucket without a
@@ -1006,46 +1085,76 @@ impl ObjectStoreConnection for S3Connection {
         true
     }
 
+    /// `GetObject` conditional on the `ETag`: S3 refuses the range of any
+    /// other version, without a second request.
+    fn get_object_range_of_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+        version: &ObjectMetadata,
+    ) -> Result<Vec<u8>, DbError> {
+        let Some(etag) = version.etag.as_deref() else {
+            let bytes = self.get_object_range(bucket, key, range)?;
+            let now = self.head_object(bucket, key)?;
+            if now.size_bytes != version.size_bytes || now.last_modified != version.last_modified {
+                return Err(dbflux_core::object_changed_while_read());
+            }
+            return Ok(bytes);
+        };
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+
+        let runtime = runtime();
+        let request = self
+            .client
+            .get_object()
+            .bucket(bucket)
+            .key(key)
+            .if_match(etag)
+            .range(format!("bytes={}-{}", range.start, range.end - 1));
+
+        let output = match runtime.block_on(request.send()) {
+            Ok(output) => output,
+            Err(error) if is_changed_version(&error) => {
+                return Err(dbflux_core::object_changed_while_read());
+            }
+            Err(error) => {
+                return Err(classify_query_error(
+                    S3_ERROR_FORMATTER.format_service_error(
+                        &error,
+                        &self.config,
+                        ErrorTarget::Object { bucket, key },
+                    ),
+                ));
+            }
+        };
+
+        let aggregated = runtime.block_on(output.body.collect()).map_err(|error| {
+            DbError::query_failed(format!("Failed to read S3 object body: {error}"))
+        })?;
+
+        Ok(aggregated.into_bytes().to_vec())
+    }
+
     fn download_object(
         &self,
         bucket: &str,
         key: &str,
         dest: &std::path::Path,
     ) -> Result<u64, DbError> {
-        let runtime = runtime();
+        self.get_object_body(bucket, key, dest, None)
+    }
 
-        let output = runtime
-            .block_on(self.client.get_object().bucket(bucket).key(key).send())
-            .map_err(|error| {
-                classify_query_error(S3_ERROR_FORMATTER.format_service_error(
-                    &error,
-                    &self.config,
-                    ErrorTarget::Object { bucket, key },
-                ))
-            })?;
-
-        let mut file = std::fs::File::create(dest).map_err(|error| {
-            DbError::query_failed(format!("Failed to create {}: {error}", dest.display()))
-        })?;
-
-        let mut body = output.body;
-        let mut written: u64 = 0;
-
-        loop {
-            let chunk = runtime.block_on(body.try_next()).map_err(|error| {
-                DbError::query_failed(format!("Failed to read S3 object body: {error}"))
-            })?;
-
-            let Some(chunk) = chunk else { break };
-
-            std::io::Write::write_all(&mut file, &chunk).map_err(|error| {
-                DbError::query_failed(format!("Failed to write {}: {error}", dest.display()))
-            })?;
-
-            written += chunk.len() as u64;
-        }
-
-        Ok(written)
+    fn download_object_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        dest: &std::path::Path,
+        limit: u64,
+    ) -> Result<u64, DbError> {
+        self.get_object_body(bucket, key, dest, Some(limit))
     }
 
     fn put_object(
@@ -2126,6 +2235,83 @@ mod tests {
             public_access_from_configuration(&some_on),
             PublicAccessStatus::Partial
         );
+    }
+
+    #[test]
+    fn a_bounded_s3_download_stops_at_the_limit_and_removes_what_it_wrote() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dest = directory.path().join("out");
+        let body = ByteStream::from(vec![7u8; 64 * 1024]);
+
+        let failure =
+            stream_to_file(runtime(), body, &dest, Some(4)).expect_err("larger than the limit");
+
+        assert!(failure.to_string().contains("changed"), "{failure}");
+        assert!(!dest.exists(), "the partial copy stayed");
+
+        let fits = ByteStream::from(vec![7u8; 4]);
+        assert_eq!(
+            stream_to_file(runtime(), fits, &dest, Some(4)).expect("fits"),
+            4
+        );
+        assert_eq!(std::fs::read(&dest).expect("copy").len(), 4);
+    }
+
+    /// A stream of `bytes` bytes of 7, from a source the caller keeps alive,
+    /// read in chunks of `chunk` bytes at most.
+    fn chunked_body(
+        runtime: &tokio::runtime::Runtime,
+        source: &std::path::Path,
+        bytes: usize,
+        chunk: usize,
+    ) -> ByteStream {
+        std::fs::write(source, vec![7u8; bytes]).expect("write source");
+        runtime
+            .block_on(
+                ByteStream::read_from()
+                    .path(source)
+                    .buffer_size(chunk)
+                    .build(),
+            )
+            .expect("stream the source")
+    }
+
+    #[test]
+    fn a_chunked_s3_download_checks_the_whole_limit() {
+        let runtime = runtime();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dest = directory.path().join("out");
+
+        // The ByteStream really yields separate chunks.
+        let probe = chunked_body(runtime, &directory.path().join("probe"), 6, 3);
+        let mut reader = probe.into_async_read();
+        let mut chunks = Vec::new();
+        loop {
+            let mut buf = [0u8; 16];
+            let read = runtime
+                .block_on(tokio::io::AsyncReadExt::read(&mut reader, &mut buf))
+                .expect("read a chunk");
+            if read == 0 {
+                break;
+            }
+            chunks.push(read);
+        }
+        assert_eq!(chunks, [3, 3], "the body yields two chunks of three");
+
+        // Chunks of 3 and 3 bytes under a limit of 5 are refused as a whole.
+        let too_big = chunked_body(runtime, &directory.path().join("too_big"), 6, 3);
+        let failure = stream_to_file(runtime, too_big, &dest, Some(5))
+            .expect_err("the two chunks total 6 bytes");
+        assert!(failure.to_string().contains("changed"), "{failure}");
+        assert!(!dest.exists(), "the refused copy stayed");
+
+        // Chunks of 3 and 2 bytes under the same limit fit.
+        let fits = chunked_body(runtime, &directory.path().join("fits"), 5, 3);
+        assert_eq!(
+            stream_to_file(runtime, fits, &dest, Some(5)).expect("fits"),
+            5
+        );
+        assert_eq!(std::fs::read(&dest).expect("copy"), vec![7u8; 5]);
     }
 
     #[test]

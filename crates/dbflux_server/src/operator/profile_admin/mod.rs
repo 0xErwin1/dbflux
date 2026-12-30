@@ -173,10 +173,13 @@ impl OperatorServer {
                 .filter(|(_, session)| session.profile_id == profile_id)
                 .map(|(id, _)| id.clone())
                 .collect();
-            ids.iter().filter_map(|id| registry.remove(id)).collect()
+            ids.into_iter()
+                .filter_map(|id| registry.remove(&id).map(|session| (id, session)))
+                .collect()
         };
         let mut count = u32::try_from(sessions.len()).unwrap_or(u32::MAX);
-        for session in sessions {
+        for (session_id, session) in sessions {
+            self.end_transfers(&session_id).await;
             close_session_connection(session).await;
         }
         if let Some(agents) = &self.agent_sessions {

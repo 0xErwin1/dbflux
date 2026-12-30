@@ -1,7 +1,10 @@
-//! `ObjectStoreConnection` over the driver protocol (v1.11).
+//! `ObjectStoreConnection` over the driver protocol (v1.11, content v1.12).
 //!
-//! The calls that take a local path or move an object's content have no
-//! request, so they fail here and nothing is sent.
+//! No local path is sent: a download is written and an upload read here, and
+//! only the content crosses, in chunks. A v1.11 session has no content
+//! requests, so those calls fail there and nothing is sent.
+
+mod content;
 
 use std::path::Path;
 use std::time::Duration;
@@ -17,14 +20,6 @@ use crate::connection::IpcConnection;
 
 fn unexpected() -> DbError {
     DbError::query_failed("Unexpected response to an object storage request")
-}
-
-fn content_not_carried() -> DbError {
-    DbError::NotSupported(
-        "Reading, writing, uploading and downloading object content is not supported over this \
-         connection yet"
-            .to_string(),
-    )
 }
 
 impl IpcConnection {
@@ -74,15 +69,37 @@ impl ObjectStoreConnection for IpcConnection {
         }
     }
 
-    fn get_object(&self, _bucket: &str, _key: &str) -> Result<Vec<u8>, DbError> {
-        Err(content_not_carried())
+    fn supports_content_writes(&self) -> bool {
+        self.carries_object_content()
     }
 
-    fn download_object(&self, _bucket: &str, _key: &str, _dest: &Path) -> Result<u64, DbError> {
-        Err(content_not_carried())
+    fn supports_range_reads(&self) -> bool {
+        self.range_reads
     }
 
-    /// Only an empty object, what creating a folder writes, has a request.
+    fn get_object(&self, bucket: &str, key: &str) -> Result<Vec<u8>, DbError> {
+        self.read_object(bucket, key, None)
+    }
+
+    fn get_object_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, DbError> {
+        self.require_content()?;
+        if range.start >= range.end {
+            return Ok(Vec::new());
+        }
+        self.read_object(bucket, key, Some((range.start, range.end)))
+    }
+
+    fn download_object(&self, bucket: &str, key: &str, dest: &Path) -> Result<u64, DbError> {
+        self.download(bucket, key, dest)
+    }
+
+    /// An empty object, what creating a folder writes, has a request of its
+    /// own, which a v1.11 peer serves too.
     fn put_object(
         &self,
         bucket: &str,
@@ -91,7 +108,15 @@ impl ObjectStoreConnection for IpcConnection {
         content_type: Option<&str>,
     ) -> Result<(), DbError> {
         if !bytes.is_empty() {
-            return Err(content_not_carried());
+            let size = bytes.len() as u64;
+            return self.write_object(
+                bucket,
+                key,
+                content_type,
+                size,
+                &mut bytes.as_slice(),
+                "the content",
+            );
         }
         self.object_done(Request::CreateEmpty {
             bucket: bucket.to_string(),
@@ -102,12 +127,12 @@ impl ObjectStoreConnection for IpcConnection {
 
     fn upload_object(
         &self,
-        _bucket: &str,
-        _key: &str,
-        _source_path: &Path,
-        _content_type: Option<&str>,
+        bucket: &str,
+        key: &str,
+        source_path: &Path,
+        content_type: Option<&str>,
     ) -> Result<(), DbError> {
-        Err(content_not_carried())
+        self.upload(bucket, key, source_path, content_type)
     }
 
     fn delete_object(&self, bucket: &str, key: &str) -> Result<(), DbError> {
@@ -150,7 +175,7 @@ impl ObjectStoreConnection for IpcConnection {
             expiry_secs: expiry.as_secs(),
         };
         match self.object_store_call(request)? {
-            Response::Presigned { url } => Ok(url),
+            Response::Presigned { url } => Ok(url.0),
             _ => Err(unexpected()),
         }
     }
@@ -216,3 +241,6 @@ impl ObjectStoreConnection for IpcConnection {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

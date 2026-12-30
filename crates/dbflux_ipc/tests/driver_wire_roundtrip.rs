@@ -1372,7 +1372,7 @@ fn every_object_store_response_round_trips() {
             outcome: DeletePrefixOutcome { deleted_count: 3 },
         },
         ObjectStoreResponse::Presigned {
-            url: "https://store.invalid/a".to_string(),
+            url: dbflux_ipc::SignedUrl("https://store.invalid/a".to_string()),
         },
         ObjectStoreResponse::BucketCreated {
             outcome: BucketCreateOutcome {
@@ -2084,4 +2084,74 @@ fn self_describing_row_write_frames_without_type_vectors_still_decode() {
     }))
     .expect("patch frame without change_types");
     assert!(matches!(patch, DriverRequestBody::UpdateRow { .. }));
+}
+
+/// Content travels as bytes on the driver socket and as base64 on the JSON
+/// operator channel, and no log of a message shows it.
+#[test]
+fn every_object_content_request_round_trips_on_both_channels() {
+    let data = dbflux_ipc::Content(b"topsecret".to_vec());
+    let id = uuid::Uuid::from_u128(3);
+    let requests = [
+        ObjectStoreRequest::ReadBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            range: Some((1, 2)),
+        },
+        ObjectStoreRequest::ReadChunk {
+            transfer_id: id,
+            offset: 4,
+        },
+        ObjectStoreRequest::WriteBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            content_type: None,
+            size: 9,
+        },
+        ObjectStoreRequest::WriteChunk {
+            transfer_id: id,
+            offset: 0,
+            data: data.clone(),
+        },
+        ObjectStoreRequest::WriteCommit { transfer_id: id },
+        ObjectStoreRequest::EndTransfer { transfer_id: id },
+        ObjectStoreRequest::RangeReads,
+    ];
+    for request in requests {
+        let shown = format!("{request:?}");
+        let bytes = postcard::to_allocvec(&request).expect("encode");
+        let decoded: ObjectStoreRequest = postcard::from_bytes(&bytes).expect("decode");
+        let text = serde_json::to_string(&request).expect("encode as text");
+        let parsed: ObjectStoreRequest = serde_json::from_str(&text).expect("decode the text");
+
+        assert_eq!(format!("{decoded:?}"), shown);
+        assert_eq!(format!("{parsed:?}"), shown);
+        // `Debug` shows only how much content there is.
+        for received in [&decoded, &parsed] {
+            if let ObjectStoreRequest::WriteChunk { data: received, .. } = received {
+                assert_eq!(received.0, data.0);
+            }
+        }
+        assert!(!shown.contains("116, 111"), "{shown}");
+        assert!(!text.contains("topsecret"), "{text}");
+    }
+
+    let chunk = vec![200u8; dbflux_ipc::CONTENT_CHUNK_BYTES as usize];
+    let response = ObjectStoreResponse::ReadData {
+        data: dbflux_ipc::Content(chunk.clone()),
+    };
+    let binary = postcard::to_allocvec(&response).expect("encode");
+    let text = serde_json::to_string(&response).expect("encode as text");
+
+    for received in [
+        postcard::from_bytes::<ObjectStoreResponse>(&binary).expect("decode"),
+        serde_json::from_str(&text).expect("decode the text"),
+    ] {
+        let ObjectStoreResponse::ReadData { data } = received else {
+            panic!("read data");
+        };
+        assert_eq!(data.0, chunk);
+    }
+    assert!(binary.len() < chunk.len() + 16, "{}", binary.len());
+    assert!(text.len() < chunk.len() * 3 / 2, "{}", text.len());
 }

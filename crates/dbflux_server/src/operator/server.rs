@@ -72,6 +72,9 @@ pub struct OperatorServer {
     pub(super) retained_budget: Arc<RetainedBudget>,
     /// How long a confirmation challenge stays good after it is issued.
     pub(super) confirmation_ttl: Duration,
+    /// The object content being read or written for every session, with its
+    /// temporary files.
+    pub(super) transfers: Arc<dbflux_ipc::ObjectTransfers>,
     /// When the daemon started, in milliseconds since the Unix epoch.
     pub(super) started_at_epoch_ms: i64,
     /// The connections that want push events and the task that reads them.
@@ -100,8 +103,13 @@ impl OperatorServer {
         let max_connections = limits.max_connections_per_uid();
         let budget = ConnectionBudget::new(max_connections);
         let server_id = super::server_identity::load(state.profile_store_path.as_deref());
+        let transfers = dbflux_ipc::ObjectTransfers::new(
+            transfer_directory(state.profile_store_path.as_deref()),
+            dbflux_ipc::TransferLimits::default(),
+        );
         Self {
             state,
+            transfers,
             directories: DaemonDirectories::default(),
             store,
             limits,
@@ -126,6 +134,16 @@ impl OperatorServer {
             sso_logins: Arc::new(SsoLogins::default()),
             sso_login_lifetime: SSO_LOGIN_LIFETIME,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_transfers(
+        mut self,
+        directory: std::path::PathBuf,
+        limits: dbflux_ipc::TransferLimits,
+    ) -> Self {
+        self.transfers = dbflux_ipc::ObjectTransfers::new(directory, limits);
+        self
     }
 
     /// The same server, refusing copies that name a file in `directories`.
@@ -204,6 +222,7 @@ impl OperatorServer {
             cursor_ttl: self.cursor_ttl,
             retained_budget: Arc::clone(&self.retained_budget),
             confirmation_ttl: self.confirmation_ttl,
+            transfers: Arc::clone(&self.transfers),
             started_at_epoch_ms: self.started_at_epoch_ms,
             events: Arc::clone(&self.events),
             removal_challenges: Arc::clone(&self.removal_challenges),
@@ -357,6 +376,14 @@ impl OperatorServer {
         statements.stop_all().await;
         self.close_owned_sessions(connection_id).await;
     }
+}
+
+/// Where object content waits, in the daemon's own data directory.
+fn transfer_directory(profile_store: Option<&std::path::Path>) -> std::path::PathBuf {
+    profile_store.and_then(std::path::Path::parent).map_or_else(
+        || std::env::temp_dir().join(format!("dbflux-transfers-{}", uuid::Uuid::new_v4())),
+        |directory| directory.join("object-transfers"),
+    )
 }
 
 /// The wall clock as milliseconds since the Unix epoch; zero for a clock set

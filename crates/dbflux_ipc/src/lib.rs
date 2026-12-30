@@ -46,8 +46,9 @@ pub use driver_protocol::{
     DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope, DriverRpcError,
     DriverRpcErrorCode, QueryRequestDto, QueryResultChunk, QueryResultDto, QueryResultSetsDto,
     QueryResultShapeDto, ResultSetDto, protocol_carries_cell_expressions,
-    protocol_carries_object_store, protocol_carries_request_row_limit,
-    protocol_carries_result_sets, protocol_carries_root_sections,
+    protocol_carries_object_content, protocol_carries_object_store,
+    protocol_carries_request_row_limit, protocol_carries_result_sets,
+    protocol_carries_root_sections,
 };
 pub use envelope::{
     APP_CONTROL_MCP_EXECUTION_MINOR, APP_CONTROL_TELEMETRY_MINOR, APP_CONTROL_VERSION,
@@ -56,14 +57,21 @@ pub use envelope::{
     AUTH_PROVIDER_RPC_VERSION, DRIVER_RPC_API_CONTRACT, DRIVER_RPC_SUPPORTED_VERSIONS,
     DRIVER_RPC_V1_0, DRIVER_RPC_V1_1, DRIVER_RPC_V1_2, DRIVER_RPC_V1_3, DRIVER_RPC_V1_4,
     DRIVER_RPC_V1_5, DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_8, DRIVER_RPC_V1_9,
-    DRIVER_RPC_V1_10, DRIVER_RPC_V1_11, DRIVER_RPC_VERSION, ProtocolVersion, RpcApiContract,
-    RpcApiFamily, SECRET_PROVIDER_RPC_API_CONTRACT, SECRET_PROVIDER_RPC_SUPPORTED_VERSIONS,
-    SECRET_PROVIDER_RPC_V1_0, SECRET_PROVIDER_RPC_VERSION, auth_provider_rpc_supported_versions,
-    driver_rpc_supported_versions, negotiate_highest_mutual_version,
-    secret_provider_rpc_supported_versions,
+    DRIVER_RPC_V1_10, DRIVER_RPC_V1_11, DRIVER_RPC_V1_12, DRIVER_RPC_VERSION, ProtocolVersion,
+    RpcApiContract, RpcApiFamily, SECRET_PROVIDER_RPC_API_CONTRACT,
+    SECRET_PROVIDER_RPC_SUPPORTED_VERSIONS, SECRET_PROVIDER_RPC_V1_0, SECRET_PROVIDER_RPC_VERSION,
+    auth_provider_rpc_supported_versions, driver_rpc_supported_versions,
+    negotiate_highest_mutual_version, secret_provider_rpc_supported_versions,
 };
 pub use framing::{recv_msg, send_msg};
-pub use object_store::{ObjectStoreRequest, ObjectStoreResponse, call_object_store};
+pub use object_store::transfer::{
+    Handled, ObjectTransfers, Reservation, TransferDirection, TransferEnd, TransferFailure,
+    TransferLimits, TransferRecorder,
+};
+pub use object_store::{
+    CONTENT_CHUNK_BYTES, Content, ObjectStoreRequest, ObjectStoreResponse, SignedUrl,
+    call_object_store,
+};
 pub use peer_owner::{ServerOwner, connect_verified, verify_server_owner};
 pub use protocol::{
     AppControlRequest, AppControlResponse, IpcMessage, IpcResponse, McpCancelOutcome,

@@ -1092,6 +1092,14 @@ pub struct BucketCreateOutcome {
     pub warnings: Vec<String>,
 }
 
+/// The failure of a read whose object was replaced while it was being read.
+pub fn object_changed_while_read() -> DbError {
+    DbError::query_failed(
+        "The object changed while it was being read, so the read stopped before the end. Read \
+         it again.",
+    )
+}
+
 /// Object-storage capability exposed by drivers in
 /// `DatabaseCategory::ObjectStorage` (e.g. AWS S3, Cloudflare R2, MinIO).
 ///
@@ -1155,6 +1163,39 @@ pub trait ObjectStoreConnection: Send + Sync {
         Ok(body.get(start..end).map(<[u8]>::to_vec).unwrap_or_default())
     }
 
+    /// [`Self::get_object_range`] of the one version of the object that
+    /// `version` describes, for a read made of several ranges: it fails when
+    /// the object is no longer that version, so two are never mixed.
+    ///
+    /// The default reads the range and then asks for the metadata again. A
+    /// store with conditional reads overrides it.
+    fn get_object_range_of_version(
+        &self,
+        bucket: &str,
+        key: &str,
+        range: std::ops::Range<u64>,
+        version: &ObjectMetadata,
+    ) -> Result<Vec<u8>, DbError> {
+        let bytes = self.get_object_range(bucket, key, range)?;
+        let now = self.head_object(bucket, key)?;
+
+        if now.etag != version.etag
+            || now.size_bytes != version.size_bytes
+            || now.last_modified != version.last_modified
+        {
+            return Err(object_changed_while_read());
+        }
+
+        Ok(bytes)
+    }
+
+    /// Whether this store can write an object's content. A store reached
+    /// through a peer that carries no content answers false, so a write is
+    /// refused before any of it is collected.
+    fn supports_content_writes(&self) -> bool {
+        true
+    }
+
     /// Whether `get_object_range` fetches only the requested bytes.
     ///
     /// A store that returns false serves `get_object_range` by downloading
@@ -1176,6 +1217,64 @@ pub trait ObjectStoreConnection: Send + Sync {
         key: &str,
         dest: &std::path::Path,
     ) -> Result<u64, DbError>;
+
+    /// Stream an object's body to `dest`, refusing more than `limit` bytes.
+    /// The default keeps existing implementations working and enforces the
+    /// limit after `download_object`; a streaming driver stops before writing
+    /// past it and removes what it wrote.
+    fn download_object_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        dest: &std::path::Path,
+        limit: u64,
+    ) -> Result<u64, DbError> {
+        let written = self.download_object(bucket, key, dest)?;
+        if written > limit {
+            if let Err(error) = std::fs::remove_file(dest)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "Failed to remove the oversized copy {}: {error}",
+                    dest.display()
+                );
+            }
+            return Err(object_changed_while_read());
+        }
+        Ok(written)
+    }
+
+    /// Hex SHA-256 digest of a local file this store wrote, used to identify
+    /// the content of a copied object that reports no version.
+    fn digest_downloaded_file(&self, path: &std::path::Path) -> Result<String, DbError> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read as _;
+
+        let mut file = std::fs::File::open(path).map_err(|error| {
+            DbError::query_failed(format!(
+                "Failed to read the copied object {}: {error}",
+                path.display()
+            ))
+        })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).map_err(|error| {
+                DbError::query_failed(format!(
+                    "Failed to read the copied object {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if read == 0 {
+                break;
+            }
+            let Some(bytes) = buffer.get(..read) else {
+                break;
+            };
+            hasher.update(bytes);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
 
     /// Overwrite (or create) an object with the given bytes, e.g. from the
     /// inline text editor's save-back action.
