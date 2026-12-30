@@ -2257,6 +2257,63 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("copy").len(), 4);
     }
 
+    /// A stream of `bytes` bytes of 7, from a source the caller keeps alive,
+    /// read in chunks of `chunk` bytes at most.
+    fn chunked_body(
+        runtime: &tokio::runtime::Runtime,
+        source: &std::path::Path,
+        bytes: usize,
+        chunk: usize,
+    ) -> ByteStream {
+        std::fs::write(source, vec![7u8; bytes]).expect("write source");
+        runtime
+            .block_on(
+                ByteStream::read_from()
+                    .path(source)
+                    .buffer_size(chunk)
+                    .build(),
+            )
+            .expect("stream the source")
+    }
+
+    #[test]
+    fn a_chunked_s3_download_checks_the_whole_limit() {
+        let runtime = runtime();
+        let directory = tempfile::tempdir().expect("temp dir");
+        let dest = directory.path().join("out");
+
+        // The ByteStream really yields separate chunks.
+        let probe = chunked_body(runtime, &directory.path().join("probe"), 6, 3);
+        let mut reader = probe.into_async_read();
+        let mut chunks = Vec::new();
+        loop {
+            let mut buf = [0u8; 16];
+            let read = runtime
+                .block_on(tokio::io::AsyncReadExt::read(&mut reader, &mut buf))
+                .expect("read a chunk");
+            if read == 0 {
+                break;
+            }
+            chunks.push(read);
+        }
+        assert_eq!(chunks, [3, 3], "the body yields two chunks of three");
+
+        // Chunks of 3 and 3 bytes under a limit of 5 are refused as a whole.
+        let too_big = chunked_body(runtime, &directory.path().join("too_big"), 6, 3);
+        let failure = stream_to_file(runtime, too_big, &dest, Some(5))
+            .expect_err("the two chunks total 6 bytes");
+        assert!(failure.to_string().contains("changed"), "{failure}");
+        assert!(!dest.exists(), "the refused copy stayed");
+
+        // Chunks of 3 and 2 bytes under the same limit fit.
+        let fits = chunked_body(runtime, &directory.path().join("fits"), 5, 3);
+        assert_eq!(
+            stream_to_file(runtime, fits, &dest, Some(5)).expect("fits"),
+            5
+        );
+        assert_eq!(std::fs::read(&dest).expect("copy"), vec![7u8; 5]);
+    }
+
     #[test]
     fn s3_reports_range_reads() {
         let client = Client::from_conf(
