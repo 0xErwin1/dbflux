@@ -40,16 +40,16 @@
     {
       "file": "06-isl-light-first-sync.html",
       "title": "First sync preview",
-      "tradeoff": "Conflicts are renamed automatically, not chosen one by one.",
+      "tradeoff": "Upload and Download can be unticked by kind; the conflict table lists only what needs a look.",
       "width": 932,
-      "height": 1514
+      "height": 1782
     },
     {
       "file": "07-isl-light-sync-on.html",
       "title": "Settings › Sync, on",
-      "tradeoff": "On.",
+      "tradeoff": "Two boxes per kind for this device; the window grows by six rows.",
       "width": 1320,
-      "height": 1110
+      "height": 1404
     },
     {
       "file": "08-isl-light-section-states.html",
@@ -99,6 +99,20 @@
       "tradeoff": "Turning off asks first; turning on asks only when the devices differ.",
       "width": 1348,
       "height": 993
+    },
+    {
+      "file": "16-isl-light-arrived-missing.html",
+      "title": "A connection that lacks something here",
+      "tradeoff": "The sidebar says what is missing before opening; offline only the password changes.",
+      "width": 1940,
+      "height": 3419
+    },
+    {
+      "file": "17-isl-light-arrived-off.html",
+      "title": "What arrived off, and settings that changed",
+      "tradeoff": "Hooks, services and MCP clients are turned on with their own existing checkbox.",
+      "width": 2008,
+      "height": 1920
     }
   ]
 }
