@@ -99,3 +99,91 @@ fn a_saved_record_gives_its_choice_and_never_the_default_instead() {
         );
     }
 }
+
+#[test]
+fn a_record_of_its_own_is_asked_in_the_same_place_as_the_shared_one() {
+    let mut choices = Choices::default();
+    let on = KindPreference {
+        on: true,
+        generation: 0,
+    };
+    let off = KindPreference {
+        on: false,
+        generation: 0,
+    };
+    assert_eq!(choices.of(SyncCollection::SavedSqlQuery), on);
+    assert_eq!(choices.of(SyncCollection::Snippet), on);
+    assert_eq!(choices.of_kind("dream"), off, "a missing record means off");
+
+    choices.set_own(
+        "dream",
+        KindPreference {
+            on: true,
+            generation: 2,
+        },
+    );
+    assert_eq!(
+        choices.of_kind("dream"),
+        KindPreference {
+            on: true,
+            generation: 2
+        }
+    );
+    choices.set_kind(
+        SyncCollection::Snippet.name(),
+        KindPreference {
+            on: false,
+            generation: 1,
+        },
+    );
+    assert_eq!(
+        choices.of_kind(SyncCollection::Snippet.name()),
+        KindPreference {
+            on: false,
+            generation: 1
+        }
+    );
+    assert_eq!(record_id_for_kind("dream"), "sync:dream");
+    assert_eq!(kind_of_record_id("sync:dream"), Some("dream"));
+    assert_eq!(kind_of_record_id(PREFERENCES_ID), None);
+    assert_eq!(
+        record_id_for_kind(SyncCollection::Snippet.name()),
+        PREFERENCES_ID
+    );
+}
+
+#[test]
+fn a_kind_of_its_own_follows_the_same_counter_rule_and_deletes_like_the_rest() {
+    let kinds = ["dream"];
+    let here = |on, generation| {
+        let mut choices = Choices::default();
+        choices.set_own("dream", KindPreference { on, generation });
+        choices
+    };
+
+    let steps = |choices: &Choices, state: Option<(i64, bool)>| {
+        kind_steps_of(choices, &kinds, |_| state)
+            .into_iter()
+            .map(|(_, step)| step)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        steps(&here(true, 2), None),
+        [KindStep::FirstSync { generation: 2 }]
+    );
+    assert_eq!(steps(&here(false, 2), None), []);
+    assert_eq!(steps(&here(false, 2), Some((2, true))), [KindStep::TurnOff]);
+    assert_eq!(steps(&here(true, 2), Some((1, true))), [KindStep::TurnOff]);
+    assert_eq!(steps(&here(true, 2), Some((3, true))), []);
+    assert_eq!(
+        steps(&here(true, 2), Some((2, false))),
+        [KindStep::FirstSync { generation: 2 }]
+    );
+
+    let deleting = here(false, 2);
+    assert!(deleting_kind(&deleting, "dream", 1));
+    assert!(!deleting_kind(&deleting, "dream", 2));
+    let on = here(true, 2);
+    assert!(!deleting_kind(&on, "dream", 1));
+}

@@ -376,3 +376,120 @@ fn an_edit_of_a_kind_turned_off_since_the_first_lookup_is_not_applied() {
     assert_eq!(phone.enabled(), [(QUERY, true)]);
     assert_eq!(phone.texts(), ["as synced"]);
 }
+
+fn with_dream(peer: &mut Peer, world: &World) {
+    peer.engine = Engine::of(peer.machine.host(world), world.space_of(), peer.device.name)
+        .expect("engine")
+        .with_choice_kind("dream");
+}
+
+#[test]
+fn an_own_choice_record_of_a_test_kind_is_asked_followed_and_rotated() {
+    let (world, mut laptop) = one();
+    with_dream(&mut laptop, &world);
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    let body = bytes(&Body::KindChoice {
+        kind: "dream".into(),
+        choice: KindPreference {
+            on: true,
+            generation: 3,
+        },
+    });
+    write(
+        &world,
+        &laptop,
+        &[(PREFERENCES, "sync:dream", FORMAT, Some(body.clone()))],
+    );
+
+    let round = laptop.sync(&world);
+
+    assert!(!round.left && !round.choice_unreadable && !round.choice_withheld);
+    let saved = laptop
+        .device
+        .tracking
+        .preference("sync:dream")
+        .expect("read")
+        .expect("saved");
+    assert_eq!(saved.version, 1);
+    assert_eq!(saved.body.as_bytes(), body.as_slice());
+    assert_eq!(
+        saved.digest,
+        Body::decode_record(PREFERENCES, "sync:dream", FORMAT, &body)
+            .expect("decode")
+            .digest()
+            .expect("digest")
+    );
+
+    // A rotation raises the saved version and follows nothing.
+    write(
+        &world,
+        &laptop,
+        &[(PREFERENCES, "sync:dream", FORMAT, Some(body))],
+    );
+    laptop.sync(&world);
+    let saved = laptop
+        .device
+        .tracking
+        .preference("sync:dream")
+        .expect("read")
+        .expect("saved");
+    assert_eq!(saved.version, 2);
+    assert_eq!(
+        laptop
+            .device
+            .tracking
+            .preferences()
+            .expect("shared")
+            .map(|s| s.version),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_kind_of_its_own_starts_off_and_turning_it_on_writes_its_own_record() {
+    let (world, mut laptop) = one();
+    with_dream(&mut laptop, &world);
+    write_choice(&world, &laptop, choice((true, 0), (true, 0)));
+    let mut replica = laptop.machine.replica(&world);
+    let mut session = laptop.machine.session(&world);
+
+    let round = laptop
+        .engine
+        .set_kind_named(
+            &mut replica,
+            &mut session,
+            &laptop.device.tracking,
+            "dream",
+            Choice::On,
+        )
+        .expect("on");
+
+    assert!(!round.left, "{round:?}");
+    let body = feed_body(&world, &laptop, PREFERENCES, "sync:dream").expect("own record");
+    assert_eq!(
+        Body::decode_record(PREFERENCES, "sync:dream", FORMAT, &body),
+        Ok(Body::KindChoice {
+            kind: "dream".into(),
+            choice: KindPreference {
+                on: true,
+                generation: 1,
+            },
+        })
+    );
+    let saved = laptop
+        .device
+        .tracking
+        .preference("sync:dream")
+        .expect("read")
+        .expect("saved");
+    assert_eq!(saved.version, 1);
+    assert_eq!(
+        laptop
+            .device
+            .tracking
+            .preferences()
+            .expect("shared")
+            .map(|s| s.version),
+        Some(1)
+    );
+}

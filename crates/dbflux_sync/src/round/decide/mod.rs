@@ -14,7 +14,7 @@ use dbflux_sync_protocol::SpaceId;
 
 use super::{Engine, Held, Round, RoundError, delete::left_to_delete};
 use crate::body::NotUnderstood;
-use crate::choice::{Preferences, being_deleted};
+use crate::choice::{being_deleted, known_kinds, saved_choices};
 use crate::plan::{FirstSyncCounts, Notice};
 
 mod accept;
@@ -247,6 +247,27 @@ impl Engine {
         }
     }
 
+    /// Turns the choice of a kind that exists only in a test.
+    #[cfg(test)]
+    pub(crate) fn set_kind_named<S: CopyStore>(
+        &mut self,
+        replica: &mut Replica<S>,
+        session: &mut Session,
+        tracking: &ChangeTracking,
+        kind: &str,
+        choice: Choice,
+    ) -> Result<Round, Box<NotSet>> {
+        let mut new_id = fresh_id;
+        let mut run = self.start(replica, session, tracking, &mut new_id);
+        let ran = run.set_kind_named(kind, None, choice);
+        let done = run.done();
+
+        match ran {
+            Ok(()) => Ok(done),
+            Err(error) => Err(Box::new(NotSet { error, done })),
+        }
+    }
+
     /// Each kind on this device, without asking the server.
     pub fn kinds(
         &self,
@@ -261,11 +282,8 @@ pub fn kind_states(
     tracking: &ChangeTracking,
 ) -> Result<Vec<(SyncCollection, KindState)>, RoundError> {
     let enabled = tracking.enabled()?;
-    let saved = tracking.preferences()?;
-    let saved = saved
-        .as_ref()
-        .and_then(|saved| Preferences::from_saved(saved).ok());
-    let deleting = being_deleted(&enabled, saved.as_ref());
+    let saved = saved_choices(tracking, &known_kinds(&[]))?;
+    let deleting = being_deleted(&enabled, &saved);
 
     SyncCollection::ALL
         .into_iter()

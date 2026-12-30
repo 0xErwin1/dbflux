@@ -2,7 +2,7 @@
 
 use super::*;
 
-const FUTURE: i64 = 3;
+const FUTURE: i64 = 4;
 
 fn schema(fixture: &Fixture) -> Vec<String> {
     test_support::query_column(
@@ -115,9 +115,47 @@ fn opening_upgrades_an_older_format_and_keeps_every_state() {
             first_sync_done: false,
         })
     );
-    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 2);
+    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 3);
     fixture.queries.delete(&query.id).expect("delete");
     assert_eq!(fixture.pending().len(), 2);
+}
+
+#[test]
+fn opening_upgrades_format_2_and_moves_the_saved_choice() {
+    let fixture = Fixture::enabled();
+    let state = PreferencesState {
+        version: 4,
+        digest: [0; 32],
+        body: "the shared choice".into(),
+    };
+    fixture
+        .tracking
+        .choose("space-a", &[], Some(state.clone()))
+        .expect("save");
+    // Turn the tables back into format 2, where the choice lived in syn_meta.
+    fixture.sql(
+        "DROP TABLE syn_preferences;
+         ALTER TABLE syn_meta ADD COLUMN preferences_version INTEGER;
+         ALTER TABLE syn_meta ADD COLUMN preferences_digest BLOB;
+         ALTER TABLE syn_meta ADD COLUMN preferences_body TEXT;
+         UPDATE syn_meta SET format = 2;
+         UPDATE syn_meta SET preferences_version = 4,
+             preferences_digest = zeroblob(32), preferences_body = 'the shared choice';",
+    );
+
+    let _reopened = fixture.reopen();
+
+    assert_eq!(fixture.count("SELECT format FROM syn_meta"), 3);
+    assert_eq!(
+        fixture.tracking.preferences().expect("preferences"),
+        Some(state)
+    );
+    assert_eq!(
+        fixture.count(
+            "SELECT COUNT(*) FROM pragma_table_info('syn_meta') WHERE name LIKE 'preferences_%'"
+        ),
+        0
+    );
 }
 
 #[test]
@@ -390,8 +428,8 @@ fn every_tracked_column_exists_after_all_migrations() {
 fn a_new_kind_raises_the_format() {
     assert_eq!(
         (FORMAT, SyncCollection::ALL.map(SyncCollection::name)),
-        (2, ["saved_sql_query", "snippet"]),
-        "raise FORMAT together with the collections, and give the upgrade from the old one"
+        (3, ["saved_sql_query", "snippet"]),
+        "raise FORMAT together with the collections or tables, and give the upgrade from the old one"
     );
 }
 

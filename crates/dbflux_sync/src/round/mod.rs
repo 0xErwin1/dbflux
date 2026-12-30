@@ -72,13 +72,16 @@ use std::{
 };
 
 use dbflux_storage::{
-    ChangeTracking, EnabledCollection, PendingChange, SyncCollection, error::StorageError,
+    ChangeTracking, EnabledCollection, PendingChange, PreferenceRecord, SyncCollection,
+    error::StorageError,
 };
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId, SpaceId};
 
-use crate::body::FORMAT;
-use crate::choice::{Preferences, being_deleted};
+use crate::body::{FORMAT, PREFERENCES};
+use crate::choice::{
+    Choices, being_deleted, is_shared, known_kinds, record_id_for_kind, saved_choices,
+};
 use crate::plan::Notice;
 
 mod choice;
@@ -108,6 +111,8 @@ pub struct Engine {
     records: Records,
     space_id: SpaceId,
     device_name: String,
+    #[cfg(test)]
+    extra_choice_kinds: Vec<&'static str>,
     /// Deletions of items that never went up which a full space refused.
     refused_deletions: Vec<PendingChange>,
     /// What the name records said when they were last read, by record id.
@@ -206,10 +211,20 @@ impl Engine {
             records: Records::of(host, space_id)?,
             space_id,
             device_name: device_name.into(),
+            #[cfg(test)]
+            extra_choice_kinds: Vec::new(),
             refused_deletions: Vec::new(),
             names: BTreeMap::new(),
             name_ids: BTreeMap::new(),
         })
+    }
+
+    /// A kind that exists only in a test, with its choice in a record of its
+    /// own.
+    #[cfg(test)]
+    pub(crate) fn with_choice_kind(mut self, kind: &'static str) -> Self {
+        self.extra_choice_kinds.push(kind);
+        self
     }
 
     /// The name that the conflict copies made from now on carry.
@@ -266,6 +281,11 @@ impl Engine {
         tracking: &'a ChangeTracking,
         new_id: &'a mut dyn FnMut() -> String,
     ) -> Run<'a, S> {
+        #[cfg(test)]
+        let choice_kinds = known_kinds(&self.extra_choice_kinds);
+        #[cfg(not(test))]
+        let choice_kinds = known_kinds(&[]);
+
         Run {
             records: &mut self.records,
             replica,
@@ -278,13 +298,16 @@ impl Engine {
             held_deletions: Vec::new(),
             held_changes: Vec::new(),
             new_id,
+            choice_kinds,
             choice_id: None,
+            own_choice_ids: BTreeMap::new(),
+            own_choice_versions: BTreeMap::new(),
             name_records: BTreeSet::new(),
             name_ids: &mut self.name_ids,
             choice_understood: false,
             choice_rewritten: false,
             choice_withheld: false,
-            account: None,
+            account: Choices::default(),
             choice_version: 0,
             feed_read: FeedRead::default(),
             ask: BTreeSet::new(),
@@ -306,8 +329,14 @@ struct Run<'a, S> {
     /// A full space refused the tombstones of a kind being deleted.
     deletions_refused: bool,
     new_id: &'a mut dyn FnMut() -> String,
+    /// The kinds this engine knows, a test kind included.
+    choice_kinds: Vec<&'static str>,
     /// Of the preferences record.
     choice_id: Option<RecordId>,
+    /// Of the choice record of each kind that lives in a record of its own.
+    own_choice_ids: BTreeMap<String, RecordId>,
+    /// The version of each own-choice record when it was last asked.
+    own_choice_versions: BTreeMap<String, u64>,
     /// Of the names of the devices. They are not records of a kind: nothing
     /// here tells of them, lists them as unread or counts them.
     name_records: BTreeSet<RecordId>,
@@ -319,8 +348,8 @@ struct Run<'a, S> {
     choice_rewritten: bool,
     /// The server did not give it when it was last asked.
     choice_withheld: bool,
-    /// The account's choice, `None` while it has none.
-    account: Option<Preferences>,
+    /// The account's choice of every kind.
+    account: Choices,
     /// The version of the preferences record when the choice was last asked, 0
     /// while the feed had none.
     choice_version: u64,
@@ -382,6 +411,24 @@ impl<S: CopyStore> Run<'_, S> {
         self.name_records = names.values().copied().collect();
         *self.name_ids = names;
 
+        let own_kinds: Vec<&'static str> = self
+            .choice_kinds
+            .iter()
+            .copied()
+            .filter(|kind| !is_shared(kind))
+            .collect();
+        let mut own_choice_ids = BTreeMap::new();
+        for kind in own_kinds {
+            let record_id = record_id_for_kind(kind);
+            let id = self.records.record_id(
+                self.replica,
+                self.session,
+                &header(PREFERENCES, &record_id)?,
+            )?;
+            own_choice_ids.insert(kind.to_string(), id);
+        }
+        self.own_choice_ids = own_choice_ids;
+
         Ok(())
     }
 
@@ -400,6 +447,23 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(())
     }
 
+    fn in_feed(&self, record_id: RecordId) -> bool {
+        self.replica
+            .space(&self.space_id)
+            .is_some_and(|(_, feed)| feed.record(&record_id).is_some())
+    }
+
+    fn choice_record_ids(&self) -> Vec<RecordId> {
+        self.choice_id
+            .into_iter()
+            .chain(self.own_choice_ids.values().copied())
+            .collect()
+    }
+
+    fn is_choice_record(&self, record_id: RecordId) -> bool {
+        Some(record_id) == self.choice_id || self.own_choice_ids.values().any(|id| *id == record_id)
+    }
+
     /// The kinds that are on here and not being deleted.
     fn syncing(&self) -> Result<Vec<EnabledCollection>, RoundError> {
         let deleting = self.deleting()?;
@@ -410,13 +474,22 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     fn deleting(&self) -> Result<Vec<SyncCollection>, RoundError> {
-        let saved = self.tracking.preferences()?;
-        // With one this build cannot read, nothing goes up anyway.
-        let saved = saved
-            .as_ref()
-            .and_then(|saved| Preferences::from_saved(saved).ok());
+        let saved = saved_choices(self.tracking, &self.choice_kinds)?;
 
-        Ok(being_deleted(&self.tracking.enabled()?, saved.as_ref()))
+        Ok(being_deleted(&self.tracking.enabled()?, &saved))
+    }
+
+    /// The saved states of the choice records of kinds that live in one of
+    /// their own, for what plans here.
+    fn preference_records(&self) -> Result<Vec<PreferenceRecord>, RoundError> {
+        let mut records = Vec::new();
+        for kind in self.choice_kinds.iter().filter(|kind| !is_shared(kind)) {
+            let record_id = record_id_for_kind(kind);
+            if let Some(state) = self.tracking.preference(&record_id)? {
+                records.push(PreferenceRecord { record_id, state });
+            }
+        }
+        Ok(records)
     }
 
     fn run(&mut self) -> Result<(), RoundError> {

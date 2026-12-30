@@ -8,7 +8,7 @@ use dbflux_sync_client::records::Record;
 use super::{Incoming, Notice, signed};
 use crate::{
     body::{Body, DEVICE_INFO, NotUnderstood, PREFERENCES, PREFERENCES_ID, check_header},
-    choice::Preferences,
+    choice::{KindPreference, Preferences, kind_of_record_id},
 };
 
 /// The incoming version of an item.
@@ -22,6 +22,7 @@ pub(super) struct Version {
 pub(super) struct Read {
     pub(super) items: BTreeMap<(SyncCollection, String), Version>,
     pub(super) preferences: Option<(i64, Preferences, Digest)>,
+    pub(super) own_preferences: BTreeMap<String, (i64, KindPreference, Digest)>,
     pub(super) unread: Vec<String>,
     pub(super) settled: Vec<String>,
     pub(super) notices: Vec<Notice>,
@@ -30,6 +31,7 @@ pub(super) struct Read {
 pub(super) fn read(
     incoming: &Incoming<'_>,
     snapshot: &Snapshot,
+    kinds: &[&'static str],
 ) -> Result<Read, serde_json::Error> {
     let mut read = Read::default();
 
@@ -55,9 +57,24 @@ pub(super) fn read(
     }
 
     let choice_understood = incoming.choice_understood
-        && latest
-            .get(&(PREFERENCES, PREFERENCES_ID))
-            .is_none_or(|record| decode(PREFERENCES, PREFERENCES_ID, record, snapshot).is_ok());
+        && latest.iter().all(|(key, record)| {
+            let (collection, id) = *key;
+            if collection != PREFERENCES {
+                return true;
+            }
+            if id == PREFERENCES_ID {
+                return decode(collection, id, record, snapshot, kinds).is_ok();
+            }
+            // A record of a kind this build does not know is left unread and
+            // does not keep the choices it does know from being used.
+            let Some(kind) = kind_of_record_id(id) else {
+                return true;
+            };
+            if !kinds.contains(&kind) {
+                return true;
+            }
+            decode(collection, id, record, snapshot, kinds).is_ok()
+        });
 
     for ((collection, id), record) in latest {
         let record_id = record.record_id.to_string();
@@ -66,7 +83,7 @@ pub(super) fn read(
             read.settled.push(record_id);
             continue;
         }
-        match decode(collection, id, record, snapshot) {
+        match decode(collection, id, record, snapshot, kinds) {
             // A deletion may come from a kind turned off: it is asked for again.
             Ok(None) if !choice_understood => read.unread.push(record_id),
             Ok(body) => {
@@ -89,6 +106,7 @@ fn decode(
     id: &str,
     record: &Record,
     snapshot: &Snapshot,
+    kinds: &[&'static str],
 ) -> Result<Option<Body>, NotUnderstood> {
     let format = record.header.format;
     // A deletion has no body to understand, whatever format it was written in.
@@ -99,7 +117,11 @@ fn decode(
     }
 
     let belongs = if collection == PREFERENCES {
-        id == PREFERENCES_ID && record.body.is_some()
+        if id == PREFERENCES_ID {
+            record.body.is_some()
+        } else {
+            kind_of_record_id(id).is_some_and(|kind| kinds.contains(&kind)) && record.body.is_some()
+        }
     } else {
         // A built-in snippet is never synced, so no record is one.
         collection != SyncCollection::Snippet.name()
@@ -109,11 +131,23 @@ fn decode(
         return Err(NotUnderstood::Invalid);
     }
 
-    record
+    let body = record
         .body
         .as_ref()
-        .map(|bytes| Body::decode(collection, format, bytes))
-        .transpose()
+        .map(|bytes| Body::decode_record(collection, id, format, bytes))
+        .transpose()?;
+    if let (
+        Some(kind),
+        Some(Body::KindChoice {
+            kind: body_kind, ..
+        }),
+    ) = (kind_of_record_id(id), &body)
+        && kind != body_kind
+    {
+        return Err(NotUnderstood::Invalid);
+    }
+
+    Ok(body)
 }
 
 fn keep(
@@ -127,6 +161,12 @@ fn keep(
     let content = match body {
         Some(Body::Preferences(preferences)) => {
             read.preferences = digest.map(|digest| (version, preferences, digest));
+            return Ok(());
+        }
+        Some(Body::KindChoice { kind, choice }) => {
+            if let Some(digest) = digest {
+                read.own_preferences.insert(kind, (version, choice, digest));
+            }
             return Ok(());
         }
         Some(Body::Item(content)) => digest.map(|digest| (content, digest)),

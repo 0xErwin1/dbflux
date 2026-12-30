@@ -13,9 +13,9 @@ use dbflux_sync_client::{
 use dbflux_sync_protocol::{LocalId, RecordId, limits::MAX_CIPHERTEXT_BYTES};
 
 use super::{ChoiceError, Difference, KindPreview, Preview};
-use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES};
-use crate::choice::Preferences;
-use crate::plan::{Incoming, Local, Notice, Plan, equal_names, plan};
+use crate::body::{Body, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
+use crate::choice::{Choices, is_shared, record_id_for_kind};
+use crate::plan::{Incoming, Local, Notice, Plan, equal_names, plan_with_kinds};
 use crate::round::{Held, HeldWhy, Run, again_for_keys, header, push::would_be_read};
 
 /// A body this small fits a record whatever its header and padding take.
@@ -71,7 +71,9 @@ impl<S: CopyStore> Run<'_, S> {
         let unread: Vec<Unread> = feed.unread.into_values().collect();
         let here_unread = self.items_of_unread_records(&snapshot, &records, &unread)?;
         let space_id = self.space_id.to_string();
-        let planned = plan(
+        let preference_records = self.preference_records()?;
+        let choice_kinds = self.choice_kinds.clone();
+        let planned = plan_with_kinds(
             &Incoming {
                 space_id: &space_id,
                 records: &records,
@@ -83,8 +85,10 @@ impl<S: CopyStore> Run<'_, S> {
                 snapshot: &snapshot,
                 enabled: &waiting,
                 preferences: None,
+                preference_records: &preference_records,
                 device_name: self.device_name,
             },
+            &choice_kinds,
             &mut *self.new_id,
         )?;
 
@@ -309,7 +313,7 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     fn whole_feed(&mut self, off: &[SyncCollection]) -> Result<Feed, ChoiceError> {
-        let choice_id = self.choice_id;
+        let choice_ids = self.choice_record_ids();
         let mut feed = Feed::default();
         let mut after = 0;
         let pieces = self.head().saturating_add(SPARE_PIECES);
@@ -330,7 +334,7 @@ impl<S: CopyStore> Run<'_, S> {
                 // What an earlier piece read of it is not what it is now.
                 feed.records.remove(&unread.record_id);
                 let of_a_name = self.name_records.contains(&unread.record_id);
-                if Some(unread.record_id) != choice_id && !of_a_name {
+                if !choice_ids.contains(&unread.record_id) && !of_a_name {
                     feed.unread.insert(unread.record_id, unread);
                 }
             }
@@ -344,18 +348,43 @@ impl<S: CopyStore> Run<'_, S> {
     }
 
     /// The choice the account has now, without following it.
-    fn peek_choice(&mut self) -> Result<Preferences, ChoiceError> {
-        let Some(record_id) = self.choice_id else {
+    fn peek_choice(&mut self) -> Result<Choices, ChoiceError> {
+        let Some(legacy_id) = self.choice_id else {
             return Err(ChoiceError::Unreadable);
         };
-        let in_feed = self
-            .replica
-            .space(&self.space_id)
-            .is_some_and(|(_, feed)| feed.record(&record_id).is_some());
-        if !in_feed {
-            return Ok(Preferences::default());
+        let mut choices = Choices::default();
+        if self.in_feed(legacy_id) {
+            let (records, unread) = self.choice_record(legacy_id)?;
+            choices.set_legacy(self.read_legacy_choice(&records, &unread)?);
         }
-        let (records, unread) = self.choice_record(record_id)?;
+
+        let kinds: Vec<&'static str> = self
+            .choice_kinds
+            .iter()
+            .copied()
+            .filter(|kind| !is_shared(kind))
+            .collect();
+        for kind in kinds {
+            let Some(&record_id) = self.own_choice_ids.get(kind) else {
+                continue;
+            };
+            if !self.in_feed(record_id) {
+                continue;
+            }
+            let (records, unread) = self.choice_record(record_id)?;
+            let choice =
+                self.read_own_choice(kind, &record_id_for_kind(kind), &records, &unread)?;
+            choices.set_own(kind, choice);
+        }
+
+        Ok(choices)
+    }
+
+    fn read_legacy_choice(
+        &self,
+        records: &[Record],
+        unread: &[Unread],
+    ) -> Result<crate::choice::Preferences, ChoiceError> {
         let Some(record) = records.first() else {
             let rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
             return Err(if rewritten {
@@ -368,9 +397,36 @@ impl<S: CopyStore> Run<'_, S> {
             return Err(ChoiceError::Newer);
         }
         let body = record.body.as_ref().ok_or(ChoiceError::Unreadable)?;
-
-        match Body::decode(PREFERENCES, record.header.format, body) {
+        match Body::decode_record(PREFERENCES, PREFERENCES_ID, record.header.format, body) {
             Ok(Body::Preferences(preferences)) => Ok(preferences),
+            _ => Err(ChoiceError::Unreadable),
+        }
+    }
+
+    fn read_own_choice(
+        &self,
+        kind: &str,
+        record_id: &str,
+        records: &[Record],
+        unread: &[Unread],
+    ) -> Result<crate::choice::KindPreference, ChoiceError> {
+        let Some(record) = records.first() else {
+            let rewritten = unread.iter().any(|one| one.why == Why::WrittenMeanwhile);
+            return Err(if rewritten {
+                ChoiceError::ChangedElsewhere
+            } else {
+                ChoiceError::Unreadable
+            });
+        };
+        if record.header.format > FORMAT {
+            return Err(ChoiceError::Newer);
+        }
+        let body = record.body.as_ref().ok_or(ChoiceError::Unreadable)?;
+        match Body::decode_record(PREFERENCES, record_id, record.header.format, body) {
+            Ok(Body::KindChoice {
+                kind: found,
+                choice,
+            }) if found == kind => Ok(choice),
             _ => Err(ChoiceError::Unreadable),
         }
     }

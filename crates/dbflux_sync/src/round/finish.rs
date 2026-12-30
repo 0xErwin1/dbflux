@@ -4,7 +4,7 @@ use dbflux_storage::{RemoteBatch, SyncCollection};
 use dbflux_sync_client::CopyStore;
 
 use super::{HeldWhy, RoundError, Run, push::is_of_what_never_went_up};
-use crate::choice::{KindStep, kind_steps};
+use crate::choice::{KindStep, kind_steps_of};
 
 impl<S: CopyStore> Run<'_, S> {
     /// Whether another device wrote since the feed was last read.
@@ -85,14 +85,25 @@ impl<S: CopyStore> Run<'_, S> {
             return Ok(());
         }
         let enabled = self.tracking.enabled()?;
-        self.round.waiting = kind_steps(self.account.as_ref(), &enabled)
-            .into_iter()
-            .filter(|(collection, step)| {
-                matches!(step, KindStep::FirstSync { .. })
-                    && !enabled.iter().any(|kind| kind.collection == *collection)
+        let kinds = self.choice_kinds.clone();
+        self.round.waiting = kind_steps_of(&self.account, &kinds, |name| {
+            enabled
+                .iter()
+                .find(|kind| kind.collection.name() == name)
+                .map(|kind| (kind.generation, kind.first_sync_done))
+        })
+        .into_iter()
+        .filter_map(|(name, step)| {
+            (matches!(step, KindStep::FirstSync { .. })
+                && !enabled.iter().any(|kind| kind.collection.name() == name))
+            .then(|| {
+                SyncCollection::ALL
+                    .into_iter()
+                    .find(|collection| collection.name() == name)
             })
-            .map(|(collection, _)| collection)
-            .collect();
+            .flatten()
+        })
+        .collect();
 
         Ok(())
     }

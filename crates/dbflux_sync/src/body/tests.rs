@@ -178,3 +178,63 @@ fn a_prefix_that_begins_with_a_control_character_is_refused() {
     assert_eq!(snippet("\u{7f}"), Some(NotUnderstood::Invalid));
     assert_eq!(snippet("a\u{1}"), None);
 }
+
+#[test]
+fn a_choice_record_of_a_kind_of_its_own_has_its_own_body() {
+    let body = Body::KindChoice {
+        kind: "dream".into(),
+        choice: KindPreference {
+            on: false,
+            generation: 2,
+        },
+    };
+    let encoded = body.encode().expect("encode");
+    assert_eq!(
+        std::str::from_utf8(&encoded).expect("utf-8"),
+        r#"{"on":false,"generation":2}"#
+    );
+    assert_eq!(
+        Body::decode_record(PREFERENCES, "sync:dream", FORMAT, &encoded),
+        Ok(body)
+    );
+    for text in [
+        "{}",
+        r#"{"on":true,"generation":-1}"#,
+        r#"{"on":true,"generation":9007199254740992}"#,
+        r#"{"on":true,"generation":0,"more":1}"#,
+    ] {
+        assert_eq!(
+            refused_record(PREFERENCES, "sync:dream", FORMAT, text),
+            Some(NotUnderstood::Invalid),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_older_build_refuses_the_id_and_the_body_of_an_own_choice_record() {
+    let body = r#"{"on":true,"generation":1}"#;
+    assert_eq!(
+        refused_record(PREFERENCES, "sync:dream", FORMAT, body),
+        None
+    );
+    // The rules of format 1 before own choice records existed: `decode` reads
+    // the shared record, and `belongs` only takes its id.
+    assert_eq!(
+        refused(PREFERENCES, FORMAT, body),
+        Some(NotUnderstood::Invalid)
+    );
+    assert_ne!(PREFERENCES_ID, "sync:dream");
+}
+
+#[test]
+fn the_shared_preferences_record_keeps_the_same_bytes_and_field_set() {
+    assert_eq!(
+        std::str::from_utf8(&preferences().encode().expect("encode")).expect("utf-8"),
+        r#"{"saved_sql_query":{"on":true,"generation":0},"snippet":{"on":false,"generation":2}}"#
+    );
+}
+
+fn refused_record(collection: &str, id: &str, format: u32, bytes: &str) -> Option<NotUnderstood> {
+    Body::decode_record(collection, id, format, bytes.as_bytes()).err()
+}

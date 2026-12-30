@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::test_support::{self, SqlValue};
 use dbflux_storage::{
-    ChangeTracking, PreferencesState, RecordContent, RemoteBatch, RemoteOp, SavedQueryContent,
-    Snapshot, SnippetDraft, SyncCollection,
+    ChangeTracking, PreferenceRecord, PreferencesState, RecordContent, RemoteBatch, RemoteOp,
+    SavedQueryContent, Snapshot, SnippetDraft, SyncCollection,
 };
 use dbflux_sync_client::records::{Record, Unread, Why};
 use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId};
@@ -305,8 +305,46 @@ impl Device {
                 snapshot: &snapshot,
                 enabled: &enabled,
                 preferences: preferences.as_ref(),
+                preference_records: &[],
                 device_name: name,
             },
+            || {
+                *ids += 1;
+                format!("{name}-{ids}")
+            },
+        )
+        .expect("plan")
+    }
+
+    pub(crate) fn plan_kinds(
+        &mut self,
+        records: &[Record],
+        unread: &[Unread],
+        position: u64,
+        choice_understood: bool,
+        kinds: &[&'static str],
+        preference_records: &[PreferenceRecord],
+    ) -> Plan {
+        let snapshot = self.snapshot();
+        let enabled = self.tracking.enabled().expect("enabled");
+        let preferences = self.tracking.preferences().expect("preferences");
+        let (name, ids) = (self.name, &mut self.ids);
+        super::plan_with_kinds(
+            &Incoming {
+                space_id: SPACE,
+                records,
+                unread,
+                position,
+                choice_understood,
+            },
+            &Local {
+                snapshot: &snapshot,
+                enabled: &enabled,
+                preferences: preferences.as_ref(),
+                preference_records,
+                device_name: name,
+            },
+            kinds,
             || {
                 *ids += 1;
                 format!("{name}-{ids}")

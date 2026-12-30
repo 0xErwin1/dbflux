@@ -168,3 +168,95 @@ fn the_choice_saved_with_a_plan_is_read_back_after_a_restart() {
     let saved = Preferences::from_saved(&state).expect("understood");
     assert_eq!(saved, account.preferences);
 }
+
+#[test]
+fn a_choice_record_of_an_unknown_kind_is_left_unread_and_never_touched() {
+    let mut device = both_with_items();
+    let body = br#"{"on":true,"generation":2}"#;
+    let record = raw_record(PREFERENCES, "sync:dream", FORMAT, 2, Some(body));
+    let record_id = record_of(PREFERENCES, "sync:dream");
+    let before = device.snapshot();
+
+    let plan = device.plan_with(&[record], &[], 3, true);
+
+    assert_eq!(
+        Body::decode(PREFERENCES, FORMAT, body).err(),
+        Some(NotUnderstood::Invalid)
+    );
+    assert!(plan.batch.unread.contains(&record_id));
+    assert!(!plan.batch.settled.contains(&record_id));
+    assert!(plan.batch.operations.is_empty());
+    assert!(plan.notices.iter().any(|notice| matches!(
+        notice,
+        Notice::NotUnderstood { record_id: id, why: NotUnderstood::Invalid }
+            if *id == record_id
+    )));
+    device.apply(&plan.batch);
+    assert_eq!(device.snapshot().pending, before.pending);
+    assert_eq!(
+        device.tracking.unread(None, 10).expect("unread"),
+        [record_id]
+    );
+
+    // Its deletion is not understood either, and nothing is deleted.
+    let gone = raw_record(PREFERENCES, "sync:dream", FORMAT, 3, None);
+    let plan = device.plan_with(&[gone], &[], 4, true);
+    let gone_id = record_of(PREFERENCES, "sync:dream");
+    assert!(plan.batch.unread.contains(&gone_id));
+    assert!(plan.batch.operations.is_empty());
+}
+
+#[test]
+fn a_choice_record_of_a_known_test_kind_is_read_on_its_own() {
+    let mut device = both_with_items();
+    let kinds = ["saved_sql_query", "snippet", "dream"];
+    let choice = Body::KindChoice {
+        kind: "dream".into(),
+        choice: KindPreference {
+            on: true,
+            generation: 3,
+        },
+    };
+    let bytes = choice.encode().expect("encode");
+    let record = raw_record(PREFERENCES, "sync:dream", FORMAT, 2, Some(&bytes));
+    let record_id = record_of(PREFERENCES, "sync:dream");
+
+    let plan = device.plan_kinds(&[record], &[], 3, true, &kinds, &[]);
+
+    assert_eq!(plan.own_accounts.len(), 1);
+    let account = &plan.own_accounts[0];
+    assert_eq!(account.record_id, "sync:dream");
+    assert_eq!(account.kind, "dream");
+    assert_eq!(account.record.version, 2);
+    assert_eq!(
+        account.preference,
+        KindPreference {
+            on: true,
+            generation: 3
+        }
+    );
+    assert_eq!(account.step, Some(KindStep::FirstSync { generation: 3 }));
+    assert!(plan.batch.settled.contains(&record_id));
+    assert!(!plan.batch.unread.contains(&record_id));
+    assert!(plan.batch.operations.is_empty());
+
+    // A newer version with the same content is only a rotation.
+    let saved = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: account.record.clone(),
+    };
+    let rotated = raw_record(PREFERENCES, "sync:dream", FORMAT, 3, Some(&bytes));
+    let plan = device.plan_kinds(&[rotated], &[], 4, true, &kinds, &[saved]);
+    let account = &plan.own_accounts[0];
+    assert_eq!(account.step, None);
+    assert_eq!(account.record.version, 3);
+
+    // An older version changes nothing.
+    let older = raw_record(PREFERENCES, "sync:dream", FORMAT, 1, Some(&bytes));
+    let saved = PreferenceRecord {
+        record_id: "sync:dream".into(),
+        state: account.record.clone(),
+    };
+    let plan = device.plan_kinds(&[older], &[], 5, true, &kinds, &[saved]);
+    assert!(plan.own_accounts.is_empty());
+}

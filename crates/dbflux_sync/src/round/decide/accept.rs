@@ -7,7 +7,7 @@ use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
 use crate::body::Body;
-use crate::choice::Preferences;
+use crate::choice::Choices;
 use crate::round::{PASSES, RoundError, Run};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -58,7 +58,7 @@ impl<S: CopyStore> Run<'_, S> {
             }
             return Err(error);
         }
-        let record = match self.account {
+        let record = match self.account.legacy_saved() {
             Some(preferences) => {
                 let body = Body::Preferences(preferences);
                 Some(PreferencesState {
@@ -91,18 +91,18 @@ impl<S: CopyStore> Run<'_, S> {
     /// `account`. With every kind off none was saved, so one whose answer was
     /// lost is not known here: writing what the account says already takes its
     /// place in the feed. A full space takes neither.
-    fn settle_choice(&mut self, account: Preferences) -> Result<(), ChoiceError> {
+    fn settle_choice(&mut self, account: Choices) -> Result<(), ChoiceError> {
         if !self.tracking.enabled()?.is_empty() {
             return Ok(());
         }
         for _ in 0..PASSES {
-            let sent = match self.send_choice(account, self.choice_version, false) {
+            let sent = match self.send_choice(account.legacy(), self.choice_version, false) {
                 Err(ChoiceError::Round(RoundError::Flow(FlowError::Api(ApiError::Refused(
                     Refusal::SpaceFull,
                 ))))) => return Ok(()),
                 sent => sent?,
             };
-            if self.current_choice()? != account {
+            if !self.current_choice()?.same_choice(&account) {
                 return Err(ChoiceError::ChangedElsewhere);
             }
             if sent {

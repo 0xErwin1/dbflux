@@ -395,6 +395,7 @@ fn a_first_sync_is_counted_and_a_preview_needs_no_tracking() {
             snapshot: &snapshot,
             enabled: &enabled,
             preferences: None,
+            preference_records: &[],
             device_name: "laptop",
         },
         || "copy".into(),
