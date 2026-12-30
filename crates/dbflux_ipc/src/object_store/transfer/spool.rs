@@ -40,15 +40,12 @@ impl SpoolFile {
 
         #[cfg(not(unix))]
         drop(lock);
+        #[cfg(not(unix))]
+        let opened = created.map(|file| (Self { path }, file));
+        #[cfg(unix)]
         let opened = created.and_then(|file| {
-            #[cfg(unix)]
-            let spool = Self {
-                _held: hold(&file, lock).inspect_err(|_| remove(&path))?,
-                path: path.clone(),
-            };
-            #[cfg(not(unix))]
-            let spool = Self { path: path.clone() };
-            Ok((spool, file))
+            let held = hold(&file, lock).inspect_err(|_| remove(&path))?;
+            Ok((Self { path, _held: held }, file))
         });
 
         match opened {

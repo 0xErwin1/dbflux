@@ -293,7 +293,7 @@ v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` �
 
 **쓰기.** `WriteBegin`이 크기를 알립니다. 청크는 순서대로 도착해 서비스하는 쪽의 임시 파일에서 대기합니다. `WriteCommit` 전에는 아무것도 저장소에 도달하지 않으며, `WriteCommit`은 파일 전체를 `upload_object`에 넘깁니다. 응답이 `Committing`인 동안 `WriteCommit`을 다시 보냅니다. 진행 중인 커밋은 포기할 수 없습니다.
 
-**키당 쓰기 하나.** 저장소에 쓰는 동안 같은 버킷과 키에 대한 `WriteBegin`과 `WriteCommit`은 이전 쓰기가 아직 끝나지 않았다는 메시지와 함께 거부됩니다. 그 키를 원본이나 대상으로 하는 `Copy`, `CreateEmpty`, `Delete`, 그 키를 포함하는 `DeletePrefix`도 마찬가지입니다. 응답이 유실된 커밋은 객체를 저장했을 수 있습니다. 반대로 `Copy`, `CreateEmpty`, `Delete`, `DeletePrefix`는 저장소가 응답할 때까지 해당 키를 점유합니다. 그동안 `WriteBegin`, `WriteCommit`, 그리고 그 키를 쓰는 다른 변경은 거부됩니다. 삭제끼리는 서로 거부하지 않으며, 같은 원본의 두 복사도 마찬가지입니다.
+**키당 쓰기 하나.** 저장소에 쓰는 동안 같은 버킷과 키에 대한 `WriteBegin`과 `WriteCommit`은 이전 변경이 아직 끝나지 않았다는 메시지와 함께 거부됩니다. 그 키를 원본이나 대상으로 하는 `Copy`, `CreateEmpty`, `Delete`, 그 키를 포함하는 `DeletePrefix`도 마찬가지입니다. 응답이 유실된 커밋은 객체를 저장했을 수 있습니다. 반대로 `Copy`, `CreateEmpty`, `Delete`, `DeletePrefix`는 저장소가 응답할 때까지 해당 키를 점유합니다. 그동안 `WriteBegin`, `WriteCommit`, 그리고 그 키를 쓰는 다른 변경은 거부됩니다. 삭제끼리는 서로 거부하지 않으며, 같은 원본의 두 복사도 마찬가지입니다.
 
 **정리.** 실패한 단계는 전송을 종료합니다. `EndTransfer`, 세션 닫기, 연결 끊김, 서버 중지, 10분 동안 요청 없음도 마찬가지입니다. 종료된 쓰기는 아무것도 저장하지 않으며 임시 파일은 삭제됩니다.
 

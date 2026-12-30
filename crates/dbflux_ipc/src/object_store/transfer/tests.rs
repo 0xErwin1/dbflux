@@ -635,3 +635,17 @@ fn nothing_begins_for_a_closed_session_or_a_stopped_server() {
         assert_eq!(files(&fixture.directory), 0, "{stop_all}");
     }
 }
+
+/// After a stop no change starts: an upload of one key may still be finishing.
+#[test]
+fn nothing_is_reserved_after_the_server_stopped() {
+    let fixture = Fixture::new();
+    fixture.transfers.close_all();
+
+    let refused = fixture.transfers.reserve(&Request::Delete {
+        bucket: "b".to_string(),
+        key: "k".to_string(),
+    });
+
+    assert!(refused.is_err(), "a deletion was reserved after the stop");
+}

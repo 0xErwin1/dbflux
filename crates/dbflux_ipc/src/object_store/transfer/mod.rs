@@ -341,8 +341,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn still_finishing(bucket: &str, key: &str) -> DbError {
     DbError::query_failed(format!(
-        "an earlier write of s3://{bucket}/{key} is still finishing on the server; try again when \
-         it has ended"
+        "an earlier change of s3://{bucket}/{key} is still finishing on the server; try again \
+         when it has ended"
     ))
 }
 

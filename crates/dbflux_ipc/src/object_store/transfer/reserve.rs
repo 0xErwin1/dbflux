@@ -145,6 +145,12 @@ impl ObjectTransfers {
         }
 
         let mut state = lock(&self.state);
+        // A store call of one key may still be going, and nothing new starts.
+        if state.stopped {
+            return Err(DbError::query_failed(
+                "the server is stopping, so nothing was started".to_string(),
+            ));
+        }
         for claim in &claims {
             state.free_for(claim)?;
         }
