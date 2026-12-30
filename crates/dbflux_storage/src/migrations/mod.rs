@@ -205,6 +205,7 @@ impl MigrationRegistry {
         registry.register(mod_059_cfg_server_identity::MigrationImpl);
         registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry.register(mod_061_general_settings_error_toast_timeout::MigrationImpl);
+        registry.register(mod_062_cfg_sync_directions::MigrationImpl);
         registry
     }
 
@@ -564,6 +565,7 @@ mod mod_058_cfg_linked_machines;
 mod mod_059_cfg_server_identity;
 mod mod_060_cfg_proxy_ca_certificate;
 mod mod_061_general_settings_error_toast_timeout;
+mod mod_062_cfg_sync_directions;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities

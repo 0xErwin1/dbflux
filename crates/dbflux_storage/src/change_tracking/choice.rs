@@ -218,7 +218,7 @@ impl ChangeTracking {
 
     /// Runs `write` in one transaction and drops the tracking tables if it
     /// left no kind on.
-    fn change_kinds(
+    pub(super) fn change_kinds(
         &self,
         write: impl FnOnce(&Connection) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
@@ -292,7 +292,7 @@ fn enable(
     record_existing_rows(conn, collection)
 }
 
-fn disable(conn: &Connection, collection: SyncCollection) -> Result<(), StorageError> {
+pub(super) fn disable(conn: &Connection, collection: SyncCollection) -> Result<(), StorageError> {
     if !is_on(conn)? {
         return Ok(());
     }

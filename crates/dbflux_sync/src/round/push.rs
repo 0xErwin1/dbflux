@@ -62,7 +62,6 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         let snapshot = self.tracking.snapshot(&[])?;
-        let changes = self.with_something_to_send(&snapshot, kept_back)?;
         let items: Items<'_> = snapshot
             .items
             .iter()
@@ -74,6 +73,7 @@ impl<S: CopyStore> Run<'_, S> {
                 )
             })
             .collect();
+        let changes = self.with_something_to_send(&snapshot, &items, kept_back)?;
         let changes = self.hold_the_unsendable(changes, &items)?;
         let unread = self.unread_ids()?;
         let order = push_order(&changes);
@@ -92,10 +92,12 @@ impl<S: CopyStore> Run<'_, S> {
 
     /// The pending changes that have something to send. A deletion of what
     /// never went up is dropped once no commit can still store it: none is
-    /// open, or the protocol does not take its id.
+    /// open, or the protocol does not take its id. What was created here of a
+    /// kind whose upload is off stays, held, until the person turns it on.
     fn with_something_to_send(
         &mut self,
         snapshot: &Snapshot,
+        items: &Items<'_>,
         kept_back: &Renames,
     ) -> Result<Vec<PendingChange>, RoundError> {
         let open = !self.tracking.sent()?.is_empty();
@@ -110,6 +112,14 @@ impl<S: CopyStore> Run<'_, S> {
                 continue;
             }
             if kept_back.contains_key(&(change.collection, change.record_id.clone())) {
+                continue;
+            }
+            // The upload of the kind is off: what was created here stays
+            // here, as pending as it is, and goes up once it is turned on.
+            // What went up once keeps moving, so that no copy goes its own
+            // way in silence.
+            if self.upload_off(change.collection) && change.synced_version == 0 && !change.deleted {
+                self.hold(change, items, HeldWhy::UploadOff);
                 continue;
             }
             let never_sent = is_of_what_never_went_up(change)

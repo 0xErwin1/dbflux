@@ -39,7 +39,7 @@ fn a_round_goes_on_after_any_request_was_done_and_its_answer_lost() {
     every_cut(true);
 }
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "syn_meta",
     "syn_preferences",
     "syn_kinds",
@@ -49,6 +49,7 @@ const TABLES: [&str; 9] = [
     "syn_sent_changes",
     "st_saved_queries",
     "snp_snippets",
+    "cfg_sync_directions",
 ];
 
 /// Fails the write of a row after `left` of them, until healed.

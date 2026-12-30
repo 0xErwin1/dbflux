@@ -316,6 +316,7 @@ impl Device {
                 snapshot: &snapshot,
                 enabled: &enabled,
                 preferences: &preferences,
+                directions: &[],
                 device_name: name,
             },
             || {
@@ -350,6 +351,7 @@ impl Device {
                 snapshot: &snapshot,
                 enabled: &enabled,
                 preferences: preference_records,
+                directions: &[],
                 device_name: name,
             },
             kinds,

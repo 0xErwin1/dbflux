@@ -66,6 +66,7 @@ impl<S: CopyStore> Run<'_, S> {
         let preferences = saved_records(self.tracking, &self.choice_kinds)?;
         let space_id = self.space_id.to_string();
         let choice_kinds = self.choice_kinds.clone();
+        let directions = self.directions.clone();
         let answer = plan_with_kinds(
             &Incoming {
                 space_id: &space_id,
@@ -78,6 +79,7 @@ impl<S: CopyStore> Run<'_, S> {
                 snapshot: &Snapshot::default(),
                 enabled: &enabled,
                 preferences: &preferences,
+                directions: &directions,
                 device_name: self.device_name,
             },
             &choice_kinds,

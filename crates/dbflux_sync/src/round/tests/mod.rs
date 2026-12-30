@@ -21,6 +21,7 @@ use crate::plan::tests::{Device, QUERY, SNIPPET, contents, query_content};
 mod choice;
 pub(super) mod cuts;
 mod decide;
+mod directions;
 mod exchange;
 mod first_sync;
 mod goes_up;

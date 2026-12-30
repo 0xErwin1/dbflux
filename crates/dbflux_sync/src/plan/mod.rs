@@ -18,6 +18,7 @@ use crate::{
     body::{Body, NotUnderstood},
     choice::{KindStep, kind_steps, known_kinds},
 };
+use dbflux_storage::KindDirections;
 
 /// One piece of the feed, planned and applied on its own.
 ///
@@ -51,6 +52,10 @@ pub struct Local<'a> {
     pub enabled: &'a [EnabledCollection],
     /// The saved state of each choice record this build knows.
     pub preferences: &'a [PreferenceRecord],
+    /// The choices of each kind on this desktop. A kind whose download is off
+    /// keeps what this device never shared from being added, and a first sync
+    /// of it counts nothing of it as arriving.
+    pub directions: &'a [(SyncCollection, KindDirections)],
     pub device_name: &'a str,
 }
 
@@ -190,7 +195,8 @@ impl fmt::Debug for Plan {
 /// On top of the table: during a first sync an incoming record that is new here
 /// takes over an equal item at version 0; prefixes are unique in each language
 /// once the whole batch is applied; and the records of a kind that the incoming
-/// choice turns off are left alone.
+/// choice turns off are left alone, as is what this device never shared of a
+/// kind whose download it keeps off.
 pub fn plan(
     incoming: &Incoming<'_>,
     local: &Local<'_>,
@@ -206,7 +212,8 @@ pub(crate) fn plan_with_kinds(
     kinds: &[&'static str],
     new_id: impl FnMut() -> String,
 ) -> Result<Plan, serde_json::Error> {
-    let read = read::read(incoming, local.snapshot, kinds)?;
+    let mut read = read::read(incoming, local.snapshot, kinds)?;
+    keep_out_what_does_not_arrive(&mut read, local);
     let accounts = account_choices(&read, local)?;
     let left_alone = |collection: SyncCollection| {
         accounts
@@ -242,6 +249,30 @@ pub(crate) fn plan_with_kinds(
         notices,
         first_sync: planned.first_sync,
     })
+}
+
+/// The download of a kind is off on this desktop: what it never shared is
+/// neither added nor asked for again, and the first sync of the kind, which
+/// turning the download on waits for, brings it. An item that is already
+/// shared arrives as any other.
+fn keep_out_what_does_not_arrive(read: &mut read::Read, local: &Local<'_>) {
+    if !local
+        .directions
+        .iter()
+        .any(|(_, directions)| !directions.download)
+    {
+        return;
+    }
+
+    let known = items::synced_states(local.snapshot);
+    read.items.retain(|(collection, id), _| {
+        local
+            .directions
+            .iter()
+            .find(|(kind, _)| *kind == *collection)
+            .is_none_or(|(_, directions)| directions.download)
+            || known.contains_key(&(*collection, id.as_str()))
+    });
 }
 
 fn account_choices(

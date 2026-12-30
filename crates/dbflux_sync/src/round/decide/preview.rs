@@ -74,6 +74,7 @@ impl<S: CopyStore> Run<'_, S> {
         let space_id = self.space_id.to_string();
         let preferences = saved_records(self.tracking, &self.choice_kinds)?;
         let choice_kinds = self.choice_kinds.clone();
+        let directions = self.directions.clone();
         let planned = plan_with_kinds(
             &Incoming {
                 space_id: &space_id,
@@ -86,6 +87,7 @@ impl<S: CopyStore> Run<'_, S> {
                 snapshot: &snapshot,
                 enabled: &waiting,
                 preferences: &preferences,
+                directions: &directions,
                 device_name: self.device_name,
             },
             &choice_kinds,
@@ -189,9 +191,11 @@ impl<S: CopyStore> Run<'_, S> {
                 }
                 let why = match in_account.get(&(kind.collection.name(), id)) {
                     Some(record) => why_unusable(record),
-                    // What can never be sent is told before what was not read,
-                    // and that before its size, as a round does.
                     None => match self.why_it_stays(id, content)? {
+                        // The upload of the kind is off: what was created here
+                        // stays because of that, and the review of turning
+                        // the upload on tells what else would keep it.
+                        None if self.upload_off(kind.collection) => Some(HeldWhy::UploadOff),
                         None | Some(HeldWhy::TooLarge)
                             if here_unread.contains(&(kind.collection, id.to_string())) =>
                         {
@@ -224,7 +228,11 @@ impl<S: CopyStore> Run<'_, S> {
             };
             // Asked under an id of its own, as the account may hold the other.
             let probe = uuid::Uuid::new_v4().to_string();
-            if let Some(why) = self.why_it_stays(&probe, content)? {
+            let why = match self.why_it_stays(&probe, content)? {
+                None if self.upload_off(content.collection()) => Some(HeldWhy::UploadOff),
+                why => why,
+            };
+            if let Some(why) = why {
                 preview.stays_here.push(held(source, content, why));
             }
         }

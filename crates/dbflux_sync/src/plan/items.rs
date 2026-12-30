@@ -16,7 +16,7 @@ type Key = (SyncCollection, String);
 
 /// What this device knows the feed to hold of a record.
 #[derive(Clone, Copy)]
-struct Synced {
+pub(super) struct Synced {
     /// 0 if never synced.
     version: i64,
     /// `None` at version 0 and for a deletion.
@@ -25,7 +25,7 @@ struct Synced {
 
 /// An item with neither a version nor a pending change is one of a previewed
 /// kind, which has no state.
-fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced> {
+pub(super) fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced> {
     let items = snapshot
         .items
         .iter()

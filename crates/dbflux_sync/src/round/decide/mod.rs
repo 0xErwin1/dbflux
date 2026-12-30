@@ -7,7 +7,8 @@ use std::{
 };
 
 use dbflux_storage::{
-    ChangeTracking, SyncCollection, change_tracking::QueryRename, error::StorageError,
+    ChangeTracking, KindDirections, SyncCollection, change_tracking::QueryRename,
+    error::StorageError,
 };
 use dbflux_sync_client::{CopyStore, Replica, Session};
 use dbflux_sync_protocol::SpaceId;
@@ -274,6 +275,32 @@ impl Engine {
         tracking: &ChangeTracking,
     ) -> Result<Vec<(SyncCollection, KindState)>, RoundError> {
         kind_states(tracking)
+    }
+
+    /// The choices of each kind on this desktop: whether it uploads and
+    /// whether it downloads, both on until the person chooses. The choice is
+    /// of this desktop and not of the account, and is made before the first
+    /// sync of a kind, so that nothing goes up or down before it. It is
+    /// readable while tracking is off.
+    pub fn directions(
+        &self,
+        tracking: &ChangeTracking,
+    ) -> Result<Vec<(SyncCollection, KindDirections)>, RoundError> {
+        Ok(tracking.directions()?)
+    }
+
+    /// Saves the two choices of one kind for this desktop, in one write with
+    /// what they mean here: turning both off stops the kind on this desktop,
+    /// keeping its items, and turning one on again makes the kind wait for
+    /// the review of its first sync, as [`Preview`] and [`Engine::accept`]
+    /// give it. Nothing is written to the account.
+    pub fn set_directions(
+        &self,
+        tracking: &ChangeTracking,
+        collection: SyncCollection,
+        directions: KindDirections,
+    ) -> Result<(), RoundError> {
+        Ok(tracking.set_direction(collection, directions)?)
     }
 }
 

@@ -8,6 +8,7 @@
 mod apply;
 mod choice;
 mod collections;
+mod direction;
 mod records;
 mod sent;
 mod unread;
@@ -19,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 pub use self::choice::{KindChoice, PreferenceRecord, PreferencesState, QueryRename};
 pub use self::collections::SyncCollection;
 use self::collections::Trigger;
+pub use self::direction::KindDirections;
 pub use self::records::{
     BuiltInPrefix, DeleteMark, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch,
     RemoteOp, SavedQueryContent, Snapshot, TrackedItem,
