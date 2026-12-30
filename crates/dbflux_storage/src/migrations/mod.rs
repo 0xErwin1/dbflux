@@ -206,6 +206,7 @@ impl MigrationRegistry {
         registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry.register(mod_061_general_settings_error_toast_timeout::MigrationImpl);
         registry.register(mod_062_cfg_sync_directions::MigrationImpl);
+        registry.register(mod_063_connection_soft_references::MigrationImpl);
         registry
     }
 
@@ -566,6 +567,7 @@ mod mod_059_cfg_server_identity;
 mod mod_060_cfg_proxy_ca_certificate;
 mod mod_061_general_settings_error_toast_timeout;
 mod mod_062_cfg_sync_directions;
+mod mod_063_connection_soft_references;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -1541,6 +1543,7 @@ mod tests {
             "060_cfg_proxy_ca_certificate",
             "061_general_settings_error_toast_timeout",
             "062_cfg_sync_directions",
+            "063_connection_soft_references",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();
