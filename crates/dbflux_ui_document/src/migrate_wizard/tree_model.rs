@@ -182,6 +182,14 @@ impl TreeModel {
         }
     }
 
+    /// Moves the check of `asked` to `row`, the id the tree lists the same
+    /// table under.
+    pub fn move_check(&mut self, asked: &str, row: &SharedString) {
+        if self.checked.remove(asked) {
+            self.checked.insert(row.clone());
+        }
+    }
+
     pub fn is_checked(&self, id: &str) -> bool {
         self.checked.contains(id)
     }
