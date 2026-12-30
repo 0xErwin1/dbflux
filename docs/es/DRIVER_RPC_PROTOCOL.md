@@ -465,7 +465,7 @@ Un host rechaza estas solicitudes en una sesión que negoció una versión menor
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-Una solicitud despachada al almacén que falla se responde con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén. En un canal de máquina enlazada, abrir una sesión en una región y los rechazos de política de la máquina pueden responder en cambio con errores externos del operador, como `invalid_request` o `read_only`.
+Las operaciones despachadas al almacén informan de sus fracasos con `Failed { failure, refused }`: `failure` contiene el tipo del error, su mensaje y si se puede reintentar, y `refused` indica que una regla la rechazó antes de llamar al almacén. En un canal de máquina enlazada, una operación despachada cuyo túnel muere durante la solicitud, abrir una sesión en una región y los rechazos de política de la máquina pueden responder en cambio con errores externos del operador, como `connect_failed`, `invalid_request` o `read_only`.
 
 **Valores.** Un valor viaja solo en la respuesta de `GetValue` y en `PutValue` y `Create`, como `Text` (una cadena simple) o `Binary` (bytes sin codificar en el socket del driver, base64 donde los mensajes son JSON). Ambos lados lo guardan en tipos que `Debug` oculta y que se borran al liberarse. Una solicitud o respuesta lleva como máximo 1 MiB de valor. De los errores se eliminan los payloads, las descripciones y los valores de las etiquetas, no todo lo que envió la solicitud.
 

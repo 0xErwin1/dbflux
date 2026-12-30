@@ -614,8 +614,33 @@ impl dbflux_core::StreamDialer for DyingHop {
 }
 
 /// Makes the session's hop report dead once the store call toggles it.
-fn arm_dead_hop(harness: &Harness, session: &str) {
-    let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+struct LateDyingHop(std::sync::atomic::AtomicUsize);
+
+impl dbflux_core::StreamDialer for LateDyingHop {
+    fn dial(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> Result<dbflux_core::ProvidedStream, dbflux_core::DbError> {
+        Err(dbflux_core::DbError::connection_failed("the hop is gone"))
+    }
+
+    fn route(&self) -> dbflux_core::TransportRoute {
+        dbflux_core::TransportRoute {
+            kind: dbflux_core::TransportKind::Proxy,
+            via: "proxy test".to_string(),
+        }
+    }
+
+    fn failure(&self) -> Option<String> {
+        let seen = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (seen > 0).then(|| "the hop died".to_string())
+    }
+}
+
+/// Installs a hop that looks healthy while the request's connection is
+/// checked, then reports dead when dispatch checks the outcome.
+fn arm_late_dying_hop(harness: &Harness, session: &str) {
     let operator = harness
         .server
         .sessions
@@ -627,8 +652,9 @@ fn arm_dead_hop(harness: &Harness, session: &str) {
     *operator
         .lease
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(std::sync::Arc::new(DyingHop(dead)));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(
+        LateDyingHop(std::sync::atomic::AtomicUsize::new(0)),
+    ));
 }
 
 fn arm_dying_hop(harness: &Harness, session: &str) {
@@ -980,7 +1006,8 @@ async fn a_store_error_or_panic_never_puts_its_words_in_a_row_or_a_reply() {
 #[tokio::test]
 async fn a_refused_store_reply_survives_a_dead_hop() {
     let (harness, mut peer, session) = open(setup()).await;
-    arm_dead_hop(&harness, &session);
+    send(&mut peer, &session, json!("Stores")).await;
+    arm_late_dying_hop(&harness, &session);
 
     let request = json!({"Delete": {"store_id": FLAT, "request": {
         "Irreversible": {"name": "app/db", "confirmation": "app/db"},

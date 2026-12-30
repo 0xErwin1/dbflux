@@ -323,7 +323,7 @@ A host refuses these requests on a session that negotiated an older minor with `
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-A dispatched store request that fails is answered with `Failed { failure, refused }`: `failure` holds the kind of the error, its message and whether it may be retried, and `refused` says a rule turned it down before the store was called. On a linked-machine channel, opening a session in a region and machine policy refusals can instead return outer operator errors such as `invalid_request` or `read_only`.
+Dispatched store operations report failures as `Failed { failure, refused }`: `failure` holds the kind of the error, its message and whether it may be retried, and `refused` says a rule turned it down before the store was called. On a linked-machine channel, a dispatched operation whose tunnel dies during the request, opening a session in a region, and machine policy refusals can instead return outer operator errors such as `connect_failed`, `invalid_request` or `read_only`.
 
 **Values.** A value travels only in `GetValue`'s answer and in `PutValue` and `Create`, as `Text` (a plain string) or `Binary` (raw bytes on the driver socket, base64 where the messages are JSON). Both sides hold it in types that are redacted from `Debug` and wiped on drop. A request or answer carries at most 1 MiB of value. Errors are scrubbed of payloads, descriptions and tag values, not of everything the request sent.
 

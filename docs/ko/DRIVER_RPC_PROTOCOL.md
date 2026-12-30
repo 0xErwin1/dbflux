@@ -323,7 +323,7 @@ v1.12는 객체를 청크 단위로 읽고 씁니다. 변형은 `ObjectStore` �
 | `UpdateRotation { store_id, update }` | `RotationChanged { change }` |
 | `UpdateDescription { store_id, update }` | `DescriptionChanged { change }` |
 
-디스패치된 저장소 요청이 실패하면 `Failed { failure, refused }`로 응답합니다. `failure`에는 오류의 종류, 메시지, 재시도 가능 여부가 담기고, `refused`는 저장소를 호출하기 전에 규칙이 요청을 거부했음을 뜻합니다. 연결된 머신 채널에서는 리전에서 세션을 여는 요청과 머신 정책 거부가 대신 `invalid_request` 또는 `read_only` 같은 외부 오퍼레이터 오류로 응답할 수 있습니다.
+디스패치된 저장소 작업은 실패를 `Failed { failure, refused }`로 보고합니다. `failure`에는 오류의 종류, 메시지, 재시도 가능 여부가 담기고, `refused`는 저장소를 호출하기 전에 규칙이 요청을 거부했음을 뜻합니다. 연결된 머신 채널에서는 요청 중 터널이 끊긴 디스패치된 작업, 리전에서 세션을 여는 요청, 머신 정책 거부가 대신 `connect_failed`, `invalid_request` 또는 `read_only` 같은 외부 오퍼레이터 오류로 응답할 수 있습니다.
 
 **값.** 값은 `GetValue`의 응답과 `PutValue`, `Create`에서만 `Text`(일반 문자열) 또는 `Binary`(드라이버 소켓에서는 원시 바이트, 메시지가 JSON인 곳에서는 base64)로 전달됩니다. 양쪽 모두 `Debug`에서 가려지고 해제될 때 지워지는 타입에 값을 보관합니다. 요청이나 응답에 담기는 값은 최대 1 MiB입니다. 오류에서는 페이로드, 설명, 태그 값을 제거하며 요청이 보낸 모든 내용을 제거하지는 않습니다.
 
