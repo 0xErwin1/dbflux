@@ -3,6 +3,8 @@
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
 
 use dbflux_core::DbError;
 
@@ -10,10 +12,10 @@ const PREFIX: &str = "transfer-";
 
 pub(super) struct SpoolFile {
     path: PathBuf,
-    /// Held while the transfer lives, so another process that starts on this
+    /// Held until the file is removed, so another process that starts on this
     /// directory knows the file is not left over.
     #[cfg(unix)]
-    _held: Option<File>,
+    held: Mutex<Option<File>>,
 }
 
 impl SpoolFile {
@@ -45,7 +47,13 @@ impl SpoolFile {
         #[cfg(unix)]
         let opened = created.and_then(|file| {
             let held = hold(&file, lock).inspect_err(|_| remove(&path))?;
-            Ok((Self { path, _held: held }, file))
+            Ok((
+                Self {
+                    path,
+                    held: Mutex::new(held),
+                },
+                file,
+            ))
         });
 
         match opened {
@@ -61,6 +69,14 @@ impl SpoolFile {
     }
 
     pub(super) fn remove(&self) {
+        #[cfg(unix)]
+        {
+            let _held = self
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+        }
         remove(&self.path);
     }
 }

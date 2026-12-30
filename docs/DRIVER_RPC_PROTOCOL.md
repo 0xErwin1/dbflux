@@ -289,7 +289,7 @@ v1.12 reads and writes objects in chunks, appended to the inner `ObjectStore` en
 
 Content is raw bytes on the driver socket and base64 where the messages are JSON. A request or response carries at most 2 MiB of it.
 
-**Reading.** `range` is a half-open byte range, or none for the whole object, and is clamped to the object. `size` is the length of what is being read and `data` its first chunk; with no `transfer_id` that is all of it. Ask `ReadChunk` from the offset received until `size` bytes arrived. All chunks belong to one version of the object: when it changes in the middle, the read fails and nothing is mixed. A server whose store cannot read ranges copies the whole object to a temporary file first and answers `Preparing` until the copy is ready.
+**Reading.** `range` is a half-open byte range, or none for the whole object, and is clamped to the object. `size` is the length of what is being read and `data` its first chunk; with no `transfer_id` that is all of it. Ask `ReadChunk` from the offset received until `size` bytes arrived. All chunks belong to one version of the object: when it changes in the middle, the read fails and nothing is mixed. A server whose store cannot read ranges, or reports neither an ETag nor a date for the version it read, copies the whole object to a temporary file first and answers `Preparing` until the copy is ready.
 
 **Writing.** `WriteBegin` announces the size. Chunks arrive in order and wait in a temporary file on the serving side; nothing reaches the store before `WriteCommit`, which hands the whole file to `upload_object`. Send `WriteCommit` again while the answer is `Committing`. A commit under way cannot be given up.
 

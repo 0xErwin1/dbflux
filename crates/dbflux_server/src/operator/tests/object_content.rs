@@ -974,3 +974,69 @@ async fn a_rename_is_not_refused_by_its_own_copy() {
     machine.ask(copy("old", "new")).await.expect("copied");
     machine.ask(delete("old")).await.expect("deleted");
 }
+
+#[tokio::test]
+async fn a_read_refused_before_admission_keeps_its_request_level_row() {
+    let mut machine = Machine::start_with(ProfileSetup {
+        transfer_limits: Some(TransferLimits {
+            max_object_bytes: 4,
+            ..limits()
+        }),
+        ..ProfileSetup::default()
+    })
+    .await;
+    machine.put("k", b"0123456789");
+    machine
+        .harness
+        .database
+        .bucket
+        .no_ranges
+        .store(true, Ordering::SeqCst);
+
+    let failure = machine.read("k", None).await.expect_err("too large");
+
+    assert!(failure.contains("larger"), "{failure}");
+    let rows = machine.rows("k").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("failure"), "{rows:?}");
+}
+
+#[tokio::test]
+async fn a_copied_read_that_cannot_start_has_one_audit_row() {
+    let mut machine = Machine::start().await;
+    for index in 0..8 {
+        let key = format!("copy-{index}");
+        machine.put(&key, b"0123456789");
+        machine
+            .harness
+            .database
+            .bucket
+            .no_ranges
+            .store(true, Ordering::SeqCst);
+        machine
+            .harness
+            .database
+            .bucket
+            .refuse_download
+            .store(true, Ordering::SeqCst);
+
+        let failure = machine.read(&key, None).await.expect_err("download failed");
+
+        assert!(failure.contains("refused the download"), "{failure}");
+        let rows = machine.rows(&key).await;
+        assert_eq!(rows.len(), 1, "{key}: {rows:?}");
+        assert!(rows[0].contains("failure"), "{key}: {rows:?}");
+        machine
+            .harness
+            .database
+            .bucket
+            .no_ranges
+            .store(false, Ordering::SeqCst);
+        machine
+            .harness
+            .database
+            .bucket
+            .refuse_download
+            .store(false, Ordering::SeqCst);
+    }
+}

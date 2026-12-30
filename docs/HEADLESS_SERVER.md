@@ -1789,12 +1789,14 @@ deleted.
 
 What waits on the server:
 
-- A read of an S3 object holds nothing but the chunk being sent, so it has no size
-  limit. Each chunk is a `GetObject` of its own, conditional on the object's `ETag`.
+- A read of an S3 object whose store names the version it read holds nothing but the
+  chunk being sent, so it has no size limit. Each chunk is a `GetObject` of its own,
+  conditional on that version.
 - A write waits in a file under `object-transfers/` in the server's data directory,
   readable by the server's user only, and is sent to the store with one `PutObject`
   when it is complete. That needs as much free disk as the object.
-- A store that cannot read ranges is copied there first.
+- A store that cannot read ranges, or reports neither an ETag nor a date, is copied there
+  first.
 
 An object written, or copied for reading, is at most 5 GiB, the largest a local upload
 takes too; a larger one is refused before anything is sent. A connection may have 8

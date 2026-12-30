@@ -72,7 +72,7 @@ impl OperatorServer {
         request: ObjectStoreRequest,
         row: TransferRow,
         refused: Option<String>,
-    ) -> (Result<Answer, ChannelError>, Option<String>) {
+    ) -> (Result<Answer, ChannelError>, Option<String>, bool) {
         let recorder = self.transfer_recorder(Arc::clone(session), row);
         let transfers = Arc::clone(&self.transfers);
 
@@ -89,18 +89,23 @@ impl OperatorServer {
         })
         .await;
 
-        let (body, notice) = match handled {
+        let (body, notice, recorded) = match handled {
             Ok(Ok(handled)) => (
                 DriverResponseBody::ObjectStore(handled.response),
                 handled.notice,
+                false,
             ),
-            Ok(Err(failure)) => (db_error_response(&failure.error), failure.notice),
+            Ok(Err(failure)) => (
+                db_error_response(&failure.error),
+                failure.notice,
+                failure.recorded,
+            ),
             Err(error) => {
                 let failure = ChannelError::new(error_code::INTERNAL, error.to_string());
-                return (Err(failure), None);
+                return (Err(failure), None, false);
             }
         };
-        (Ok(Answer { body, page: None }), notice)
+        (Ok(Answer { body, page: None }), notice, recorded)
     }
 
     /// Why a write that began may no longer be stored: the profile became

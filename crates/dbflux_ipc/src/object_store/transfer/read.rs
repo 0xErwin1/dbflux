@@ -72,6 +72,7 @@ impl ObjectTransfers {
         mut subject: Subject,
         range: Option<(u64, u64)>,
     ) -> Result<Handled, TransferFailure> {
+        self.ensure_open(&subject.owner)?;
         let store = store_of(connection.as_ref())?;
         let version = store.head_object(&subject.bucket, &subject.key)?;
         let (start, end) = range.unwrap_or((0, version.size_bytes));
@@ -80,7 +81,10 @@ impl ObjectTransfers {
         subject.size = end - start;
 
         // Nothing to read needs no copy: it is answered, and over, at once.
-        if !store.supports_range_reads() && subject.size > 0 {
+        // A store that cannot name the version it read cannot be pinned to it
+        // across chunks either, so the whole object is copied first.
+        let pinned = version.etag.is_some() || version.last_modified.is_some();
+        if (!store.supports_range_reads() || !pinned) && subject.size > 0 {
             return self.begin_copy(connection, subject, &version, start);
         }
 

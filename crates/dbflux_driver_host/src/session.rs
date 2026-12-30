@@ -16,21 +16,28 @@ use uuid::Uuid;
 pub(crate) struct SessionManager {
     /// Shared with the threads of a transfer that reads or writes through one.
     sessions: HashMap<Uuid, Arc<dyn Connection>>,
+    transfers: Arc<ObjectTransfers>,
 }
 
 impl SessionManager {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(transfers: Arc<ObjectTransfers>) -> Self {
         Self {
             sessions: HashMap::new(),
+            transfers,
         }
     }
 
     pub(crate) fn insert(&mut self, id: Uuid, connection: Box<dyn Connection>) {
         self.sessions.insert(id, Arc::from(connection));
+        self.transfers.open_owner(&id.to_string());
     }
 
     pub(crate) fn remove(&mut self, id: &Uuid) -> Option<Arc<dyn Connection>> {
-        self.sessions.remove(id)
+        let connection = self.sessions.remove(id);
+        if connection.is_some() {
+            self.transfers.close_owner(&id.to_string());
+        }
+        connection
     }
 
     pub(crate) fn get(&self, id: &Uuid) -> Option<&Arc<dyn Connection>> {

@@ -19,7 +19,7 @@ pub(super) struct Write {
     content_type: Option<String>,
     file: Arc<SpoolFile>,
     /// The open file and how much of the object it holds.
-    pub(super) written: Mutex<(std::fs::File, u64)>,
+    pub(super) written: Mutex<(Option<std::fs::File>, u64)>,
     commit: Mutex<Option<Arc<Job>>>,
 }
 
@@ -32,7 +32,14 @@ impl Write {
         lock(&self.commit).is_some()
     }
 
+    /// Closes the writing handle so no open file holds the spool's blocks.
+    pub(super) fn close_handle(&self) {
+        let mut written = lock(&self.written);
+        written.0 = None;
+    }
+
     pub(super) fn remove_file(&self) {
+        self.close_handle();
         self.file.remove();
     }
 
@@ -50,6 +57,11 @@ impl Write {
                 "a chunk did not continue the content announced for this write",
             ));
         }
+        let Some(file) = file.as_mut() else {
+            return Err(DbError::query_failed(
+                "the write's temporary file was already closed",
+            ));
+        };
         file.write_all(data).map_err(|error| {
             DbError::query_failed(format!("the server could not keep the content: {error}"))
         })?;
@@ -66,6 +78,7 @@ impl ObjectTransfers {
         subject: Subject,
         content_type: Option<String>,
     ) -> Result<Handled, DbError> {
+        self.ensure_open(&subject.owner)?;
         if !store_of(connection.as_ref())?.supports_content_writes() {
             return Err(DbError::NotSupported(
                 "this connection's driver cannot write object content".to_string(),
@@ -84,7 +97,7 @@ impl ObjectTransfers {
             connection: Arc::clone(connection),
             content_type,
             file: Arc::new(file),
-            written: Mutex::new((handle, 0)),
+            written: Mutex::new((Some(handle), 0)),
             commit: Mutex::new(None),
         };
         let id = self.admit(Transfer::new(subject, size, Work::Write(write)))?;
@@ -138,6 +151,7 @@ impl ObjectTransfers {
                     Err(error) => Err(TransferFailure {
                         error,
                         notice: job.notice(),
+                        recorded: true,
                     }),
                 }
             }
@@ -185,6 +199,7 @@ impl ObjectTransfers {
 
         match prepared {
             Ok(job) => {
+                write.close_handle();
                 self.upload(id, transfer, write, Arc::clone(&job));
                 Ok(job)
             }

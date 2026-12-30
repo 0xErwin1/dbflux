@@ -4,7 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -24,8 +24,10 @@ const OBJECT: &[u8] = b"0123456789abcdef";
 #[derive(Default)]
 struct Store {
     uploads: Mutex<usize>,
+    downloads: AtomicUsize,
     panics: AtomicBool,
     no_ranges: AtomicBool,
+    no_version: AtomicBool,
 }
 
 fn not_here<T>() -> Result<T, DbError> {
@@ -78,12 +80,13 @@ impl ObjectStoreConnection for Store {
         not_here()
     }
     fn head_object(&self, _bucket: &str, key: &str) -> Result<ObjectMetadata, DbError> {
+        let no_version = self.no_version.load(Ordering::SeqCst);
         Ok(ObjectMetadata {
             key: key.to_string(),
             size_bytes: OBJECT.len() as u64,
             content_type: None,
             last_modified: None,
-            etag: Some("1".to_string()),
+            etag: (!no_version).then(|| "1".to_string()),
             storage_class: None,
             encryption: None,
             version_count: None,
@@ -103,8 +106,11 @@ impl ObjectStoreConnection for Store {
     ) -> Result<Vec<u8>, DbError> {
         Ok(OBJECT[range.start as usize..range.end as usize].to_vec())
     }
-    fn download_object(&self, _bucket: &str, _key: &str, _dest: &Path) -> Result<u64, DbError> {
-        not_here()
+    fn download_object(&self, _bucket: &str, _key: &str, dest: &Path) -> Result<u64, DbError> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        std::fs::write(dest, OBJECT)
+            .map_err(|error| DbError::query_failed(format!("could not write: {error}")))?;
+        Ok(OBJECT.len() as u64)
     }
     fn put_object(
         &self,
@@ -185,7 +191,7 @@ struct Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.transfers.close_all();
-        if let Err(error) = std::fs::remove_dir(&self.directory)
+        if let Err(error) = std::fs::remove_dir_all(&self.directory)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             log::warn!("the test directory stayed: {error}");
@@ -206,10 +212,12 @@ impl Fixture {
         let store = Arc::new(Store::default());
         let directory =
             std::env::temp_dir().join(format!("dbflux-transfer-test-{}", Uuid::new_v4()));
+        let transfers = ObjectTransfers::new(directory.clone(), limits);
+        transfers.open_owner("session");
         Self {
             connection: store.clone(),
             store,
-            transfers: ObjectTransfers::new(directory.clone(), limits),
+            transfers,
             directory,
             records: Arc::default(),
         }
@@ -241,8 +249,17 @@ impl Fixture {
         request: Request,
         notice: Option<&str>,
     ) -> Result<Handled, super::TransferFailure> {
+        self.ask_as("session", request, notice)
+    }
+
+    fn ask_as(
+        &self,
+        owner: &str,
+        request: Request,
+        notice: Option<&str>,
+    ) -> Result<Handled, super::TransferFailure> {
         self.transfers
-            .handle("session", &self.connection, request, self.recorder(notice))
+            .handle(owner, &self.connection, request, self.recorder(notice))
     }
 
     fn begin_write(&self, notice: Option<&str>) -> Uuid {
@@ -457,6 +474,7 @@ fn a_copy_whose_thread_cannot_start_fails_at_once_and_leaves_nothing() {
     );
 
     assert!(read.is_err(), "the copy did not start");
+    assert_eq!(fixture.store.downloads.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.records().len(), 1);
     assert_eq!(files(&fixture.directory), 0);
 }
@@ -648,4 +666,218 @@ fn nothing_is_reserved_after_the_server_stopped() {
     });
 
     assert!(refused.is_err(), "a deletion was reserved after the stop");
+}
+
+/// A begin must come from an owner that opened a session.
+#[test]
+fn an_unknown_owner_cannot_begin_a_transfer() {
+    let fixture = Fixture::new();
+    let started = fixture.ask_as(
+        "stranger",
+        Request::WriteBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            content_type: None,
+            size: 3,
+        },
+        None,
+    );
+
+    assert!(started.is_err(), "an unknown owner began a transfer");
+    assert_eq!(files(&fixture.directory), 0);
+}
+
+/// The fence holds without a bounded list of closed owners.
+#[test]
+fn a_closed_owner_stays_refused_after_other_owners_come_and_go() {
+    let fixture = Fixture::new();
+    fixture.transfers.close_owner("session");
+    for index in 0..4096 {
+        let owner = format!("other-{index}");
+        fixture.transfers.open_owner(&owner);
+        fixture.transfers.close_owner(&owner);
+    }
+
+    let started = fixture.ask(
+        Request::WriteBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            content_type: None,
+            size: 3,
+        },
+        None,
+    );
+
+    assert!(
+        started.is_err(),
+        "a closed owner was admitted after eviction"
+    );
+}
+
+/// The file handles go before the reservation is freed and the row written.
+#[test]
+fn a_completed_upload_closes_its_file_before_recording() {
+    let fixture = Fixture::new();
+    let directory = fixture.directory.clone();
+    let open_at_record = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&open_at_record);
+    let recorder: TransferRecorder = Box::new(move |_end| {
+        *observed.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((open_handles_to(&directory), files(&directory)));
+        None
+    });
+    let request = Request::WriteBegin {
+        bucket: "b".to_string(),
+        key: "k".to_string(),
+        content_type: None,
+        size: 3,
+    };
+    let started = fixture
+        .transfers
+        .handle("session", &fixture.connection, request, recorder)
+        .expect("begin");
+    let ObjectStoreResponse::WriteStarted { transfer_id } = started.response else {
+        panic!("a write");
+    };
+    fixture.chunk(transfer_id, 0).expect("chunk");
+    fixture.commit(transfer_id).expect("commit");
+
+    let seen = *open_at_record
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(
+        seen,
+        Some((0, 0)),
+        "a file handle was still open when recorded"
+    );
+}
+
+/// A begin the quota refuses still retries the idle sweeper.
+#[test]
+fn a_begin_the_quota_refuses_retries_the_sweeper() {
+    let fixture = Fixture::with_limits(TransferLimits {
+        idle_timeout: Duration::from_millis(200),
+        max_per_owner: 1,
+        ..TransferLimits::default()
+    });
+    fixture.refuse_threads(true);
+    fixture.begin_write(None);
+    fixture.refuse_threads(false);
+
+    let refused = fixture.ask(
+        Request::WriteBegin {
+            bucket: "b".to_string(),
+            key: "k".to_string(),
+            content_type: None,
+            size: 3,
+        },
+        None,
+    );
+    assert!(
+        refused.is_err(),
+        "the quota did not refuse the second begin"
+    );
+    wait_for("the idle transfers' end", || files(&fixture.directory) == 0);
+    fixture.begin_write(None);
+}
+
+/// A store that names no version cannot be read in several ranges.
+#[test]
+fn a_read_of_several_chunks_without_a_version_copies_the_whole_object() {
+    let fixture = Fixture::with_limits(TransferLimits {
+        chunk_bytes: 4,
+        ..TransferLimits::default()
+    });
+    fixture.store.no_version.store(true, Ordering::SeqCst);
+
+    let read = fixture
+        .ask(
+            Request::ReadBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                range: None,
+            },
+            None,
+        )
+        .expect("read");
+    let ObjectStoreResponse::Preparing { transfer_id, size } = read.response else {
+        panic!("the read was not copied: {:?}", read.response);
+    };
+    let mut bytes = Vec::new();
+    while (bytes.len() as u64) < size {
+        let next = fixture
+            .ask(
+                Request::ReadChunk {
+                    transfer_id,
+                    offset: bytes.len() as u64,
+                },
+                None,
+            )
+            .expect("chunk");
+        match next.response {
+            ObjectStoreResponse::ReadData { data } => bytes.extend(data.0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    assert_eq!(bytes, OBJECT);
+    assert_eq!(fixture.store.downloads.load(Ordering::SeqCst), 1);
+    let records = fixture.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].1, 0);
+}
+
+#[test]
+fn an_empty_read_without_a_version_still_ends_at_once() {
+    let fixture = Fixture::new();
+    fixture.store.no_version.store(true, Ordering::SeqCst);
+
+    let read = fixture
+        .ask(
+            Request::ReadBegin {
+                bucket: "b".to_string(),
+                key: "k".to_string(),
+                range: Some((16, 17)),
+            },
+            None,
+        )
+        .expect("read");
+
+    assert!(
+        matches!(
+            read.response,
+            ObjectStoreResponse::ReadStarted {
+                transfer_id: None,
+                size: 0,
+                ..
+            }
+        ),
+        "{:?}",
+        read.response
+    );
+    assert_eq!(fixture.store.downloads.load(Ordering::SeqCst), 0);
+    assert_eq!(files(&fixture.directory), 0);
+    assert_eq!(fixture.records().len(), 1);
+}
+
+/// The handles of files still open in `directory`, where the platform shows them.
+fn open_handles_to(directory: &Path) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        std::fs::read_link(entry.path())
+                            .is_ok_and(|target| target.starts_with(directory))
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        files(directory)
+    }
 }

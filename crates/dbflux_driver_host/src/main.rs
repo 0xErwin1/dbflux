@@ -114,11 +114,11 @@ fn handle_connection(
     driver: &dyn DbDriver,
     expected_auth_token: Option<&str>,
 ) {
-    let mut sessions = SessionManager::new();
-    let mut negotiated_version = None;
     let transfer_directory =
         std::env::temp_dir().join(format!("dbflux-driver-host-{}", Uuid::new_v4()));
     let transfers = ObjectTransfers::new(transfer_directory.clone(), TransferLimits::default());
+    let mut sessions = SessionManager::new(Arc::clone(&transfers));
+    let mut negotiated_version = None;
 
     loop {
         let envelope: DriverRequestEnvelope = match framing::recv_msg(&mut stream) {
@@ -234,7 +234,6 @@ fn handle_connection(
 
             DriverRequestBody::CloseSession => {
                 if let Some(sid) = session_id {
-                    transfers.close_owner(&sid.to_string());
                     match sessions.remove(&sid) {
                         Some(conn) => match session::close(conn) {
                             Ok(()) => DriverResponseEnvelope::ok(

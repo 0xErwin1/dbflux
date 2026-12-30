@@ -15,7 +15,7 @@ mod reserve;
 mod spool;
 mod write;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -30,11 +30,6 @@ use self::spool::SpoolFile;
 use super::{CONTENT_CHUNK_BYTES, ObjectStoreRequest, ObjectStoreResponse};
 
 const GIB: u64 = 1024 * 1024 * 1024;
-
-/// How many closed sessions are remembered, to refuse a begin that was
-/// admitted before its session closed and arrives after. Far more than can
-/// close while one request is on its way here.
-const CLOSED_OWNERS_KEPT: usize = 4096;
 
 /// How often idle transfers are looked for, at most.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -117,6 +112,8 @@ impl Handled {
 pub struct TransferFailure {
     pub error: DbError,
     pub notice: Option<String>,
+    /// Whether the transfer's own recorder already wrote its end row.
+    pub recorded: bool,
 }
 
 impl From<DbError> for TransferFailure {
@@ -124,6 +121,7 @@ impl From<DbError> for TransferFailure {
         Self {
             error,
             notice: None,
+            recorded: false,
         }
     }
 }
@@ -147,8 +145,8 @@ struct State {
     sweeping: bool,
     /// What the changes under way claim, besides the uploads.
     reserved: HashMap<Uuid, Claims>,
-    /// The sessions that closed last, oldest first.
-    closed: VecDeque<String>,
+    /// The sessions that are open, so a begin from any other owner is refused.
+    open: HashSet<String>,
     stopped: bool,
 }
 
@@ -388,6 +386,23 @@ impl ObjectTransfers {
         &self.directory
     }
 
+    /// Registers `owner` as an open session, so its transfers may begin.
+    pub fn open_owner(&self, owner: &str) {
+        lock(&self.state).open.insert(owner.to_string());
+    }
+
+    /// Refuses a begin from an owner whose session is not open.
+    #[allow(clippy::result_large_err)]
+    fn ensure_open(&self, owner: &str) -> Result<(), DbError> {
+        let state = lock(&self.state);
+        if state.stopped || !state.open.contains(owner) {
+            return Err(DbError::query_failed(
+                "the session is closed, so nothing was started".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Ends a write whose profile no longer allows it, before it is committed.
     /// `None` when there is no such write, or its upload already started.
     pub fn refuse_commit(&self, owner: &str, id: Uuid, reason: &str) -> Option<TransferFailure> {
@@ -400,6 +415,7 @@ impl ObjectTransfers {
         Some(TransferFailure {
             notice: transfer.finish(reason.to_string()),
             error: DbError::query_failed(reason.to_string()),
+            recorded: true,
         })
     }
 
@@ -482,7 +498,10 @@ impl ObjectTransfers {
         let refused = |message: String| Err(DbError::query_failed(message));
 
         let mut state = lock(&self.state);
-        if state.stopped || state.closed.contains(owner) {
+        if !state.sweeping {
+            state.sweeping = self.sweep_while_busy();
+        }
+        if state.stopped || !state.open.contains(owner) {
             return refused("the session is closed, so nothing was started".to_string());
         }
         let held = |of_owner: bool| {
@@ -528,9 +547,6 @@ impl ObjectTransfers {
 
         let id = Uuid::new_v4();
         state.transfers.insert(id, transfer);
-        if !state.sweeping {
-            state.sweeping = self.sweep_while_busy();
-        }
         Ok(id)
     }
 
@@ -552,11 +568,16 @@ impl ObjectTransfers {
     /// Ends the transfer `id` with `error`, which its record and the caller
     /// get. A write the store already has goes on and records its own end.
     fn fail(&self, id: Uuid, error: DbError) -> TransferFailure {
-        let notice = self
+        let ended = self
             .take(|held, transfer| held == id && !transfer.committing())
-            .pop()
-            .and_then(|transfer| transfer.finish(error.to_string()));
-        TransferFailure { error, notice }
+            .pop();
+        let recorded = ended.is_some();
+        let notice = ended.and_then(|transfer| transfer.finish(error.to_string()));
+        TransferFailure {
+            error,
+            notice,
+            recorded,
+        }
     }
 
     /// A client gives a transfer up. A commit under way goes on: the store may
@@ -579,7 +600,13 @@ impl ObjectTransfers {
     /// Ends every transfer `matching` picks and returns them. One whose thread
     /// is in a store call stays, abandoned, until that call returns.
     fn take(&self, matching: impl Fn(Uuid, &Transfer) -> bool) -> Vec<Arc<Transfer>> {
-        let mut state = lock(&self.state);
+        Self::take_in(&mut lock(&self.state), matching)
+    }
+
+    fn take_in(
+        state: &mut State,
+        matching: impl Fn(Uuid, &Transfer) -> bool,
+    ) -> Vec<Arc<Transfer>> {
         let ids: Vec<Uuid> = state
             .transfers
             .iter()
@@ -614,17 +641,14 @@ impl ObjectTransfers {
     /// Ends the transfers of `owner`, whose session is over. A commit under
     /// way goes on and records its own outcome. Blocking.
     pub fn close_owner(&self, owner: &str) {
-        // Marked before the sweep, under the lock `admit` takes: a begin is
-        // either swept or refused.
-        {
+        // Closed and swept under the lock `admit` takes: a begin is either
+        // swept or refused.
+        let ended = {
             let mut state = lock(&self.state);
-            if state.closed.len() == CLOSED_OWNERS_KEPT {
-                state.closed.pop_front();
-            }
-            state.closed.push_back(owner.to_string());
+            state.open.remove(owner);
             state.recorded.retain(|read| read.owner != owner);
-        }
-        let ended = self.take(|_, transfer| transfer.subject.owner == owner);
+            Self::take_in(&mut state, |_, transfer| transfer.subject.owner == owner)
+        };
         for transfer in ended.iter().filter(|transfer| !transfer.committing()) {
             transfer.finish("the session ended before the transfer finished".to_string());
         }
@@ -635,6 +659,8 @@ impl ObjectTransfers {
         let ended: Vec<Arc<Transfer>> = {
             let mut state = lock(&self.state);
             state.stopped = true;
+            state.open.clear();
+            state.recorded.clear();
             state
                 .transfers
                 .drain()

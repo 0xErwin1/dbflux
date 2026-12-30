@@ -161,6 +161,12 @@ impl AuditPlan {
     }
 }
 
+/// Whether the dispatch writes the request-level audit row. A transfer that
+/// recorded its own end does not get a second row.
+fn records_request_row(audit: &AuditPlan, failed: bool, recorded: bool) -> bool {
+    audit.audited && !(audit.ends_with_transfer && (!failed || recorded))
+}
+
 /// A request's way through the cancellable stage: what it will do, or why it
 /// will not.
 struct Planned {
@@ -534,6 +540,7 @@ impl OperatorServer {
         } = prepared;
         let Planned { ready, mut audit } = planned;
         let mut transfer_notice = None;
+        let mut transfer_recorded = false;
         let outcome = match ready {
             Ok(Ready::Transfer {
                 connection,
@@ -542,10 +549,11 @@ impl OperatorServer {
                 refused,
             }) => {
                 let row = transfer::TransferRow::new(identity.uid, &profile, &audit, confirmation);
-                let (outcome, notice) = self
+                let (outcome, notice, recorded) = self
                     .run_transfer(&session, session_id, connection, request, row, refused)
                     .await;
                 transfer_notice = notice;
+                transfer_recorded = recorded;
                 outcome
             }
             Ok(ready) => self.run_ready(&session, features, ready).await,
@@ -577,7 +585,7 @@ impl OperatorServer {
             Ok(_) => (None, None),
             Err(failure) => (Some(failure.code), Some(failure.message.clone())),
         };
-        let records_here = audit.audited && !(audit.ends_with_transfer && failure_code.is_none());
+        let records_here = records_request_row(&audit, failure_code.is_some(), transfer_recorded);
         let audit_unavailable = if records_here {
             self.record_statement(
                 identity.uid,
@@ -858,3 +866,6 @@ impl OperatorServer {
             .map_err(|error| ChannelError::new(error_code::INTERNAL, error.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests;

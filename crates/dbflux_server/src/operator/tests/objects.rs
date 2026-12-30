@@ -28,6 +28,7 @@ pub(super) struct Bucket {
     replacement: Mutex<Option<(usize, Vec<u8>)>>,
     pub(super) no_ranges: AtomicBool,
     pub(super) refuse_upload: AtomicBool,
+    pub(super) refuse_download: AtomicBool,
     pub(super) panic_in_transfer: AtomicBool,
     pub(super) no_writes: AtomicBool,
     upload_gate: Mutex<Option<Receiver<()>>>,
@@ -180,6 +181,9 @@ impl ObjectStoreConnection for FakeConnection {
             .panic_in_transfer
             .load(Ordering::SeqCst);
         assert!(!panics, "the driver panics");
+        if self.database.bucket.refuse_download.load(Ordering::SeqCst) {
+            return Err(DbError::query_failed("the store refused the download"));
+        }
         let bytes = self.database.bucket.read(key).unwrap_or_default();
         self.database.bucket.count_read(key);
         std::fs::write(dest, &bytes).map_err(|error| DbError::query_failed(error.to_string()))?;
