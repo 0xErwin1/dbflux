@@ -38,7 +38,7 @@ pub const INPUT_CONTEXT: &str = "Input";
 /// Text field built on `gpui_component::input::Input`.
 ///
 /// With `appearance` on (the default) the field draws the chamfered shape
-/// itself: the ground fill, a 1 px line on the straight edges and, while the
+/// itself: the ground fill, a 1 px line along the outline and, while the
 /// field holds keyboard focus, an inset tint ring that follows the cut. The
 /// inner `gpui_component` input is borderless and transparent. With
 /// `appearance` off only the bare editable text is drawn, for hosts that
@@ -496,7 +496,7 @@ pub(crate) fn field_border(error: bool, cx: &App) -> Hsla {
 }
 
 /// The chamfered shape behind a text field: `fill` with a 1 px `border` line
-/// on the straight edges, the inset tint focus ring when `focused`, and the
+/// along the outline, the inset tint focus ring when `focused`, and the
 /// rest fill at `Fields::DISABLED_OPACITY` when `disabled`.
 pub(crate) fn field_shape(
     fill: Hsla,

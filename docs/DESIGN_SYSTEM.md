@@ -84,6 +84,10 @@ a database or a design board: a source-scanning guardrail in
   command search field and the notification bell draw. Without it they use
   gpui-component's `Search` and `Bell`; DBFlux installs its own `AppIcon`s
   with `install_shell_icons`.
+- **Its context menu icons.** `composites::install_popup_menu_look` draws the
+  popup menus gpui-component opens on its own (the context menu of an input or
+  an editor) as `menu_frame` and `menu_row`; the product names the icon of each
+  action. macOS and Windows show that menu as a system menu instead.
 - **Its text.** `bolt::strings` holds two function pointers, one for a key and
   one for a key with named arguments (`%{name}`). The catalogue, the locale and
   the placeholder replacement all stay in the product's own functions.

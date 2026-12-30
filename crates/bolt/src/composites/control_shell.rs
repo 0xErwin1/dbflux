@@ -25,7 +25,7 @@ pub(crate) fn control_shell_metrics() -> ControlShellMetrics {
 
 /// Wraps a frameless control (a toolbar-style `Dropdown`, an `Input` with
 /// `appearance(false)`) in the select field shape: a raised chamfered field
-/// with a 1 px line on its straight edges, `Fields::HEIGHT` tall.
+/// with a 1 px line along its outline, `Fields::HEIGHT` tall.
 pub fn control_shell(child: impl IntoElement, cx: &App) -> gpui::Div {
     let theme = cx.theme();
     let metrics = control_shell_metrics();

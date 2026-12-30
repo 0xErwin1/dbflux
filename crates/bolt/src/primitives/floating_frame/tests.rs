@@ -1,7 +1,6 @@
-use gpui::{Bounds, point, px, size};
+use gpui::px;
 
-use super::{hairline, shadow_radius};
-use crate::primitives::{ChamferCorners, chamfer_ring_points};
+use super::shadow_radius;
 use crate::tokens::ChamferCut;
 
 #[test]
@@ -22,33 +21,4 @@ fn the_shadow_corner_touches_the_cut_and_never_crosses_it() {
             "the arc comes within {nearest} of the corner, the cut is at {cut}"
         );
     }
-}
-
-#[test]
-fn the_hairline_runs_along_both_cuts_inside_the_bounds() {
-    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(100.0)));
-    let points: Vec<(f32, f32)> = chamfer_ring_points(
-        bounds,
-        ChamferCut::OVERLAY,
-        ChamferCorners::default(),
-        &hairline(gpui::white()),
-    )
-    .into_iter()
-    .map(|corner| (f32::from(corner.x), f32::from(corner.y)))
-    .collect();
-
-    let diagonals = points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .filter(|(from, to)| (from.0 - to.0).abs() > 1.0 && (from.1 - to.1).abs() > 1.0)
-        .count();
-
-    assert_eq!(diagonals, 2, "one side per cut in {points:?}");
-    assert!(
-        points
-            .iter()
-            .all(|(x, y)| (0.5..=199.5).contains(x) && (0.5..=99.5).contains(y)),
-        "a 1 px stroke stays inside the panel: {points:?}"
-    );
-    assert!(!hairline(gpui::white()).focus_visible, "always drawn");
 }

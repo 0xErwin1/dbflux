@@ -104,6 +104,7 @@ pub fn init(cx: &mut App) {
     crate::vim::install_vim_seams(cx);
     crate::modals::modal::install_modal_seams(cx);
     crate::composites::install_shell_icons(cx);
+    crate::composites::install_popup_menu_look(cx);
     apply_theme(ThemeSetting::Dark, AppStyle::Default, None, cx);
 }
 

@@ -8,10 +8,10 @@ use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_fle
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
     Action, Anchor, AnyElement, App, AppContext, AvailableSpace, Bounds, Context, DismissEvent,
-    Edges, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyBinding, ParentElement, Pixels, Rems, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, canvas, deferred, div,
-    prelude::FluentBuilder, px, rems,
+    Div, Edges, Entity, EventEmitter, FocusHandle, Focusable, Global, InteractiveElement,
+    IntoElement, KeyBinding, ParentElement, Pixels, Rems, Render, Role, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, WeakEntity, Window, anchored,
+    canvas, deferred, div, prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, Half, MouseDownEvent, OwnedMenuItem, Point, Subscription};
 use gpui_base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt as _};
@@ -40,6 +40,37 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("left", SelectLeft, Some(CONTEXT)),
         KeyBinding::new("right", SelectRight, Some(CONTEXT)),
     ]);
+}
+
+/// How the application draws popup menus, in place of the theme's popover.
+///
+/// Set it as a global. The menu keeps its navigation, focus, dismissal and
+/// action dispatch; labels, custom elements and submenu rows keep their own
+/// drawing inside the application's frame.
+#[derive(Clone)]
+pub struct PopupMenuLook {
+    /// Draws the frame on the menu's element: fill, edge, shadow and padding.
+    pub frame: fn(Stateful<Div>, &App) -> Stateful<Div>,
+    /// Draws one row, highlight included.
+    pub row: Rc<dyn Fn(PopupMenuRow, &App) -> AnyElement>,
+}
+
+impl Global for PopupMenuLook {}
+
+/// A row for [`PopupMenuLook::row`] to draw.
+pub enum PopupMenuRow<'a> {
+    Separator,
+    Item {
+        index: usize,
+        label: SharedString,
+        action: Option<&'a dyn Action>,
+        shortcut: Option<SharedString>,
+        /// `Some` for an option, with whether it is chosen.
+        checked: Option<bool>,
+        disabled: bool,
+        danger: bool,
+        selected: bool,
+    },
 }
 
 /// An menu item in a popup menu.
@@ -1355,6 +1386,45 @@ impl PopupMenu {
         Some(item_icon(icon))
     }
 
+    /// The row drawn by the application's [`PopupMenuLook`], or `None` when it
+    /// installed none or leaves this kind of row to the menu.
+    fn render_look_row(
+        &self,
+        ix: usize,
+        item: &PopupMenuItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let look = cx.try_global::<PopupMenuLook>()?.clone();
+        let row = match item {
+            PopupMenuItem::Separator => PopupMenuRow::Separator,
+            PopupMenuItem::Item {
+                label,
+                action,
+                disabled,
+                danger,
+                is_link: false,
+                icon: None,
+                ..
+            } => PopupMenuRow::Item {
+                index: ix,
+                label: label.clone(),
+                action: action.as_deref(),
+                shortcut: self
+                    .render_key_binding(action.as_ref().map(|it| it.boxed_clone()), window, cx)
+                    .map(|key| key.text()),
+                checked: (item.is_checked() || self.checkable.contains(&ix))
+                    .then(|| item.is_checked()),
+                disabled: *disabled,
+                danger: *danger,
+                selected: self.selected_index == Some(ix),
+            },
+            _ => return None,
+        };
+
+        Some((look.row)(row, cx))
+    }
+
     fn render_item(
         &self,
         ix: usize,
@@ -1431,6 +1501,19 @@ impl PopupMenu {
             .checked(
                 (item.is_checked() || self.checkable.contains(&ix)).then(|| item.is_checked()),
             );
+
+        if let Some(row) = self.render_look_row(ix, item, window, cx) {
+            let this = this.bare().child(div().w_full().child(row));
+
+            return if clickable {
+                this.on_click(cx.listener(move |this, event, window, cx| {
+                    this.on_click(ix, event, window, cx)
+                }))
+            } else {
+                this.disabled(true)
+                    .when(item.is_separator(), |this| this.presentational())
+            };
+        }
 
         match item {
             PopupMenuItem::Separator => this
@@ -1763,6 +1846,8 @@ impl Render for PopupMenu {
             radius: cx.theme().radius.min(px(8.)),
         };
 
+        let look = cx.try_global::<PopupMenuLook>().cloned();
+
         v_flex()
             .id("popup-menu")
             .test_support()
@@ -1779,7 +1864,10 @@ impl Render for PopupMenu {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
-            .popover_style(cx)
+            .map(|this| match look.as_ref() {
+                Some(look) => (look.frame)(this, cx),
+                None => this.popover_style(cx),
+            })
             .text_color(cx.theme().popover_foreground)
             .relative()
             .occlude()
@@ -1788,6 +1876,7 @@ impl Render for PopupMenu {
                     .id("items")
                     .p_1()
                     .gap_y_0p5()
+                    .when(look.is_some(), |this| this.p_0().gap_y_0())
                     .min_w(rems(8.))
                     .when_some(self.min_width, |this, min_width| this.min_w(min_width))
                     .map(|this| match self.max_width {
