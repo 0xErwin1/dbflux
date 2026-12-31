@@ -759,8 +759,25 @@ async fn terminate_detached_processes_blocking(
     let state = state.clone();
     let target = connection_id.to_string();
     let label = connection_id.to_string();
-    match tokio::task::spawn_blocking(move || terminate_detached_processes(&state, &target)).await {
-        Ok(errors) => errors,
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let errors = terminate_detached_processes(&state, &target);
+        // As with the variant pass, a cancelled deadline drops the receiver;
+        // report late failures rather than dropping them with the link.
+        if let Err(errors) = result_sender.send(errors) {
+            for error in errors {
+                log::error!(
+                    "detached hook termination failed after its teardown deadline: {error}"
+                );
+            }
+        }
+    });
+    match worker.await {
+        Ok(()) => result_receiver.await.unwrap_or_else(|_| {
+            vec![format!(
+                "terminating detached hooks for '{label}' sent no outcome"
+            )]
+        }),
         Err(error) => vec![format!(
             "terminating detached hooks for '{label}' did not finish cleanly: {error}"
         )],

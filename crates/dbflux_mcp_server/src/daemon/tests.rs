@@ -240,12 +240,50 @@ async fn an_agent_socket_aggregate_closed_by_a_link_refusal_keeps_the_socket_pat
         Some(std::path::PathBuf::from(socket));
     *daemon.refusals.lock().expect("the refusals lock") =
         RefusalAudit::new(1, Duration::from_millis(200));
-    let agent_scope = super::request_rate::PeerScope::agent_socket(9, socket.into());
-    daemon.record_rate_refusal(&agent_scope).await;
-    daemon.record_rate_refusal(&agent_scope).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let opened = std::time::Instant::now();
+    {
+        let mut refusals = daemon.refusals.lock().expect("the refusals lock");
+        assert_eq!(
+            refusals.decide(9, super::request_rate::RATE_LIMITED, opened),
+            RefusalRecord::Row
+        );
+        assert_eq!(
+            refusals.decide(9, super::request_rate::RATE_LIMITED, opened),
+            RefusalRecord::Suppressed
+        );
+    }
     let link_scope = super::request_rate::PeerScope::operator_link(9, "claude");
-    daemon.record_rate_refusal(&link_scope).await;
+    let decision = {
+        let mut refusals = daemon.refusals.lock().expect("the refusals lock");
+        refusals.decide_scoped(
+            9,
+            super::request_rate::RATE_LIMITED,
+            Some("claude"),
+            opened + Duration::from_secs(1),
+        )
+    };
+    let closed = match decision {
+        RefusalRecord::RowAndSuppressed(closed) => closed,
+        other => panic!("the link refusal closes the window: {other:?}"),
+    };
+    assert!(
+        closed
+            .iter()
+            .any(|window| { window.operator_link.is_none() && window.suppressed == 1 })
+    );
+    for window in &closed {
+        daemon
+            .record_suppressed(
+                9,
+                std::path::Path::new(""),
+                window,
+                super::request_rate::RATE_LIMITED,
+            )
+            .await;
+    }
+    daemon
+        .record_rate_row(&link_scope, std::path::Path::new(""))
+        .await;
 
     let rows = daemon
         .state
