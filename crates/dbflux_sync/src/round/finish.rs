@@ -86,7 +86,7 @@ impl<S: CopyStore> Run<'_, S> {
         }
         let enabled = self.tracking.enabled()?;
         let kinds = self.choice_kinds.clone();
-        self.round.waiting = kind_steps_of(&self.account, &kinds, |name| {
+        let mut waiting: Vec<SyncCollection> = kind_steps_of(&self.account, &kinds, |name| {
             enabled
                 .iter()
                 .find(|kind| kind.collection.name() == name)
@@ -104,6 +104,10 @@ impl<S: CopyStore> Run<'_, S> {
             .flatten()
         })
         .collect();
+        // A kind whose both boxes are off is not synced here: no first sync of
+        // it is told as waiting.
+        waiting.retain(|collection| !self.both_off(*collection));
+        self.round.waiting = waiting;
 
         Ok(())
     }

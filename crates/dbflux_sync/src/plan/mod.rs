@@ -212,8 +212,7 @@ pub(crate) fn plan_with_kinds(
     kinds: &[&'static str],
     new_id: impl FnMut() -> String,
 ) -> Result<Plan, serde_json::Error> {
-    let mut read = read::read(incoming, local.snapshot, kinds)?;
-    keep_out_what_does_not_arrive(&mut read, local);
+    let read = read::read(incoming, local, kinds)?;
     let accounts = account_choices(&read, local)?;
     let left_alone = |collection: SyncCollection| {
         accounts
@@ -249,30 +248,6 @@ pub(crate) fn plan_with_kinds(
         notices,
         first_sync: planned.first_sync,
     })
-}
-
-/// The download of a kind is off on this desktop: what it never shared is
-/// neither added nor asked for again, and the first sync of the kind, which
-/// turning the download on waits for, brings it. An item that is already
-/// shared arrives as any other.
-fn keep_out_what_does_not_arrive(read: &mut read::Read, local: &Local<'_>) {
-    if !local
-        .directions
-        .iter()
-        .any(|(_, directions)| !directions.download)
-    {
-        return;
-    }
-
-    let known = items::synced_states(local.snapshot);
-    read.items.retain(|(collection, id), _| {
-        local
-            .directions
-            .iter()
-            .find(|(kind, _)| *kind == *collection)
-            .is_none_or(|(_, directions)| directions.download)
-            || known.contains_key(&(*collection, id.as_str()))
-    });
 }
 
 fn account_choices(

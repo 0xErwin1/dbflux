@@ -293,14 +293,27 @@ impl Engine {
     /// what they mean here: turning both off stops the kind on this desktop,
     /// keeping its items, and turning one on again makes the kind wait for
     /// the review of its first sync, as [`Preview`] and [`Engine::accept`]
-    /// give it. Nothing is written to the account.
+    /// give it. Nothing is written to the account. While the kind is being
+    /// deleted from the server the choices are saved without stopping the
+    /// kind, so that the deletion finishes: it turns the kind off here once
+    /// it is done, and the choices hold from then on.
     pub fn set_directions(
         &self,
         tracking: &ChangeTracking,
         collection: SyncCollection,
         directions: KindDirections,
     ) -> Result<(), RoundError> {
-        Ok(tracking.set_direction(collection, directions)?)
+        let enabled = tracking.enabled()?;
+        let saved = saved_choices(tracking, &known_kinds(&[]))?;
+        let deleting = being_deleted(&enabled, &saved).contains(&collection);
+
+        if deleting {
+            tracking.set_direction_without_stopping(collection, directions)?;
+        } else {
+            tracking.set_direction(collection, directions)?;
+        }
+
+        Ok(())
     }
 }
 

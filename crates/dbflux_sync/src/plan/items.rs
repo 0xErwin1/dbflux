@@ -50,6 +50,27 @@ pub(super) fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &st
     items.chain(pending).chain(gone).collect()
 }
 
+/// The records whose items are already on both sides: every item here, with
+/// its pending changes and delete marks, whatever the boxes of its kind
+/// say. One of them arrives even when the download is off, so that no copy
+/// goes its own way in silence.
+pub(super) fn known_here(snapshot: &Snapshot) -> HashSet<(SyncCollection, String)> {
+    let items = snapshot
+        .items
+        .iter()
+        .map(|item| (item.record.content.collection(), item.record.id.clone()));
+    let pending = snapshot
+        .pending
+        .iter()
+        .map(|change| (change.collection, change.record_id.clone()));
+    let gone = snapshot
+        .delete_marks
+        .iter()
+        .map(|mark| (mark.collection, mark.record_id.clone()));
+
+    items.chain(pending).chain(gone).collect()
+}
+
 /// What two items with other ids are one by.
 type Sameness = (SyncCollection, [String; 4]);
 

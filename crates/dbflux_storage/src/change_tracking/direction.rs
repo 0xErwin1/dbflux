@@ -56,7 +56,20 @@ impl ChangeTracking {
         collection: SyncCollection,
         directions: KindDirections,
     ) -> Result<(), StorageError> {
-        self.change_kinds(|conn| set_direction(conn, collection, directions))
+        self.change_kinds(|conn| set_direction(conn, collection, directions, true))
+    }
+
+    /// Saves the choices of one kind without changing the kind here: for one
+    /// that is being deleted from the server, which stopping the kind here
+    /// would cancel, leaving the rest of its records on the server. The
+    /// deletion turns the kind off here once it is done, and the choices
+    /// hold from then on.
+    pub fn set_direction_without_stopping(
+        &self,
+        collection: SyncCollection,
+        directions: KindDirections,
+    ) -> Result<(), StorageError> {
+        self.change_kinds(|conn| set_direction(conn, collection, directions, false))
     }
 }
 
@@ -67,6 +80,7 @@ fn set_direction(
     conn: &Connection,
     collection: SyncCollection,
     directions: KindDirections,
+    may_stop_the_kind: bool,
 ) -> Result<(), StorageError> {
     let saved = stored(conn, collection)?.unwrap_or_default();
     if saved == directions {
@@ -83,9 +97,10 @@ fn set_direction(
 
     // Turning both off stops the kind here; turning one on again waits for
     // the review of a first sync, which is what turning the kind on does.
+    // Neither happens while the kind is being deleted from the server.
     let both_off = !directions.upload && !directions.download;
     let again = (!saved.upload && directions.upload) || (!saved.download && directions.download);
-    if both_off || again {
+    if may_stop_the_kind && (both_off || again) {
         choice::disable(conn, collection)?;
     }
 

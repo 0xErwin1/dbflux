@@ -2,11 +2,11 @@
 //! choices are about items that are not shared yet; one that is already on
 //! both sides moves in both directions whatever they say.
 
-use super::decide::{account_choice, live, synced};
+use super::decide::{EVERY_TEXT, account_choice, every_live, live, synced};
 use super::*;
-use crate::body::Body;
+use crate::body::{Body, FORMAT};
 use crate::plan::FirstSyncCounts;
-use crate::plan::tests::{query_content, snippet_content};
+use crate::plan::tests::snippet_content;
 use dbflux_storage::KindDirections;
 
 /// The choices of one kind: both on, only upload, only download, both off.
@@ -37,6 +37,35 @@ impl Peer {
             .directions(&self.device.tracking)
             .expect("the choices of this device")
     }
+}
+
+/// The record id the account holds the snippet `id` under.
+fn record_id_of(world: &World, peer: &Peer, id: &str) -> String {
+    let records = Records::of(peer.machine.host(world), world.space_of()).expect("records");
+    let mut replica = peer.machine.replica(world);
+    let mut session = peer.machine.session(world);
+    records
+        .record_id(&mut replica, &mut session, &header("snippet", id, FORMAT))
+        .expect("record id")
+        .to_string()
+}
+
+/// The server does not give the envelope of one record, which keeps a
+/// deletion under way until the server is honest again.
+fn withhold(world: &World, id: String) {
+    world.tamper_replies(move |request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        if let Some(records) = body["records"].as_array_mut() {
+            records.retain(|record| {
+                let held = record["record_id"].as_str().expect("record id");
+                held != id
+            });
+        }
+        Reply::json(body)
+    });
 }
 
 #[test]
@@ -314,6 +343,227 @@ fn a_choice_made_before_the_first_sync_keeps_the_kind_from_moving() {
     assert_eq!(account_choice(&world, &phone), Some(((true, 0), (true, 0))));
 }
 
+/// Turning the boxes of a kind that is being deleted from the server must
+/// not stop the kind here, which would cancel the deletion and leave the
+/// rest of its records on the server for ever: the choices are saved, the
+/// deletion finishes, and the kind is off here once it is done.
+#[test]
+fn the_boxes_of_a_kind_being_deleted_wait_until_the_deletion_is_done() {
+    let (world, mut laptop, mut phone) = synced();
+    // A record the server does not give keeps the deletion under way.
+    write(
+        &world,
+        &phone,
+        &[(
+            "snippet",
+            "s9",
+            FORMAT,
+            Some(bytes(&Body::Item(snippet_content("n", "c", "from phone")))),
+        )],
+    );
+    withhold(&world, record_id_of(&world, &laptop, "s9"));
+    laptop.sync(&world);
+    laptop
+        .set(&world, SNIPPET, Choice::OffAndDelete)
+        .expect("off");
+    laptop.sync(&world);
+    assert_eq!(
+        laptop.kinds()[1],
+        (SNIPPET, KindState::Deleting { left: 1 })
+    );
+
+    // The choices are saved without stopping the kind, so the deletion goes
+    // on.
+    laptop.set_directions(SNIPPET, NOWHERE);
+    assert_eq!(laptop.directions()[1], (SNIPPET, NOWHERE));
+    assert_eq!(
+        laptop.kinds()[1],
+        (SNIPPET, KindState::Deleting { left: 1 })
+    );
+
+    world.honest_again();
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // The deletion finished: nothing of the kind is left on the server, and
+    // the kind is off here with the choices the person made.
+    assert_eq!(every_live(&world, &phone, SNIPPET), Vec::<String>::new());
+    assert_eq!(laptop.kinds()[1], (SNIPPET, KindState::Off));
+    assert_eq!(laptop.directions()[1], (SNIPPET, NOWHERE));
+}
+
+/// A record of a kind whose download is off here, of an id this device never
+/// shared, never arrives: it is not decoded, not told as unread and not asked
+/// for again, whatever its format says.
+#[test]
+fn a_record_that_does_not_arrive_here_is_not_told_nor_asked_for_again() {
+    let (world, mut laptop, phone) = synced();
+    laptop.set_directions(QUERY, UP);
+    write(
+        &world,
+        &phone,
+        &[("saved_sql_query", "q9", FORMAT + 1, Some(b"{}".to_vec()))],
+    );
+
+    for number in 0..2 {
+        let round = laptop.sync(&world);
+        assert!(round.notices.is_empty(), "round {number}: {round:?}");
+        assert_eq!(laptop.unread(), Vec::<String>::new(), "round {number}");
+        assert_eq!(laptop.pending(), 0, "round {number}");
+    }
+    // What others created of the kind is not added here; the rest stays.
+    assert_eq!(laptop.texts(), EVERY_TEXT);
+}
+
+/// A first sync of a kind whose download is off still brings the records of
+/// the items that are here already, because they are on both sides: the
+/// review shows the conflict that accepting then makes.
+#[test]
+fn the_review_shows_the_conflict_of_an_item_that_is_here_even_with_the_download_off() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    phone.enable(&world);
+    phone.device.snippet("s1", "n", "a", "from phone");
+    phone.sync(&world);
+
+    // The same id is here already, with other content.
+    laptop.device.snippet("s1", "n", "b", "from laptop");
+    laptop.set_directions(SNIPPET, UP);
+
+    let preview = laptop.preview(&world).expect("preview");
+    let snippet = preview
+        .kinds
+        .iter()
+        .find(|kind| kind.collection == SNIPPET)
+        .expect("the kind waits");
+    assert_eq!(
+        snippet.counts,
+        FirstSyncCounts {
+            added_here: 0,
+            added_to_account: 0,
+            equal: 0,
+            conflicts: 1,
+        }
+    );
+    assert_eq!(
+        preview.differences,
+        [Difference::Both {
+            collection: SNIPPET,
+            here: "n".into(),
+            account: "n".into(),
+            here_becomes: "n (laptop)".into(),
+        }]
+    );
+
+    let backup = laptop.backup("before-the-review.db");
+    let turned_on = laptop.accept(&world, &preview, &backup).expect("accept");
+    assert!(turned_on.contains(&SNIPPET));
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // The review and the acceptance told the same story: the account's
+    // snippet arrived and the local one was kept as the conflict copy.
+    assert!(laptop.texts().contains(&"from phone".to_string()));
+    assert!(laptop.texts().contains(&"from laptop".to_string()));
+    assert_eq!(live(&world, &phone, SNIPPET, &["s1"]), ["s1"]);
+}
+
+/// A kind whose both boxes are off is not synced here: no review offers it,
+// no round tells that it waits, and a review taken before the boxes were
+/// turned off turns it on by nothing.
+#[test]
+fn a_kind_that_goes_nowhere_here_is_not_turned_on_by_the_review() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    phone.enable(&world);
+    phone.device.snippet("s1", "n", "a", "from phone");
+    phone.sync(&world);
+    laptop.device.snippet("s2", "m", "b", "local one");
+
+    // The review taken while both boxes were still on.
+    let stale = laptop.preview(&world).expect("preview");
+    assert!(
+        stale.kinds.iter().any(|kind| kind.collection == SNIPPET),
+        "the review offers the kind while both boxes are on"
+    );
+
+    laptop.set_directions(SNIPPET, NOWHERE);
+    let fresh = laptop.preview(&world).expect("preview");
+    assert!(fresh.kinds.iter().all(|kind| kind.collection != SNIPPET));
+    let round = laptop.sync(&world);
+    assert!(!round.waiting.contains(&SNIPPET), "{round:?}");
+
+    let backup = laptop.backup("before-the-review.db");
+    let turned_on = laptop.accept(&world, &stale, &backup).expect("accept");
+    assert!(
+        turned_on.iter().all(|kind| *kind != SNIPPET),
+        "{turned_on:?}"
+    );
+
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    // The kind stayed off here, the copy here stayed, and the account keeps
+    // its record: it is this desktop that does not sync the kind.
+    assert_eq!(laptop.kinds()[1], (SNIPPET, KindState::Off));
+    assert_eq!(live(&world, &phone, SNIPPET, &["s1"]), ["s1"]);
+    assert_eq!(live(&world, &phone, SNIPPET, &["s2"]), Vec::<String>::new());
+    assert_eq!(laptop.texts(), ["local one"]);
+    // The account's choice says nothing of the boxes: they are of this
+    // desktop.
+    assert_eq!(account_choice(&world, &phone), Some(((true, 0), (true, 0))));
+}
+
+/// An incoming item that arrives renamed goes back up whatever the upload
+/// box says, because it is already on both sides: the review lists as staying
+/// here only what never went up.
+#[test]
+fn what_arrives_renamed_goes_back_up_and_the_review_says_what_stays() {
+    let (world, mut peers) = devices(&["laptop", "phone"]);
+    let mut phone = peers.pop().expect("phone");
+    let mut laptop = peers.pop().expect("laptop");
+    phone.enable(&world);
+    phone.device.snippet("s1", "n", "a", "from phone");
+    phone.sync(&world);
+
+    // A snippet here holds the prefix of the incoming one, which arrives
+    // renamed; nothing of the local one ever went up.
+    laptop.device.snippet("s2", "m", "a", "local one");
+    laptop.set_directions(SNIPPET, DOWN);
+
+    let preview = laptop.preview(&world).expect("preview");
+    assert_eq!(
+        preview.stays_here,
+        [Held {
+            collection: SNIPPET,
+            id: "s2".into(),
+            name: Some("m".into()),
+            why: HeldWhy::UploadOff,
+        }]
+    );
+    assert_eq!(
+        preview.differences,
+        [Difference::Prefix {
+            kept: Some("m".into()),
+            renamed: "n".into(),
+            renamed_here: false,
+            from: "a".into(),
+            to: "a-2".into(),
+        }]
+    );
+
+    let backup = laptop.backup("before-the-review.db");
+    laptop.accept(&world, &preview, &backup).expect("accept");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // The rename went back up, as the round sends it, and the local snippet
+    // stayed here.
+    assert_eq!(
+        feed_body(&world, &phone, "snippet", "s1").as_deref(),
+        Some(bytes(&Body::Item(snippet_content("n", "a-2", "from phone"))).as_slice())
+    );
+    assert_eq!(live(&world, &phone, SNIPPET, &["s2"]), Vec::<String>::new());
+    assert!(laptop.texts().contains(&"local one".to_string()));
+}
+
 /// The same flow with the boxes at their default, run before every change of
 /// the format, pins today's bytes: `diverged` to a quiet account, and the
 /// bodies of both kinds as this build writes them. The count of requests is
@@ -326,47 +576,55 @@ fn the_default_boxes_leave_today_two_kinds_as_they_are() {
     settle(&world, &mut [&mut laptop, &mut phone]);
     assert_converged(&world, &mut laptop, &mut phone, "default boxes");
     println!("the flow took {} requests", world.requests());
-    // The bytes of today's two kinds, as this build has always written them.
+    // The bytes of today's two kinds, as this build has always written them:
+    // literal, so that a change of the encoder cannot pass for the same.
     assert_eq!(
         feed_body(&world, &phone, "saved_sql_query", "q1").as_deref(),
-        Some(bytes(&Body::Item(query_content("report", "theirs"))).as_slice())
+        Some(
+            b"{\"name\":\"report\",\"sql\":\"theirs\",\"is_favorite\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+                .as_slice(),
+        )
     );
     assert_eq!(
         feed_body(&world, &phone, "saved_sql_query", "copy-laptop-1").as_deref(),
-        Some(bytes(&Body::Item(query_content("report (laptop)", "mine"))).as_slice())
+        Some(
+            b"{\"name\":\"report (laptop)\",\"sql\":\"mine\",\"is_favorite\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+                .as_slice(),
+        )
     );
     assert_eq!(
         feed_body(&world, &phone, "saved_sql_query", "q3").as_deref(),
-        Some(bytes(&Body::Item(query_content("kept", "edited"))).as_slice())
+        Some(
+            b"{\"name\":\"kept\",\"sql\":\"edited\",\"is_favorite\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+                .as_slice(),
+        )
     );
     assert_eq!(
         feed_body(&world, &phone, "saved_sql_query", "q4").as_deref(),
-        Some(bytes(&Body::Item(query_content("new on laptop", "from laptop"))).as_slice())
+        Some(
+            b"{\"name\":\"new on laptop\",\"sql\":\"from laptop\",\"is_favorite\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+                .as_slice(),
+        )
     );
     assert_eq!(
         feed_body(&world, &phone, "saved_sql_query", "q5").as_deref(),
-        Some(bytes(&Body::Item(query_content("new on phone", "from phone"))).as_slice())
+        Some(
+            b"{\"name\":\"new on phone\",\"sql\":\"from phone\",\"is_favorite\":false,\"created_at\":\"2026-01-01T00:00:00Z\"}"
+                .as_slice(),
+        )
     );
     assert_eq!(
         feed_body(&world, &phone, "snippet", "s1").as_deref(),
         Some(
-            bytes(&Body::Item(snippet_content(
-                "laptop",
-                "sel",
-                "laptop snippet"
-            )))
-            .as_slice()
+            b"{\"name\":\"laptop\",\"prefix\":\"sel\",\"language\":\"sql\",\"body\":\"laptop snippet\"}"
+                .as_slice(),
         )
     );
     assert_eq!(
         feed_body(&world, &phone, "snippet", "s2").as_deref(),
         Some(
-            bytes(&Body::Item(snippet_content(
-                "phone",
-                "sel-2",
-                "phone snippet"
-            )))
-            .as_slice()
+            b"{\"name\":\"phone\",\"prefix\":\"sel-2\",\"language\":\"sql\",\"body\":\"phone snippet\"}"
+                .as_slice(),
         )
     );
 }

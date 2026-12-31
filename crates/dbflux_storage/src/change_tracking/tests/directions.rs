@@ -104,6 +104,28 @@ fn one_box_off_keeps_the_kind_synced_here() {
 }
 
 #[test]
+fn a_choice_saved_without_stopping_leaves_the_kind_as_it_is() {
+    let fixture = Fixture::enabled();
+    let (id, _) = fixture.snippet();
+
+    fixture
+        .tracking
+        .set_direction_without_stopping(SNIPPET, BOTH_OFF)
+        .expect("chosen");
+
+    // The choice is saved and the kind goes on syncing, as one that is being
+    // deleted from the server has to: stopping it here would cancel the
+    // deletion.
+    assert_eq!(fixture.tracking.enabled().expect("enabled").len(), 2);
+    assert_eq!(
+        fixture.tracking.direction(SNIPPET).expect("direction"),
+        BOTH_OFF
+    );
+    let kept = format!("SELECT COUNT(*) FROM snp_snippets WHERE id = '{id}'");
+    assert_eq!(fixture.count(&kept), 1);
+}
+
+#[test]
 fn turning_a_box_on_again_makes_the_kind_wait_for_its_first_sync() {
     let fixture = Fixture::enabled();
     let (id, _) = fixture.snippet();

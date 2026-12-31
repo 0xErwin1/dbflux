@@ -518,6 +518,16 @@ impl<S: CopyStore> Run<'_, S> {
             .is_some_and(|(_, directions)| !directions.upload)
     }
 
+    /// Whether neither box of `collection` is on: the kind is not synced
+    /// here, so nothing of it is offered, told as waiting or turned on by a
+    /// first sync.
+    pub(super) fn both_off(&self, collection: SyncCollection) -> bool {
+        self.directions
+            .iter()
+            .find(|(kind, _)| *kind == collection)
+            .is_some_and(|(_, directions)| !directions.upload && !directions.download)
+    }
+
     /// The head of the feed in the replica.
     fn head(&self) -> u64 {
         self.replica

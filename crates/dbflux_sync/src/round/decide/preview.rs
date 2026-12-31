@@ -54,6 +54,9 @@ impl<S: CopyStore> Run<'_, S> {
         let waiting: Vec<EnabledCollection> = off
             .into_iter()
             .filter(|kind| account.of(*kind).on)
+            // A kind whose both boxes are off is not synced here, so its first
+            // sync is not offered.
+            .filter(|kind| !self.both_off(*kind))
             .map(|collection| EnabledCollection {
                 collection,
                 generation: account.of(collection).generation,
@@ -212,24 +215,31 @@ impl<S: CopyStore> Run<'_, S> {
             }
         }
         for operation in &planned.batch.operations {
-            let (content, source) = match operation {
+            let (content, source, upload_off_keeps_it) = match operation {
+                // A conflict copy is new here: the upload of the kind holds it.
                 RemoteOp::Add {
                     content,
                     local_values_of: Some(source),
                     ..
-                } => (content, source),
+                } => (content, source, true),
+                // The plan changed what the feed holds, so the change goes
+                // back up whatever the boxes say: the item is already on both
+                // sides, and storage keeps the incoming version, which the
+                // upload holds only at version zero.
                 RemoteOp::Put {
                     id,
                     content,
                     upload: true,
                     ..
-                } => (content, id),
+                } => (content, id, false),
                 _ => continue,
             };
             // Asked under an id of its own, as the account may hold the other.
             let probe = uuid::Uuid::new_v4().to_string();
             let why = match self.why_it_stays(&probe, content)? {
-                None if self.upload_off(content.collection()) => Some(HeldWhy::UploadOff),
+                None if upload_off_keeps_it && self.upload_off(content.collection()) => {
+                    Some(HeldWhy::UploadOff)
+                }
                 why => why,
             };
             if let Some(why) = why {
