@@ -68,12 +68,26 @@ impl DetachedProcessRegistry {
             .extend(processes);
     }
 
-    pub(crate) fn take(&self, connection_id: &str) -> Vec<Arc<SharedDetachedProcess>> {
+    /// Takes one handle of an exact connection id out for an attempt, leaving
+    /// the rest registered and skipping handles already attempted in this pass.
+    pub(crate) fn take_next_exact(
+        &self,
+        connection_id: &str,
+        attempted: &std::collections::HashSet<usize>,
+    ) -> Option<Arc<SharedDetachedProcess>> {
         let mut registered = match self.processes.lock() {
             Ok(registered) => registered,
             Err(poisoned) => poisoned.into_inner(),
         };
-        registered.remove(connection_id).unwrap_or_default()
+        let processes = registered.get_mut(connection_id)?;
+        let index = processes
+            .iter()
+            .position(|shared| !attempted.contains(&(Arc::as_ptr(shared) as usize)))?;
+        let shared = processes.remove(index);
+        if processes.is_empty() {
+            registered.remove(connection_id);
+        }
+        Some(shared)
     }
 
     /// Takes one handle of a profile out for an attempt, leaving the rest of

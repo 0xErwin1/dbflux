@@ -430,7 +430,12 @@ fn supervise_detached_hook_process(
 fn terminate_detached_processes(state: &ServerState, connection_id: &str) -> Vec<String> {
     let mut failed_processes = Vec::new();
     let mut errors = Vec::new();
-    for shared in state.detached_processes.take(connection_id) {
+    let mut attempted = std::collections::HashSet::new();
+    while let Some(shared) = state
+        .detached_processes
+        .take_next_exact(connection_id, &attempted)
+    {
+        attempted.insert(Arc::as_ptr(&shared) as usize);
         if let Err(error) = terminate_shared_detached_process(&shared) {
             errors.push(format!("Failed to terminate detached MCP hook: {error}"));
             failed_processes.push(shared);
@@ -536,11 +541,7 @@ fn run_session_factory_shutdown(connection: Arc<CachedConnection>) -> Vec<String
 /// block again. Never takes the per-profile setup lock, which a concurrent
 /// connect may hold. The session shutdown runs on a detached OS thread and is
 /// not awaited, so this stays within the overall shutdown bound.
-async fn cleanup_connection_without_hooks(
-    state: &ServerState,
-    connection_id: &str,
-    termination_outcomes: &mut TerminationOutcomes,
-) {
+async fn cleanup_connection_without_hooks(state: &ServerState, connection_id: &str) {
     let retired_connections = {
         let mut cache = state.connection_cache.write().await;
         cache.drain_connection_variants_with_keys(connection_id)
@@ -554,7 +555,6 @@ async fn cleanup_connection_without_hooks(
         .pending_session_shutdowns()
         .take_variants(connection_id);
     drop(dispatch_session_shutdown(recovered));
-    terminate_detached_process_variants_blocking(state, connection_id, termination_outcomes).await;
 }
 
 /// What a bounded teardown found, split by what each line means.
@@ -2476,6 +2476,7 @@ impl DbFluxServer {
 
         let mut findings = TeardownFindings::default();
         let mut termination_outcomes = TerminationOutcomes::default();
+        let mut deferred_termination = Vec::new();
         for connection_id in connection_ids {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -2484,14 +2485,8 @@ impl DbFluxServer {
                     timeout.as_millis()
                 ));
                 state.detached_processes.cancel_running_hooks();
-                terminate_detached_process_variants_blocking(
-                    &state,
-                    &connection_id,
-                    &mut termination_outcomes,
-                )
-                .await;
-                cleanup_connection_without_hooks(&state, &connection_id, &mut termination_outcomes)
-                    .await;
+                cleanup_connection_without_hooks(&state, &connection_id).await;
+                deferred_termination.push(connection_id);
                 continue;
             }
 
@@ -2509,18 +2504,8 @@ impl DbFluxServer {
                         timeout.as_millis()
                     ));
                     state.detached_processes.cancel_running_hooks();
-                    terminate_detached_process_variants_blocking(
-                        &state,
-                        &connection_id,
-                        &mut termination_outcomes,
-                    )
-                    .await;
-                    cleanup_connection_without_hooks(
-                        &state,
-                        &connection_id,
-                        &mut termination_outcomes,
-                    )
-                    .await;
+                    cleanup_connection_without_hooks(&state, &connection_id).await;
+                    deferred_termination.push(connection_id);
                 }
             }
         }
@@ -2531,6 +2516,14 @@ impl DbFluxServer {
             .take_all();
         drop(dispatch_session_shutdown(leftover_entries));
 
+        for connection_id in deferred_termination {
+            terminate_detached_process_variants_blocking(
+                &state,
+                &connection_id,
+                &mut termination_outcomes,
+            )
+            .await;
+        }
         let remaining_process_ids = state.detached_processes.connection_ids();
         for connection_id in remaining_process_ids {
             terminate_detached_process_variants_blocking(
@@ -4007,8 +4000,7 @@ mod tests {
             .register(&retired);
 
         // The deadline path for A, which has no session of its own.
-        let mut outcomes = TerminationOutcomes::default();
-        cleanup_connection_without_hooks(&agent_a, &profile_id, &mut outcomes).await;
+        cleanup_connection_without_hooks(&agent_a, &profile_id).await;
 
         let still_pending = agent_b
             .detached_processes
