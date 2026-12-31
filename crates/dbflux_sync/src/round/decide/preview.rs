@@ -206,6 +206,17 @@ impl<S: CopyStore> Run<'_, S> {
                     continue;
                 }
                 let why = match in_account.get(&(kind.collection.name(), id)) {
+                    // A tombstone holds the id: the item is on both sides, so
+                    // accepting raises it and sends it back up whatever the
+                    // upload box says — but only what can be sent goes, so
+                    // its content is judged without that box's fallback. The
+                    // account holds its id, so whether it can be sent is
+                    // asked under one of a probe, as for what the plan
+                    // writes to send.
+                    Some(record) if record.body.is_none() => {
+                        let probe = uuid::Uuid::new_v4().to_string();
+                        self.why_it_stays(&probe, content)?
+                    }
                     Some(record) => why_unusable(record),
                     None => match self.why_it_stays(id, content)? {
                         // The upload of the kind is off: what was created here

@@ -6,7 +6,7 @@ use super::decide::{EVERY_TEXT, account_choice, every_live, live, synced};
 use super::*;
 use crate::body::{Body, FORMAT};
 use crate::plan::FirstSyncCounts;
-use crate::plan::tests::snippet_content;
+use crate::plan::tests::{query_content, snippet_content};
 use dbflux_storage::KindDirections;
 
 /// The choices of one kind: both on, only upload, only download, both off.
@@ -653,6 +653,79 @@ fn the_review_says_an_item_the_account_deleted_goes_back_up() {
     assert!(laptop.texts().contains(&"snippet one".to_string()));
     assert!(phone.texts().contains(&"snippet one".to_string()));
     assert_eq!(laptop.pending(), 0);
+}
+
+/// A tombstone of an item whose retained copy cannot be sent does not make
+/// the review count it as an upload: the id is on both sides, so accepting
+/// raises it over the deletion and sends it back up, but only what can be
+/// sent goes — the review says that this one stays here and why, as the
+/// round then holds it.
+#[test]
+fn the_review_says_an_unsendable_item_a_tombstone_reached_stays_here() {
+    let (world, mut laptop, mut phone) = synced();
+    // The kind stops here, the copy is made too large to send, and the
+    // other device deletes the record of the account meanwhile.
+    laptop.set_directions(QUERY, NOWHERE);
+    laptop.device.set_sql("q1", &"x".repeat(1_100_000));
+    phone.device.delete_query("q1");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // Only the download is turned on: the kind waits for its review.
+    laptop.set_directions(QUERY, DOWN);
+    let preview = laptop.preview(&world).expect("preview");
+    let counted: Vec<_> = preview
+        .kinds
+        .iter()
+        .map(|kind| (kind.collection, kind.counts))
+        .collect();
+    assert_eq!(
+        counted,
+        [(
+            QUERY,
+            FirstSyncCounts {
+                added_here: 0,
+                added_to_account: 0,
+                equal: 1,
+                conflicts: 0,
+            }
+        )]
+    );
+    assert_eq!(
+        preview.stays_here,
+        [Held {
+            collection: QUERY,
+            id: "q1".into(),
+            name: Some("n".into()),
+            why: HeldWhy::TooLarge,
+        }]
+    );
+    // What stays here is no conflict of names either: it is not going up.
+    assert_eq!(preview.differences, []);
+
+    let backup = laptop.backup("before-the-review.db");
+    assert_eq!(
+        laptop.accept(&world, &preview, &backup).expect("accept"),
+        [QUERY]
+    );
+    let round = laptop.sync(&world);
+    assert!(
+        round.held.contains(&Held {
+            collection: QUERY,
+            id: "q1".into(),
+            name: Some("n".into()),
+            why: HeldWhy::TooLarge,
+        }),
+        "{round:?}"
+    );
+
+    // The accepted round did what the review said: the copy stayed here,
+    // too large to go back up, and the account keeps the deletion.
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    assert_eq!(every_live(&world, &phone, QUERY), ["q2"].map(String::from));
+    assert_eq!(
+        laptop.items().get(&(QUERY, "q1".to_string())),
+        Some(&query_content("n", &"x".repeat(1_100_000)))
+    );
 }
 
 /// The same flow with the boxes at their default, run before every change of
