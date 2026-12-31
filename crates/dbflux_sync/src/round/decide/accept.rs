@@ -31,6 +31,12 @@ impl<S: CopyStore> Run<'_, S> {
         let mut turned_on = Vec::new();
 
         for kind in &preview.kinds {
+            // The boxes of this desktop keep the kind off: it is not synced
+            // here, whatever a review taken before the boxes were turned off
+            // offered.
+            if self.both_off(kind.collection) {
+                continue;
+            }
             let theirs = account.of(kind.collection);
             if !theirs.on {
                 return Err(ChoiceError::NoLongerOn(kind.collection));

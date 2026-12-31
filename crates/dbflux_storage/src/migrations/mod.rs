@@ -205,6 +205,7 @@ impl MigrationRegistry {
         registry.register(mod_059_cfg_server_identity::MigrationImpl);
         registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry.register(mod_061_general_settings_error_toast_timeout::MigrationImpl);
+        registry.register(mod_062_cfg_sync_directions::MigrationImpl);
         registry
     }
 
@@ -564,6 +565,7 @@ mod mod_058_cfg_linked_machines;
 mod mod_059_cfg_server_identity;
 mod mod_060_cfg_proxy_ca_certificate;
 mod mod_061_general_settings_error_toast_timeout;
+mod mod_062_cfg_sync_directions;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -640,6 +642,7 @@ mod tests {
     mod grid_fk_labels_migration;
     mod proxy_ca_certificate_migration;
     mod qry_saved_queries_migration;
+    mod sync_directions_migration;
     use super::*;
     use rusqlite::Connection;
 
@@ -1537,6 +1540,7 @@ mod tests {
             "059_cfg_server_identity",
             "060_cfg_proxy_ca_certificate",
             "061_general_settings_error_toast_timeout",
+            "062_cfg_sync_directions",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

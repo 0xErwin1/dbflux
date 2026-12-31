@@ -12,8 +12,11 @@
 //!    it stays being deleted.
 //! 5. What was unread is asked again, then the feed is read from the saved
 //!    position, or from 0 while a first sync is not finished. Each piece is
-//!    planned on a new snapshot and applied with its position.
-//! 6. Local changes go up, those of records the feed has first.
+//!    planned on a new snapshot and applied with its position. What this
+//!    device never shared of a kind whose download it keeps off is planned
+//!    for nobody and not asked for again.
+//! 6. Local changes go up, those of records the feed has first, but not what
+//!    was created here of a kind whose upload it keeps off, which stays.
 //! 7. A first sync ends once the head was read, nothing is left to push and the
 //!    feed holds nothing newer but commits of this round.
 //!
@@ -72,7 +75,8 @@ use std::{
 };
 
 use dbflux_storage::{
-    ChangeTracking, EnabledCollection, PendingChange, SyncCollection, error::StorageError,
+    ChangeTracking, EnabledCollection, KindDirections, PendingChange, SyncCollection,
+    error::StorageError,
 };
 use dbflux_sync_client::{CopyStore, FlowError, Host, Replica, Session, records::Records};
 use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId, SpaceId};
@@ -178,6 +182,9 @@ pub enum HeldWhy {
     NewerFormat,
     /// The account's version was not read, so it is not written over.
     Unread,
+    /// The upload of the kind is off on this desktop, so what was created
+    /// here stays here until the person turns it on.
+    UploadOff,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -306,6 +313,7 @@ impl Engine {
             choice_rewritten: false,
             choice_withheld: false,
             account: Choices::default(),
+            directions: Vec::new(),
             feed_read: FeedRead::default(),
             ask: BTreeSet::new(),
             unread: BTreeMap::new(),
@@ -343,8 +351,11 @@ struct Run<'a, S> {
     choice_rewritten: bool,
     /// The server did not give it when it was last asked.
     choice_withheld: bool,
-    /// The account's choice of every kind.
+    /// The account's choice of every kind, as this device last read it.
     account: Choices,
+    /// The choices of each kind on this desktop, read once a call: they are
+    /// changed only between calls.
+    directions: Vec<(SyncCollection, KindDirections)>,
     feed_read: FeedRead,
     /// Records in conflict that the feed does not bring again.
     ask: BTreeSet<RecordId>,
@@ -393,6 +404,9 @@ impl<S: CopyStore> Run<'_, S> {
         // into this one. It writes nothing.
         self.tracking
             .choose(&self.space_id.to_string(), &[], None)?;
+        // The choices of this desktop cost no request and change only between
+        // calls, so each call reads them once, here.
+        self.directions = self.tracking.directions()?;
 
         self.find_record_ids()
     }
@@ -493,6 +507,25 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         self.finish(complete)
+    }
+
+    /// Whether this desktop keeps what is created here of `collection` from
+    /// going up.
+    pub(super) fn upload_off(&self, collection: SyncCollection) -> bool {
+        self.directions
+            .iter()
+            .find(|(kind, _)| *kind == collection)
+            .is_some_and(|(_, directions)| !directions.upload)
+    }
+
+    /// Whether neither box of `collection` is on: the kind is not synced
+    /// here, so nothing of it is offered, told as waiting or turned on by a
+    /// first sync.
+    pub(super) fn both_off(&self, collection: SyncCollection) -> bool {
+        self.directions
+            .iter()
+            .find(|(kind, _)| *kind == collection)
+            .is_some_and(|(_, directions)| !directions.upload && !directions.download)
     }
 
     /// The head of the feed in the replica.

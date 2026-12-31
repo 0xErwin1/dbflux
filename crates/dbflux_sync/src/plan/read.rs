@@ -1,11 +1,11 @@
 //! The records of a read, decoded.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use dbflux_storage::{Digest, RecordContent, Snapshot, SyncCollection};
 use dbflux_sync_client::records::Record;
 
-use super::{Incoming, Notice, signed};
+use super::{Incoming, Local, Notice, items, signed};
 use crate::{
     body::{Body, DEVICE_INFO, NotUnderstood, PREFERENCES, PREFERENCES_ID, check_header},
     choice::ChoiceRecord,
@@ -37,10 +37,22 @@ pub(super) struct Read {
 
 pub(super) fn read(
     incoming: &Incoming<'_>,
-    snapshot: &Snapshot,
+    local: &Local<'_>,
     kinds: &[&'static str],
 ) -> Result<Read, serde_json::Error> {
     let mut read = Read::default();
+    // What this device does not download, judged before a record is decoded:
+    // one that is settled here is not read, not told and not asked for again,
+    // whatever its format says.
+    let kept_out = local
+        .directions
+        .iter()
+        .any(|(_, directions)| !directions.download);
+    let known = if kept_out {
+        items::known_here(local.snapshot)
+    } else {
+        HashSet::new()
+    };
 
     for unread in incoming.unread {
         let record_id = unread.record_id.to_string();
@@ -68,7 +80,7 @@ pub(super) fn read(
             let (collection, id) = *key;
             collection != PREFERENCES
                 || id != PREFERENCES_ID
-                || decode(collection, id, record, snapshot, kinds).is_ok()
+                || decode(collection, id, record, local.snapshot, kinds).is_ok()
         });
 
     for ((collection, id), record) in latest {
@@ -85,7 +97,11 @@ pub(super) fn read(
             // completely, so it costs no request and is never written.
             continue;
         }
-        match decode(collection, id, record, snapshot, kinds) {
+        if kept_out && !arrives(collection, id, local, &known) {
+            read.settled.push(record_id);
+            continue;
+        }
+        match decode(collection, id, record, local.snapshot, kinds) {
             // A deletion may come from a kind turned off: it is asked for again.
             Ok(None) if !choice_understood => read.unread.push(record_id),
             Ok(body) => {
@@ -104,6 +120,29 @@ pub(super) fn read(
     }
 
     Ok(read)
+}
+
+/// Whether an incoming record of `collection` and `id` arrives on this
+/// desktop: the download of its kind is on, or the item is already on both
+/// sides, which moves in both directions whatever the boxes say. What this
+/// device never shared of a kind whose download it keeps off is not added
+/// and not asked for again.
+fn arrives(
+    collection: &str,
+    id: &str,
+    local: &Local<'_>,
+    known: &HashSet<(SyncCollection, String)>,
+) -> bool {
+    let Some(kind) = kind::of(collection) else {
+        return true;
+    };
+
+    local
+        .directions
+        .iter()
+        .find(|(of, _)| *of == kind)
+        .is_none_or(|(_, directions)| directions.download)
+        || known.contains(&(kind, id.to_string()))
 }
 
 /// `None` for the deletion of an item.

@@ -3,6 +3,7 @@ use super::*;
 
 mod apply;
 mod between_runs;
+mod directions;
 mod kinds;
 mod lives;
 mod needs;

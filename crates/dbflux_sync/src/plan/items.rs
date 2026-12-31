@@ -16,7 +16,7 @@ type Key = (SyncCollection, String);
 
 /// What this device knows the feed to hold of a record.
 #[derive(Clone, Copy)]
-struct Synced {
+pub(super) struct Synced {
     /// 0 if never synced.
     version: i64,
     /// `None` at version 0 and for a deletion.
@@ -25,7 +25,7 @@ struct Synced {
 
 /// An item with neither a version nor a pending change is one of a previewed
 /// kind, which has no state.
-fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced> {
+pub(super) fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced> {
     let items = snapshot
         .items
         .iter()
@@ -46,6 +46,27 @@ fn synced_states(snapshot: &Snapshot) -> HashMap<(SyncCollection, &str), Synced>
         let (version, digest) = (mark.version, mark.digest);
         (key, Synced { version, digest })
     });
+
+    items.chain(pending).chain(gone).collect()
+}
+
+/// The records whose items are already on both sides: every item here, with
+/// its pending changes and delete marks, whatever the boxes of its kind
+/// say. One of them arrives even when the download is off, so that no copy
+/// goes its own way in silence.
+pub(super) fn known_here(snapshot: &Snapshot) -> HashSet<(SyncCollection, String)> {
+    let items = snapshot
+        .items
+        .iter()
+        .map(|item| (item.record.content.collection(), item.record.id.clone()));
+    let pending = snapshot
+        .pending
+        .iter()
+        .map(|change| (change.collection, change.record_id.clone()));
+    let gone = snapshot
+        .delete_marks
+        .iter()
+        .map(|mark| (mark.collection, mark.record_id.clone()));
 
     items.chain(pending).chain(gone).collect()
 }

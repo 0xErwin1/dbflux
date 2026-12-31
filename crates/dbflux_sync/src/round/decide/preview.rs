@@ -54,6 +54,9 @@ impl<S: CopyStore> Run<'_, S> {
         let waiting: Vec<EnabledCollection> = off
             .into_iter()
             .filter(|kind| account.of(*kind).on)
+            // A kind whose both boxes are off is not synced here, so its first
+            // sync is not offered.
+            .filter(|kind| !self.both_off(*kind))
             .map(|collection| EnabledCollection {
                 collection,
                 generation: account.of(collection).generation,
@@ -74,6 +77,7 @@ impl<S: CopyStore> Run<'_, S> {
         let space_id = self.space_id.to_string();
         let preferences = saved_records(self.tracking, &self.choice_kinds)?;
         let choice_kinds = self.choice_kinds.clone();
+        let directions = self.directions.clone();
         let planned = plan_with_kinds(
             &Incoming {
                 space_id: &space_id,
@@ -86,6 +90,7 @@ impl<S: CopyStore> Run<'_, S> {
                 snapshot: &snapshot,
                 enabled: &waiting,
                 preferences: &preferences,
+                directions: &directions,
                 device_name: self.device_name,
             },
             &choice_kinds,
@@ -165,7 +170,20 @@ impl<S: CopyStore> Run<'_, S> {
         here_unread: &ItemKeys,
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
-        let in_account = by_local_id(records);
+        // The records of the account by their local ids, deleted ones too: a
+        // tombstone holds the id, and the item is then on both sides —
+        // accepting raises it and sends it back up over the deletion,
+        // whatever the upload box says, so it does not stay here.
+        let in_account: BTreeMap<(&str, &str), &Record> = records
+            .iter()
+            .map(|record| {
+                let header = &record.header;
+                (
+                    (header.collection.as_str(), header.local_id.as_str()),
+                    record,
+                )
+            })
+            .collect();
         // Items that take an id of the account.
         let taken: BTreeSet<(SyncCollection, &str)> = planned
             .batch
@@ -188,10 +206,23 @@ impl<S: CopyStore> Run<'_, S> {
                     continue;
                 }
                 let why = match in_account.get(&(kind.collection.name(), id)) {
+                    // A tombstone holds the id: the item is on both sides, so
+                    // accepting raises it and sends it back up whatever the
+                    // upload box says — but only what can be sent goes, so
+                    // its content is judged without that box's fallback. The
+                    // account holds its id, so whether it can be sent is
+                    // asked under one of a probe, as for what the plan
+                    // writes to send.
+                    Some(record) if record.body.is_none() => {
+                        let probe = uuid::Uuid::new_v4().to_string();
+                        self.why_it_stays(&probe, content)?
+                    }
                     Some(record) => why_unusable(record),
-                    // What can never be sent is told before what was not read,
-                    // and that before its size, as a round does.
                     None => match self.why_it_stays(id, content)? {
+                        // The upload of the kind is off: what was created here
+                        // stays because of that, and the review of turning
+                        // the upload on tells what else would keep it.
+                        None if self.upload_off(kind.collection) => Some(HeldWhy::UploadOff),
                         None | Some(HeldWhy::TooLarge)
                             if here_unread.contains(&(kind.collection, id.to_string())) =>
                         {
@@ -208,23 +239,34 @@ impl<S: CopyStore> Run<'_, S> {
             }
         }
         for operation in &planned.batch.operations {
-            let (content, source) = match operation {
+            let (content, source, upload_off_keeps_it) = match operation {
+                // A conflict copy is new here: the upload of the kind holds it.
                 RemoteOp::Add {
                     content,
                     local_values_of: Some(source),
                     ..
-                } => (content, source),
+                } => (content, source, true),
+                // The plan changed what the feed holds, so the change goes
+                // back up whatever the boxes say: the item is already on both
+                // sides, and storage keeps the incoming version, which the
+                // upload holds only at version zero.
                 RemoteOp::Put {
                     id,
                     content,
                     upload: true,
                     ..
-                } => (content, id),
+                } => (content, id, false),
                 _ => continue,
             };
             // Asked under an id of its own, as the account may hold the other.
             let probe = uuid::Uuid::new_v4().to_string();
-            if let Some(why) = self.why_it_stays(&probe, content)? {
+            let why = match self.why_it_stays(&probe, content)? {
+                None if upload_off_keeps_it && self.upload_off(content.collection()) => {
+                    Some(HeldWhy::UploadOff)
+                }
+                why => why,
+            };
+            if let Some(why) = why {
                 preview.stays_here.push(held(source, content, why));
             }
         }

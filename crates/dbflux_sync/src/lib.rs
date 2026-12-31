@@ -8,7 +8,9 @@
 //!
 //! What the person decides is on [`Engine`] too, and is called between rounds:
 //! [`Engine::preview`] and [`Engine::accept`] for a first sync,
-//! [`Engine::set_kind`] to turn a kind on or off, and [`Engine::kinds`].
+//! [`Engine::set_kind`] to turn a kind on or off, [`Engine::directions`] and
+//! [`Engine::set_directions`] for whether each kind uploads and downloads on
+//! this desktop, and [`Engine::kinds`].
 //!
 //! [`Engine::name_device`] and [`Engine::device_names`] are the names of the
 //! devices, which are no kind of items.
@@ -23,6 +25,7 @@ mod stores;
 
 pub use body::{Body, DeviceInfo, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
 pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
+pub use dbflux_storage::KindDirections;
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
 pub use round::{
