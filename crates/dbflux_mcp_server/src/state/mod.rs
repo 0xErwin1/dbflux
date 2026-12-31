@@ -76,10 +76,15 @@ impl DetachedProcessRegistry {
         registered.remove(connection_id).unwrap_or_default()
     }
 
-    pub(crate) fn take_variants(
+    /// Takes one handle of a profile out for an attempt, leaving the rest of
+    /// its batch registered so a concurrent forced cleanup still reaches them.
+    /// Handles already attempted in this pass are skipped so a failed handle
+    /// that was put back is retryable by the next pass without looping here.
+    pub(crate) fn take_next_variant(
         &self,
         profile_id: &str,
-    ) -> Vec<(String, Vec<Arc<SharedDetachedProcess>>)> {
+        attempted: &std::collections::HashSet<usize>,
+    ) -> Option<(String, Arc<SharedDetachedProcess>)> {
         let mut registered = match self.processes.lock() {
             Ok(registered) => registered,
             Err(poisoned) => poisoned.into_inner(),
@@ -91,9 +96,25 @@ impl DetachedProcessRegistry {
             .cloned()
             .collect();
         keys.sort_unstable();
-        keys.into_iter()
-            .filter_map(|key| registered.remove(&key).map(|processes| (key, processes)))
-            .collect()
+        for key in keys {
+            let Some(processes) = registered.get_mut(&key) else {
+                continue;
+            };
+            let index = processes
+                .iter()
+                .position(|shared| !attempted.contains(&(Arc::as_ptr(shared) as usize)));
+            if let Some(index) = index {
+                let shared = processes.remove(index);
+                if processes.is_empty() {
+                    registered.remove(&key);
+                }
+                return Some((key, shared));
+            }
+            if processes.is_empty() {
+                registered.remove(&key);
+            }
+        }
+        None
     }
 
     pub(crate) fn connection_ids(&self) -> Vec<String> {

@@ -629,35 +629,25 @@ impl TeardownFindings {
 /// messages stay separate.
 #[derive(Default)]
 struct TerminationOutcomes {
-    failures_by_handle: Vec<(usize, String)>,
+    /// Latest outcome for every handle seen, including `None` for a success so
+    /// a later successful retry can clear an earlier failure after merging.
+    by_handle: Vec<(usize, Option<String>)>,
     unkeyed: Vec<String>,
 }
 
 impl TerminationOutcomes {
-    /// Records the latest outcome for a handle: a failure replaces the
-    /// handle's previous entry, and a success (a later attempt that worked)
-    /// removes it, so only final failures surface and a transient first
-    /// failure is omitted.
+    /// Records the latest outcome for a handle: a later outcome replaces the
+    /// previous one, and a success clears a failure so only final failures
+    /// surface and a transient first failure is omitted.
     fn record(&mut self, shared: &Arc<SharedDetachedProcess>, error: Option<String>) {
         self.record_by_handle(Arc::as_ptr(shared) as usize, error);
     }
 
     fn record_by_handle(&mut self, handle: usize, error: Option<String>) {
-        let existing = self
-            .failures_by_handle
-            .iter()
-            .position(|(failed_handle, _)| *failed_handle == handle);
-        match (existing, error) {
-            (Some(position), Some(error)) => {
-                if let Some((_, latest_failure)) = self.failures_by_handle.get_mut(position) {
-                    *latest_failure = error;
-                }
-            }
-            (Some(position), None) => {
-                self.failures_by_handle.remove(position);
-            }
-            (None, Some(error)) => self.failures_by_handle.push((handle, error)),
-            (None, None) => {}
+        if let Some((_, latest)) = self.by_handle.iter_mut().find(|(seen, _)| *seen == handle) {
+            *latest = error;
+        } else {
+            self.by_handle.push((handle, error));
         }
     }
 
@@ -666,26 +656,28 @@ impl TerminationOutcomes {
     }
 
     fn merge(&mut self, other: Self) {
-        for (handle, error) in other.failures_by_handle {
-            self.record_by_handle(handle, Some(error));
+        for (handle, error) in other.by_handle {
+            self.record_by_handle(handle, error);
         }
         self.unkeyed.extend(other.unkeyed);
     }
 
     fn into_final_errors(self) -> Vec<String> {
         let mut errors: Vec<String> = self
-            .failures_by_handle
+            .by_handle
             .into_iter()
-            .map(|(_, error)| error)
+            .filter_map(|(_, error)| error)
             .collect();
         errors.extend(self.unkeyed);
         errors
     }
 }
 
-/// One termination pass over a profile's detached process variants. Every
-/// attempt records its outcome per handle in `outcomes`; failed handles are
-/// re-registered so a later attempt can retry them.
+/// One termination pass over a profile's detached process variants. Each
+/// handle leaves the registry only while its own termination is attempted, so
+/// unprocessed hooks stay reachable by a concurrent forced cleanup and a
+/// failed handle is put back for retry. Every attempt records its outcome per
+/// handle in `outcomes`.
 fn terminate_detached_process_variants_with_outcomes<F>(
     state: &ServerState,
     profile_id: &str,
@@ -694,25 +686,26 @@ fn terminate_detached_process_variants_with_outcomes<F>(
 ) where
     F: Fn(&Arc<SharedDetachedProcess>) -> Result<(), String>,
 {
-    for (connection_id, processes) in state.detached_processes.take_variants(profile_id) {
-        let mut failed_processes = Vec::new();
-        for shared in processes {
-            match terminate(&shared) {
-                Ok(()) => outcomes.record(&shared, None),
-                Err(error) => {
-                    outcomes.record(
-                        &shared,
-                        Some(format!(
-                            "Failed to terminate detached MCP hook for '{connection_id}': {error}"
-                        )),
-                    );
-                    failed_processes.push(shared);
-                }
+    let mut attempted = std::collections::HashSet::new();
+    while let Some((connection_id, shared)) = state
+        .detached_processes
+        .take_next_variant(profile_id, &attempted)
+    {
+        attempted.insert(Arc::as_ptr(&shared) as usize);
+        match terminate(&shared) {
+            Ok(()) => outcomes.record(&shared, None),
+            Err(error) => {
+                outcomes.record(
+                    &shared,
+                    Some(format!(
+                        "Failed to terminate detached MCP hook for '{connection_id}': {error}"
+                    )),
+                );
+                state
+                    .detached_processes
+                    .register(&connection_id, vec![shared]);
             }
         }
-        state
-            .detached_processes
-            .register(&connection_id, failed_processes);
     }
 }
 

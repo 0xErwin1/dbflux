@@ -30,6 +30,15 @@ pub(super) struct LinkedTeardown {
     pub(super) finished_cleanly: Arc<AtomicBool>,
 }
 
+/// Keeps the inner graceful teardown task aborted if its owner is cancelled.
+struct GracefulTeardown(JoinHandle<Result<(), String>>);
+
+impl Drop for GracefulTeardown {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A per-link client state registered while its operator link is served.
 #[derive(Clone)]
 pub(super) struct LinkedClient {
@@ -134,17 +143,17 @@ impl DaemonServer {
     /// hooks runs on the blocking pool, so the bounds below hold even when a
     /// hook cannot be reaped promptly.
     async fn teardown_linked_state(state: ServerState) -> Result<(), String> {
-        let mut graceful = tokio::spawn({
+        let mut graceful = GracefulTeardown(tokio::spawn({
             let state = state.clone();
             async move { DbFluxServer::shutdown_client(state).await }
-        });
-        let first = match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful).await {
+        }));
+        let first = match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful.0).await {
             Ok(Ok(Ok(()))) => return Ok(()),
             Ok(Ok(Err(error))) => error,
             Ok(Err(error)) => format!("the graceful teardown panicked: {error}"),
             Err(_) => {
-                graceful.abort();
-                match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful).await {
+                graceful.0.abort();
+                match tokio::time::timeout(CLIENT_TEARDOWN_TIMEOUT, &mut graceful.0).await {
                     Ok(Ok(Ok(()))) | Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {}
                 }
                 format!(

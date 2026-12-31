@@ -584,6 +584,79 @@ fn deadline_termination_reports_final_outcome_once_per_handle() {
     }
 }
 
+#[test]
+fn a_later_success_clears_a_prior_failure_across_blocking_merges() {
+    let mut outer = TerminationOutcomes::default();
+    outer.record_by_handle(7, Some("the first attempt failed".to_string()));
+    let mut inner = TerminationOutcomes::default();
+    inner.record_by_handle(7, None);
+
+    outer.merge(inner);
+
+    assert!(
+        outer.into_final_errors().is_empty(),
+        "a successful retry clears the earlier failure"
+    );
+}
+
+#[test]
+fn unprocessed_hooks_stay_reachable_while_one_termination_blocks() {
+    let profile = ConnectionProfile::new("reachability", DbConfig::default_postgres());
+    let state = test_state_with_driver(
+        "postgres",
+        Arc::new(FakeDriver::new(DbKind::Postgres)),
+        profile.clone(),
+    );
+    let profile_id = profile.id.to_string();
+    let directory = tempfile::tempdir().expect("tempdir");
+    let trace = directory.path().join("reachability.log");
+    let first = register_seam_sleeper(&state, &trace, &profile_id, "first");
+    let second = register_seam_sleeper(&state, &trace, &format!("{profile_id}:second"), "second");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker_state = state.clone();
+    let worker_profile = profile_id.clone();
+    let worker = std::thread::spawn(move || {
+        let mut outcomes = TerminationOutcomes::default();
+        let block_first = std::cell::Cell::new(true);
+        terminate_detached_process_variants_with_outcomes(
+            &worker_state,
+            &worker_profile,
+            &mut outcomes,
+            |_shared| {
+                if block_first.replace(false) {
+                    started_tx.send(()).expect("test listens");
+                    release_rx.recv().expect("test releases");
+                }
+                Ok(())
+            },
+        );
+        outcomes.into_final_errors()
+    });
+
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first termination is blocked");
+    let remaining = state
+        .detached_processes
+        .take_next_variant(&profile_id, &std::collections::HashSet::new());
+    let found = remaining.is_some();
+    if let Some((key, shared)) = remaining {
+        state.detached_processes.register(&key, vec![shared]);
+    }
+    release_tx.send(()).expect("release the worker");
+    let errors = worker.join().expect("the worker finishes");
+
+    assert!(
+        found,
+        "the unprocessed hook stayed registered while the first blocked"
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    for shared in [&first, &second] {
+        terminate_shared_detached_process(shared).expect("test sleeper terminates");
+    }
+}
+
 // S1/S2: draining a cache is not equivalent to attempting session teardown.
 #[tokio::test]
 async fn first_profile_factory_survives_hook_timeout() {
