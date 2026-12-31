@@ -18,6 +18,10 @@ use crate::plan::Notice;
 const AT_ONCE: usize = 256;
 /// Commits in a row that delete nothing before the rest is left for later.
 const STALLS: usize = 3;
+/// Pieces past the head a look for what the account holds may read, as in a
+/// pull: what another device writes past them was written once the kind was
+/// off for the account.
+const SPARE_PIECES: u64 = 8;
 
 /// A record the account holds and is to delete.
 #[derive(Clone, Copy)]
@@ -49,6 +53,63 @@ impl<S: CopyStore> Run<'_, S> {
                 self.tracking.choose(&space_id, &[off], None)?;
             }
         }
+
+        Ok(())
+    }
+
+    /// Holds as unread every record the account holds of `kind` that this
+    /// device keeps no state of, and every one it cannot read, so that the
+    /// deletion deletes them or says that it could not. A record kept out by
+    /// the download of its kind is settled without being read and leaves no
+    /// trace, and only an unread entry tells the deletion that the account
+    /// holds it; one that cannot be read may be one of the kind. Nothing is
+    /// decoded and no item is changed.
+    ///
+    /// Called before the choice that starts the deletion takes its place in
+    /// the feed, so that what the account holds then is what the person asked
+    /// to delete.
+    pub(super) fn hold_what_the_account_holds(
+        &mut self,
+        kind: SyncCollection,
+    ) -> Result<(), RoundError> {
+        let tracked = known(self.tracking, kind)?;
+        let mut held: Vec<String> = Vec::new();
+        let mut after = 0;
+        let pieces = self.head().saturating_add(SPARE_PIECES);
+
+        for _ in 0..pieces {
+            let read = again_for_keys(|| self.records.read(self.replica, self.session, after))?;
+            for record in &read.records {
+                if record.body.is_some()
+                    && record.header.collection.as_str() == kind.name()
+                    && !tracked.contains_key(record.header.local_id.as_str())
+                {
+                    held.push(record.record_id.to_string());
+                }
+            }
+            // The names and the choice are no records of a kind: nothing here
+            // tells of them or lists them as unread.
+            held.extend(
+                read.unread
+                    .iter()
+                    .filter(|one| !self.name_records.contains(&one.record_id))
+                    .filter(|one| !self.is_choice_record(one.record_id))
+                    .map(|one| one.record_id.to_string()),
+            );
+            if !read.more {
+                break;
+            }
+            after = read.position;
+        }
+
+        if held.is_empty() {
+            return Ok(());
+        }
+        self.tracking.apply(&RemoteBatch {
+            space_id: self.space_id.to_string(),
+            unread: held,
+            ..RemoteBatch::default()
+        })?;
 
         Ok(())
     }

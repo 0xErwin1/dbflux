@@ -414,6 +414,45 @@ fn a_record_that_does_not_arrive_here_is_not_told_nor_asked_for_again() {
     assert_eq!(laptop.texts(), EVERY_TEXT);
 }
 
+/// A record that never arrived because the download of its kind is off is
+/// still deleted from the server when the person asks for it: what the
+/// account holds of the kind is held as unread before the choice takes its
+/// place in the feed, so the deletion finds it and nothing is left. Until
+/// then the record is not decoded, not told and not asked for again.
+#[test]
+fn off_and_delete_takes_what_never_arrived_here_too() {
+    let (world, mut laptop, mut phone) = synced();
+    laptop.set_directions(QUERY, UP);
+    phone.device.query("q9", "n", "from phone");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // The record of the query the phone created left no trace here.
+    assert!(!laptop.texts().contains(&"from phone".to_string()));
+    assert_eq!(laptop.unread(), Vec::<String>::new());
+    assert_eq!(laptop.pending(), 0);
+
+    laptop
+        .set(&world, QUERY, Choice::OffAndDelete)
+        .expect("off");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // Nothing of the kind is left on the server, the record that never
+    // arrived here included, and both devices keep their copies.
+    assert_eq!(every_live(&world, &phone, QUERY), Vec::<String>::new());
+    assert_eq!(
+        laptop.kinds(),
+        [(QUERY, KindState::Off), (SNIPPET, KindState::On)]
+    );
+    assert_eq!(
+        phone.kinds(),
+        [(QUERY, KindState::Off), (SNIPPET, KindState::On)]
+    );
+    assert!(laptop.texts().contains(&"query one".to_string()));
+    assert!(phone.texts().contains(&"from phone".to_string()));
+    assert_eq!(laptop.unread(), Vec::<String>::new());
+    assert_eq!(laptop.pending(), 0);
+}
+
 /// A first sync of a kind whose download is off still brings the records of
 /// the items that are here already, because they are on both sides: the
 /// review shows the conflict that accepting then makes.
@@ -562,6 +601,58 @@ fn what_arrives_renamed_goes_back_up_and_the_review_says_what_stays() {
     );
     assert_eq!(live(&world, &phone, SNIPPET, &["s2"]), Vec::<String>::new());
     assert!(laptop.texts().contains(&"local one".to_string()));
+}
+
+/// A tombstone of an item that is here does not make the review tell that
+/// the item stays here: its id is on both sides, so accepting raises it
+/// over the deletion and it goes back up whatever the upload box says,
+/// which is what the review has to say.
+#[test]
+fn the_review_says_an_item_the_account_deleted_goes_back_up() {
+    let (world, mut laptop, mut phone) = synced();
+    // Both boxes off: the kind stops here, the copies stay, and the other
+    // device deletes one of them meanwhile.
+    laptop.set_directions(SNIPPET, NOWHERE);
+    phone
+        .device
+        .sql("DELETE FROM snp_snippets WHERE id = 's1'", &[]);
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // Only the download is turned on: the kind waits for its review.
+    laptop.set_directions(SNIPPET, DOWN);
+    let preview = laptop.preview(&world).expect("preview");
+    let counted: Vec<_> = preview
+        .kinds
+        .iter()
+        .map(|kind| (kind.collection, kind.counts))
+        .collect();
+    assert_eq!(
+        counted,
+        [(
+            SNIPPET,
+            FirstSyncCounts {
+                added_here: 0,
+                added_to_account: 1,
+                equal: 1,
+                conflicts: 0,
+            }
+        )]
+    );
+    assert_eq!(preview.stays_here, []);
+
+    let backup = laptop.backup("before-the-review.db");
+    assert_eq!(
+        laptop.accept(&world, &preview, &backup).expect("accept"),
+        [SNIPPET]
+    );
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    // The accepted round did what the review said: the item went back up
+    // over the deletion, and both devices hold it again.
+    assert_eq!(live(&world, &phone, SNIPPET, &["s1"]), ["s1"]);
+    assert!(laptop.texts().contains(&"snippet one".to_string()));
+    assert!(phone.texts().contains(&"snippet one".to_string()));
+    assert_eq!(laptop.pending(), 0);
 }
 
 /// The same flow with the boxes at their default, run before every change of

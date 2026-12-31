@@ -81,6 +81,13 @@ impl<S: CopyStore> Run<'_, S> {
             if deletes && !matches!(self.pull()?, Pulled::Head) {
                 return Err(ChoiceError::NotCaughtUp);
             }
+            // A device deletes what it has read. A record the download of
+            // the kind kept out was settled without being read and leaves no
+            // trace the deletion could find, so what the account holds of it
+            // is held as unread before the choice takes its place in the feed.
+            if deletes && let Some(collection) = collection {
+                self.hold_what_the_account_holds(collection)?;
+            }
             if self.send_choice_record(&record_id, &body, built_on, deletes)? {
                 return Ok(());
             }

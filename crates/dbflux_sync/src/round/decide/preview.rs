@@ -170,7 +170,20 @@ impl<S: CopyStore> Run<'_, S> {
         here_unread: &ItemKeys,
         preview: &mut Preview,
     ) -> Result<(), ChoiceError> {
-        let in_account = by_local_id(records);
+        // The records of the account by their local ids, deleted ones too: a
+        // tombstone holds the id, and the item is then on both sides —
+        // accepting raises it and sends it back up over the deletion,
+        // whatever the upload box says, so it does not stay here.
+        let in_account: BTreeMap<(&str, &str), &Record> = records
+            .iter()
+            .map(|record| {
+                let header = &record.header;
+                (
+                    (header.collection.as_str(), header.local_id.as_str()),
+                    record,
+                )
+            })
+            .collect();
         // Items that take an id of the account.
         let taken: BTreeSet<(SyncCollection, &str)> = planned
             .batch
