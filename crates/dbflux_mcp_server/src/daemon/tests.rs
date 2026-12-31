@@ -232,6 +232,47 @@ async fn a_suppressed_link_rate_refusal_keeps_its_operator_link_identity() {
     assert!(details.contains("\"via\":\"operator_link\""), "{details}");
 }
 
+#[tokio::test]
+async fn an_agent_socket_aggregate_closed_by_a_link_refusal_keeps_the_socket_path() {
+    let daemon = daemon_with_burst(1, "daemon_mixed_rate_window.sqlite");
+    let socket = "/run/dbflux/agent.sock";
+    *daemon.audit_socket.lock().expect("the audit socket lock") =
+        Some(std::path::PathBuf::from(socket));
+    *daemon.refusals.lock().expect("the refusals lock") =
+        RefusalAudit::new(1, Duration::from_millis(200));
+    let agent_scope = super::request_rate::PeerScope::agent_socket(9, socket.into());
+    daemon.record_rate_refusal(&agent_scope).await;
+    daemon.record_rate_refusal(&agent_scope).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let link_scope = super::request_rate::PeerScope::operator_link(9, "claude");
+    daemon.record_rate_refusal(&link_scope).await;
+
+    let rows = daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log");
+    let aggregate = rows
+        .iter()
+        .find(|row| {
+            row.actor_id == "agent-uid-9"
+                && row
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("Suppressed 1"))
+        })
+        .unwrap_or_else(|| panic!("the agent-socket aggregate was recorded: {rows:?}"));
+    assert_eq!(aggregate.object_type.as_deref(), Some("agent_socket"));
+    assert_eq!(
+        aggregate.object_id.as_deref(),
+        Some(socket),
+        "{aggregate:?}"
+    );
+}
+
 #[test]
 fn the_backoff_grows_to_its_cap_and_escalates_once() {
     let mut monitor = AcceptFailureMonitor::default();

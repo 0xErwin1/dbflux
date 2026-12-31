@@ -374,6 +374,21 @@ impl DaemonServer {
                 .await;
             return;
         }
+        let fallback_socket;
+        let socket_path = if socket_path.as_os_str().is_empty() {
+            fallback_socket = lock_ignoring_poison(&self.audit_socket).clone();
+            match fallback_socket.as_deref() {
+                Some(path) => path,
+                None => {
+                    log::warn!(
+                        "no agent socket path to record a suppressed refusal from uid {peer_uid}"
+                    );
+                    return;
+                }
+            }
+        } else {
+            socket_path
+        };
         self.record_peer_event(
             peer_uid,
             socket_path,

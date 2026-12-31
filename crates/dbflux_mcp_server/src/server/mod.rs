@@ -720,7 +720,8 @@ async fn terminate_detached_process_variants_blocking(
     let state = state.clone();
     let target = profile_id.to_string();
     let label = profile_id.to_string();
-    let result = tokio::task::spawn_blocking(move || {
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
         let mut local = TerminationOutcomes::default();
         terminate_detached_process_variants_with_outcomes(
             &state,
@@ -728,11 +729,23 @@ async fn terminate_detached_process_variants_blocking(
             &mut local,
             terminate_shared_detached_process,
         );
-        local
-    })
-    .await;
-    match result {
-        Ok(local) => outcomes.merge(local),
+        // A cancelled deadline drops the receiver; report late failures
+        // instead of losing the hook's error with the closed link.
+        if let Err(local) = result_sender.send(local) {
+            for error in local.into_final_errors() {
+                log::error!(
+                    "detached hook termination failed after its teardown deadline: {error}"
+                );
+            }
+        }
+    });
+    match worker.await {
+        Ok(()) => match result_receiver.await {
+            Ok(local) => outcomes.merge(local),
+            Err(_) => outcomes.record_unkeyed(format!(
+                "terminating detached hooks for '{label}' sent no outcome"
+            )),
+        },
         Err(error) => outcomes.record_unkeyed(format!(
             "terminating detached hooks for '{label}' did not finish cleanly: {error}"
         )),
