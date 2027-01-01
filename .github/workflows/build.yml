@@ -976,7 +976,7 @@ jobs:
 
       - name: Sign Windows executable
         if: inputs.channel == 'stable' || inputs.channel == 'rc'
-        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092  # v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb  # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: '963ebe33-9db3-4a84-9eea-f726ca65dd9c'
@@ -1052,7 +1052,7 @@ jobs:
 
       - name: Sign Windows installer
         if: inputs.channel == 'stable' || inputs.channel == 'rc'
-        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092  # v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb  # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: '963ebe33-9db3-4a84-9eea-f726ca65dd9c'
@@ -1225,7 +1225,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y rpm debsigs
 
       - name: Import GPG key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd  # v7.0.0
+        uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb  # v7.1.0
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
