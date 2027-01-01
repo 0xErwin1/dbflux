@@ -17,7 +17,7 @@ use crate::SshCredentials;
 use crate::host_key;
 
 #[path = "../../tests/support/sshd.rs"]
-mod sshd;
+pub(crate) mod sshd;
 use sshd::{Sshd, echo_target, free_port, run_keygen};
 
 // --- the bridge, against a stand-in for the channel --------------------------

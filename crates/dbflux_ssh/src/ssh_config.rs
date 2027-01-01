@@ -331,7 +331,7 @@ impl SshConfigFile {
             });
         }
         let mut visiting = Vec::new();
-        self.resolve_host_inner(alias, local_user, home, true, &mut visiting)
+        self.resolve_host_inner(alias, local_user, home, true, true, &mut visiting)
     }
 
     fn resolve_host_inner(
@@ -340,6 +340,7 @@ impl SshConfigFile {
         local_user: &str,
         home: &Path,
         require_match: bool,
+        expand_proxy_jump: bool,
         visiting: &mut Vec<String>,
     ) -> Result<ResolvedHost, SshConfigError> {
         let state = self.resolve_state_with_local_user(alias, local_user);
@@ -356,7 +357,8 @@ impl SshConfigFile {
         }
 
         let mut proxy_jump = Vec::new();
-        if let Some(raw_jump) = state.proxy_jump.as_deref()
+        if expand_proxy_jump
+            && let Some(raw_jump) = state.proxy_jump.as_deref()
             && !raw_jump.trim().eq_ignore_ascii_case("none")
         {
             if visiting.len() >= MAX_PROXY_JUMP_DEPTH {
@@ -367,24 +369,34 @@ impl SshConfigFile {
             }
             let hops = parse_proxy_jump_hops(alias, raw_jump)?;
             visiting.push(alias.to_string());
-            for hop in hops {
+            for (index, hop) in hops.into_iter().enumerate() {
                 if visiting.iter().any(|seen| seen == &hop.host) {
                     let mut cycle = visiting.clone();
                     cycle.push(hop.host);
                     visiting.pop();
                     return Err(SshConfigError::ProxyJumpCycle { cycle });
                 }
-                let mut resolved_hop =
-                    self.resolve_host_inner(&hop.host, local_user, home, false, visiting)?;
+                // OpenSSH only expands ProxyJump on the first hop in a
+                // comma-separated list; later hops are dialed through the
+                // preceding hop rather than through their own ProxyJump.
+                let mut resolved_hop = self.resolve_host_inner(
+                    &hop.host,
+                    local_user,
+                    home,
+                    false,
+                    index == 0,
+                    visiting,
+                )?;
                 if let Some(user) = hop.user {
                     resolved_hop.user = Some(user);
                 }
                 if let Some(port) = hop.port {
                     resolved_hop.port = port;
                 }
-                // Flatten nested ProxyJumps so outermost bastion comes first.
-                let nested = std::mem::take(&mut resolved_hop.proxy_jump);
-                proxy_jump.extend(nested);
+                if index == 0 {
+                    let nested = std::mem::take(&mut resolved_hop.proxy_jump);
+                    proxy_jump.extend(nested);
+                }
                 proxy_jump.push(resolved_hop);
             }
             visiting.pop();
@@ -1722,6 +1734,31 @@ mod tests {
                 directive: "ProxyCommand",
             })
         );
+    }
+
+    #[test]
+    fn proxy_jump_list_only_expands_first_hop() {
+        // Matches OpenSSH 10.6: with `ProxyJump a,b` where `b` has `ProxyJump a`,
+        // only the first hop (`a`) expands its own ProxyJump, yielding `a -> b`.
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host a\n  HostName a.example.com\n",
+                "Host b\n  HostName b.example.com\n  ProxyJump a\n",
+                "Host target\n  HostName target.internal\n  ProxyJump a,b\n",
+            ),
+        );
+        let config = fixture.load();
+        let resolved = config
+            .resolve_with_local_user("target", "alice", &fixture.home())
+            .unwrap();
+        let hops: Vec<&str> = resolved
+            .proxy_jump
+            .iter()
+            .map(|h| h.host_name.as_str())
+            .collect();
+        assert_eq!(hops, vec!["a.example.com", "b.example.com"]);
     }
 
     #[test]

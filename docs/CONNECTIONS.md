@@ -177,9 +177,11 @@ the `IdentityFile` that host names, falling back to your SSH agent or default
 keys when it names none. `Include`, `Match` and the `%h`, `%r` and `%d` tokens
 inside an `IdentityFile` resolve the way OpenSSH resolves them.
 
-A host whose config needs `ProxyJump` or `ProxyCommand` is listed and marked:
-DBFlux cannot reach it, and connecting fails with that reason instead of
-dialing the bastion directly. Host keys keep being verified against DBFlux's
+Hosts whose config uses `ProxyJump` resolve and connect through each bastion
+hop (including multi-hop chains and `ProxyJump none`), verifying each hop's
+host key and credentials in turn. A host whose config needs `ProxyCommand` is
+listed and marked: DBFlux cannot reach it, and connecting fails with that reason
+instead of dialing the target directly. Host keys keep being verified against DBFlux's
 own store in its data directory rather than your `~/.ssh/known_hosts`, so a
 host you have reached from a terminal for years still asks you to confirm its
 key the first time.

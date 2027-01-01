@@ -357,10 +357,12 @@ impl ConnectionManagerWindow {
         let this = cx.entity().clone();
         let shown = banner.refusal.presented.clone();
         let target = banner.target.clone();
-
-        let task = cx
-            .background_executor()
-            .spawn(async move { dbflux_ssh::trust_presented_host_key(&target, &shown) });
+        let ssh_secret = self
+            .effective_ssh_test_target(cx)
+            .and_then(|(_, secret)| secret);
+        let task = cx.background_executor().spawn(async move {
+            dbflux_ssh::trust_presented_host_key_with_secret(&target, &shown, ssh_secret.as_deref())
+        });
 
         cx.spawn(async move |_this, cx| {
             let result = task.await;

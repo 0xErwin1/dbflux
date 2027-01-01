@@ -212,19 +212,17 @@ impl SshTunnelsSection {
         let Some(config) = self.ssh_tested_target.clone() else {
             return;
         };
+        let (_, secret) = self.form_ssh_config(cx);
         let shown = refusal.presented.clone();
-
         self.leave_trust_row();
         self.ssh_test_status = SshTestStatus::Testing;
         self.ssh_test_error = None;
         cx.notify();
-
         let this = cx.entity().clone();
         let revision = self.ssh_form_revision;
-
-        let task = cx
-            .background_executor()
-            .spawn(async move { dbflux_ssh::trust_presented_host_key(&config, &shown) });
+        let task = cx.background_executor().spawn(async move {
+            dbflux_ssh::trust_presented_host_key_with_secret(&config, &shown, secret.as_deref())
+        });
 
         cx.spawn(async move |_this, cx| {
             let result = task.await;

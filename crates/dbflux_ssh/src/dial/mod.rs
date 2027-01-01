@@ -16,7 +16,7 @@
 
 mod bridge;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::io;
 use std::os::unix::net::UnixStream;

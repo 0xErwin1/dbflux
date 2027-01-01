@@ -6,7 +6,7 @@
 //! implements `TunnelConnector` for SSH-specific forwarding logic.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -561,8 +561,17 @@ fn establish_session_verified(
     verify_hop: impl Fn(&Session, &str, u16) -> HostKeyVerdict,
     verify_target: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
 ) -> Result<Session, EstablishError> {
-    let total_start = std::time::Instant::now();
     let plan = resolve_dial_plan(config).map_err(EstablishError::Other)?;
+    establish_session_with_plan(&plan, credentials, verify_hop, verify_target)
+}
+
+fn establish_session_with_plan(
+    plan: &ResolvedDialPlan,
+    credentials: SshCredentials<'_>,
+    verify_hop: impl Fn(&Session, &str, u16) -> HostKeyVerdict,
+    verify_target: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
+) -> Result<Session, EstablishError> {
+    let total_start = std::time::Instant::now();
 
     let hop_secret = if matches!(plan.target.auth_method, SshAuthMethod::PrivateKey { .. }) {
         credentials.secret
@@ -649,7 +658,7 @@ fn authenticate_session(
     Ok(())
 }
 
-/// Opens a TCP connection (directly or through an upstream `direct-tcpip`
+/// Opens a connection (directly over TCP or through an upstream `direct-tcpip`
 /// `ProxyJump` session) and runs the SSH handshake.
 fn dial_and_handshake_hop(
     upstream: Option<Session>,
@@ -666,20 +675,29 @@ fn dial_and_handshake_hop(
         config.port
     );
     let phase_start = std::time::Instant::now();
-    let tcp = match upstream {
-        Some(jump_session) => open_jump_bridge(jump_session, &config.host, config.port)?,
-        None => TcpStream::connect((&*config.host, config.port)).map_err(|e| {
-            DbError::connection_failed(format!(
-                "Failed to connect to SSH server {}:{}: {}",
-                config.host, config.port, e
-            ))
-        })?,
-    };
-    tcp.set_nodelay(true).ok();
-    tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
-        .ok();
-    tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)))
-        .ok();
+    let mut session = Session::new()
+        .map_err(|e| DbError::connection_failed(format!("Failed to create SSH session: {}", e)))?;
+
+    match upstream {
+        Some(jump_session) => {
+            attach_jump_stream(&mut session, jump_session, &config.host, config.port)?;
+        }
+        None => {
+            let tcp = TcpStream::connect((&*config.host, config.port)).map_err(|e| {
+                DbError::connection_failed(format!(
+                    "Failed to connect to SSH server {}:{}: {}",
+                    config.host, config.port, e
+                ))
+            })?;
+            tcp.set_nodelay(true).ok();
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .ok();
+            tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)))
+                .ok();
+            session.set_tcp_stream(tcp);
+        }
+    }
+
     log::info!(
         "[SSH] Phase 1/3: Connect completed in {:.2}ms",
         phase_start.elapsed().as_secs_f64() * 1000.0
@@ -687,9 +705,6 @@ fn dial_and_handshake_hop(
 
     log::info!("[SSH] Phase 2/3: Creating SSH session and handshake");
     let phase_start = std::time::Instant::now();
-    let mut session = Session::new()
-        .map_err(|e| DbError::connection_failed(format!("Failed to create SSH session: {}", e)))?;
-    session.set_tcp_stream(tcp);
     session.set_timeout(30000);
     session
         .handshake()
@@ -704,14 +719,50 @@ fn dial_and_handshake_hop(
     Ok(session)
 }
 
-/// Bridges a single `direct-tcpip` channel on `jump_session` to a loopback
-/// `TcpStream` so the next `ssh2::Session` in a `ProxyJump` chain can
-/// handshake and authenticate over it.
-fn open_jump_bridge(
+#[cfg(unix)]
+fn attach_jump_stream(
+    session: &mut Session,
     jump_session: Session,
     next_host: &str,
     next_port: u16,
-) -> Result<TcpStream, DbError> {
+) -> Result<(), DbError> {
+    let channel = jump_session
+        .channel_direct_tcpip(next_host, next_port, None)
+        .map_err(|e| {
+            DbError::connection_failed(format!(
+                "Failed to open ProxyJump direct-tcpip channel to {next_host}:{next_port}: {e}"
+            ))
+        })?;
+    let (client_stream, bridge_stream) = std::os::unix::net::UnixStream::pair().map_err(|e| {
+        DbError::connection_failed(format!("Failed to create ProxyJump socket pair: {e}"))
+    })?;
+    client_stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    client_stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+
+    std::thread::Builder::new()
+        .name("dbflux-ssh-jump".to_string())
+        .spawn(move || {
+            run_jump_bridge(jump_session, channel, bridge_stream);
+        })
+        .map_err(|e| {
+            DbError::connection_failed(format!("Failed to spawn ProxyJump bridge thread: {e}"))
+        })?;
+
+    session.set_tcp_stream(client_stream);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn attach_jump_stream(
+    session: &mut Session,
+    jump_session: Session,
+    next_host: &str,
+    next_port: u16,
+) -> Result<(), DbError> {
     let channel = jump_session
         .channel_direct_tcpip(next_host, next_port, None)
         .map_err(|e| {
@@ -738,26 +789,259 @@ fn open_jump_bridge(
             // Drop the listener immediately so only our single downstream
             // session can ever connect to this bridge.
             drop(listener);
-
-            jump_session.set_blocking(false);
-            let Ok(mut conn) = ForwardingConnection::new(local_stream, channel) else {
-                return;
-            };
-            while !conn.closed {
-                let activity = conn.poll(
-                    |channel, data| channel.write_all(data),
-                    |client, data| client.write_all(data),
-                );
-                adaptive_sleep(activity, true);
-            }
+            local_stream.set_nodelay(true).ok();
+            run_jump_bridge(jump_session, channel, local_stream);
         })
         .map_err(|e| {
             DbError::connection_failed(format!("Failed to spawn ProxyJump bridge thread: {e}"))
         })?;
 
-    TcpStream::connect(("127.0.0.1", local_port)).map_err(|e| {
+    let tcp = TcpStream::connect(("127.0.0.1", local_port)).map_err(|e| {
         DbError::connection_failed(format!("Failed to connect to ProxyJump bridge: {e}"))
-    })
+    })?;
+    tcp.set_nodelay(true).ok();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    session.set_tcp_stream(tcp);
+    Ok(())
+}
+
+trait JumpLocalSocket: Read + Write + Send + 'static {
+    fn set_nonblocking_mode(&self) -> std::io::Result<()>;
+    fn shutdown_side(&self, how: std::net::Shutdown);
+}
+
+#[cfg(unix)]
+impl JumpLocalSocket for std::os::unix::net::UnixStream {
+    fn set_nonblocking_mode(&self) -> std::io::Result<()> {
+        self.set_nonblocking(true)
+    }
+
+    fn shutdown_side(&self, how: std::net::Shutdown) {
+        self.shutdown(how).ok();
+    }
+}
+
+impl JumpLocalSocket for TcpStream {
+    fn set_nonblocking_mode(&self) -> std::io::Result<()> {
+        self.set_nonblocking(true)
+    }
+
+    fn shutdown_side(&self, how: std::net::Shutdown) {
+        self.shutdown(how).ok();
+    }
+}
+
+/// Non-blocking pump between a `ProxyJump` `direct-tcpip` channel and the local
+/// socket fed to the downstream `ssh2::Session`. Buffers pending writes on
+/// `WouldBlock` / `Interrupted` so backpressure never drops the SSH session.
+fn run_jump_bridge<L: JumpLocalSocket>(jump_session: Session, channel: ssh2::Channel, local: L) {
+    if local.set_nonblocking_mode().is_err() {
+        return;
+    }
+    jump_session.set_blocking(false);
+
+    let mut bridge = JumpBridge::new(channel, local);
+    while !bridge.released {
+        let moved = bridge.step();
+        adaptive_sleep(moved, true);
+    }
+    drop(jump_session);
+}
+
+struct JumpBridge<L: JumpLocalSocket> {
+    remote: ssh2::Channel,
+    local: L,
+    to_remote: Vec<u8>,
+    to_local: Vec<u8>,
+    local_finished: bool,
+    eof_sent: bool,
+    remote_finished: bool,
+    local_shut: bool,
+    failed: bool,
+    released: bool,
+    buffer: Vec<u8>,
+}
+
+impl<L: JumpLocalSocket> JumpBridge<L> {
+    fn new(remote: ssh2::Channel, local: L) -> Self {
+        Self {
+            remote,
+            local,
+            to_remote: Vec::new(),
+            to_local: Vec::new(),
+            local_finished: false,
+            eof_sent: false,
+            remote_finished: false,
+            local_shut: false,
+            failed: false,
+            released: false,
+            buffer: vec![0_u8; 16 * 1024],
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        if self.released {
+            return false;
+        }
+        let mut moved = false;
+        moved |= self.flush_to_remote();
+        moved |= self.read_from_local();
+        moved |= self.flush_to_remote();
+        moved |= self.flush_to_local();
+        moved |= self.read_from_remote();
+        moved |= self.flush_to_local();
+        moved |= self.finish_halves();
+
+        let drained = self.to_remote.is_empty() && self.to_local.is_empty();
+        if self.failed || (self.local_finished && self.remote_finished && drained) {
+            self.release();
+            moved = true;
+        }
+        moved
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            if let Err(error) = self.remote.close() {
+                log::debug!("[SSH] ProxyJump channel close failed: {error}");
+            }
+            self.local.shutdown_side(std::net::Shutdown::Both);
+        }
+    }
+
+    fn flush_to_remote(&mut self) -> bool {
+        let mut moved = false;
+        while !self.to_remote.is_empty() {
+            match self.remote.write(&self.to_remote) {
+                Ok(0) => break,
+                Ok(count) => {
+                    self.to_remote.drain(..count);
+                    moved = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    log::debug!("[SSH] ProxyJump channel write failed: {error}");
+                    self.failed = true;
+                    return true;
+                }
+            }
+        }
+        moved
+    }
+
+    fn read_from_local(&mut self) -> bool {
+        if self.local_finished || !self.to_remote.is_empty() {
+            return false;
+        }
+        match self.local.read(&mut self.buffer) {
+            Ok(0) => {
+                self.local_finished = true;
+                true
+            }
+            Ok(count) => {
+                if let Some(chunk) = self.buffer.get(..count) {
+                    self.to_remote.extend_from_slice(chunk);
+                }
+                true
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::Interrupted =>
+            {
+                false
+            }
+            Err(error) => {
+                log::debug!("[SSH] ProxyJump local read failed: {error}");
+                self.failed = true;
+                true
+            }
+        }
+    }
+
+    fn flush_to_local(&mut self) -> bool {
+        let mut moved = false;
+        while !self.to_local.is_empty() {
+            match self.local.write(&self.to_local) {
+                Ok(0) => break,
+                Ok(count) => {
+                    self.to_local.drain(..count);
+                    moved = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    log::debug!("[SSH] ProxyJump local write failed: {error}");
+                    self.failed = true;
+                    return true;
+                }
+            }
+        }
+        moved
+    }
+
+    fn read_from_remote(&mut self) -> bool {
+        if self.remote_finished || !self.to_local.is_empty() {
+            return false;
+        }
+        match self.remote.read(&mut self.buffer) {
+            Ok(0) => {
+                if self.remote.eof() {
+                    self.remote_finished = true;
+                    return true;
+                }
+                false
+            }
+            Ok(count) => {
+                if let Some(chunk) = self.buffer.get(..count) {
+                    self.to_local.extend_from_slice(chunk);
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if self.remote.eof() {
+                    self.remote_finished = true;
+                    return true;
+                }
+                false
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => false,
+            Err(error) => {
+                log::debug!("[SSH] ProxyJump channel read failed: {error}");
+                self.failed = true;
+                true
+            }
+        }
+    }
+
+    fn finish_halves(&mut self) -> bool {
+        let mut moved = false;
+        if self.local_finished && self.to_remote.is_empty() && !self.eof_sent {
+            match self.remote.send_eof() {
+                Ok(()) => {
+                    self.eof_sent = true;
+                    moved = true;
+                }
+                Err(error) => {
+                    let io_err = std::io::Error::from(error);
+                    if io_err.kind() != std::io::ErrorKind::WouldBlock {
+                        log::debug!("[SSH] ProxyJump channel eof failed: {io_err}");
+                        self.eof_sent = true;
+                    }
+                }
+            }
+        }
+        if self.remote_finished && self.to_local.is_empty() && !self.local_shut {
+            self.local.shutdown_side(std::net::Shutdown::Write);
+            self.local_shut = true;
+            moved = true;
+        }
+        moved
+    }
 }
 
 /// Walks the `ProxyJump` chain to the first hop whose host key is not yet
@@ -765,19 +1049,37 @@ fn open_jump_bridge(
 /// that hop's handshaked `Session` and resolved `(host, port)`.
 fn dial_first_untrusted_hop(
     config: &SshTunnelConfig,
+    secret: Option<&str>,
 ) -> Result<(Session, SshTunnelConfig), DbError> {
     let plan = resolve_dial_plan(config)?;
+    let known_hosts = host_key::tofu_known_hosts_path()?;
+    dial_first_untrusted_hop_in(&plan, secret, &known_hosts)
+}
+
+fn dial_first_untrusted_hop_in(
+    plan: &ResolvedDialPlan,
+    secret: Option<&str>,
+    known_hosts: &Path,
+) -> Result<(Session, SshTunnelConfig), DbError> {
+    let hop_secret = if matches!(plan.target.auth_method, SshAuthMethod::PrivateKey { .. }) {
+        secret
+    } else {
+        None
+    };
     let mut upstream: Option<Session> = None;
 
     for hop in &plan.jump_hops {
         let session = dial_and_handshake_hop(upstream.take(), hop)?;
-        match host_key::verify_host_key_typed(&session, &hop.host, hop.port, None)? {
+        let (key, _) = session.host_key().ok_or_else(|| {
+            DbError::connection_failed("SSH server did not present a host key".to_string())
+        })?;
+        match host_key::verify_host_key_at_typed(known_hosts, &hop.host, hop.port, key, None)? {
             Ok(()) => {
                 authenticate_session(
                     &session,
                     hop,
                     SshCredentials {
-                        secret: None,
+                        secret: hop_secret,
                         private_key: None,
                     },
                 )?;
@@ -793,13 +1095,22 @@ fn dial_first_untrusted_hop(
     }
 
     let session = dial_and_handshake_hop(upstream, &plan.target)?;
-    Ok((session, plan.target))
+    Ok((session, plan.target.clone()))
 }
 
 /// Reads the host key the server named by `config` presents, without pinning
 /// it, so a caller can show the fingerprint before deciding to trust it (C1).
 pub fn fetch_host_key_fingerprint(config: &SshTunnelConfig) -> Result<String, DbError> {
-    let (session, _) = dial_first_untrusted_hop(config)?;
+    fetch_host_key_fingerprint_with_secret(config, None)
+}
+
+/// Same as [`fetch_host_key_fingerprint`], passing `secret` (key passphrase)
+/// when authenticating through already-trusted `ProxyJump` bastions.
+pub fn fetch_host_key_fingerprint_with_secret(
+    config: &SshTunnelConfig,
+    secret: Option<&str>,
+) -> Result<String, DbError> {
+    let (session, _) = dial_first_untrusted_hop(config, secret)?;
     host_key::session_fingerprint(&session)
 }
 
@@ -815,7 +1126,17 @@ pub fn enroll_host_key(
     config: &SshTunnelConfig,
     expected_fingerprint: Option<&str>,
 ) -> Result<EnrolledHostKey, DbError> {
-    let (session, resolved) = dial_first_untrusted_hop(config)?;
+    enroll_host_key_with_secret(config, expected_fingerprint, None)
+}
+
+/// Same as [`enroll_host_key`], passing `secret` (key passphrase) when
+/// authenticating through already-trusted `ProxyJump` bastions.
+pub fn enroll_host_key_with_secret(
+    config: &SshTunnelConfig,
+    expected_fingerprint: Option<&str>,
+    secret: Option<&str>,
+) -> Result<EnrolledHostKey, DbError> {
+    let (session, resolved) = dial_first_untrusted_hop(config, secret)?;
     let (key, _) = session.host_key().ok_or_else(|| {
         DbError::connection_failed("SSH server did not present a host key".to_string())
     })?;
@@ -912,11 +1233,22 @@ pub fn trust_presented_host_key(
     config: &SshTunnelConfig,
     shown_fingerprint: &str,
 ) -> Result<EnrolledHostKey, DbError> {
+    trust_presented_host_key_with_secret(config, shown_fingerprint, None)
+}
+
+/// Same as [`trust_presented_host_key`], forwarding `secret` (key passphrase)
+/// so already-trusted `ProxyJump` bastions using passphrase-protected keys
+/// can be traversed before enrolling the downstream host.
+pub fn trust_presented_host_key_with_secret(
+    config: &SshTunnelConfig,
+    shown_fingerprint: &str,
+    secret: Option<&str>,
+) -> Result<EnrolledHostKey, DbError> {
     trust_presented_host_key_with(
         config,
         shown_fingerprint,
-        fetch_host_key_fingerprint,
-        enroll_host_key,
+        |cfg| fetch_host_key_fingerprint_with_secret(cfg, secret),
+        |cfg, expected| enroll_host_key_with_secret(cfg, expected, secret),
     )
 }
 
@@ -1553,6 +1885,231 @@ mod resolve_for_dial_tests {
             "catchall.example.com",
         ] {
             assert!(!message.contains(forbidden), "got: {message}");
+        }
+    }
+
+    #[test]
+    fn trust_presented_host_key_with_secret_forwards_secret_to_fetch_and_enroll() {
+        let saw_fetch = std::cell::Cell::new(false);
+        let saw_enroll = std::cell::Cell::new(false);
+        let config = SshTunnelConfig {
+            host: "target.internal".to_string(),
+            port: 22,
+            user: "alice".to_string(),
+            auth_method: SshAuthMethod::PrivateKey { key_path: None },
+            ssh_config_host: None,
+        };
+
+        let secret = Some("bastion-passphrase");
+        let result = trust_presented_host_key_with(
+            &config,
+            "SHA256:abc",
+            |_cfg| {
+                saw_fetch.set(secret == Some("bastion-passphrase"));
+                Ok("SHA256:abc".to_string())
+            },
+            |_cfg, expected| {
+                saw_enroll.set(secret == Some("bastion-passphrase"));
+                assert_eq!(expected, Some("SHA256:abc"));
+                Ok(EnrolledHostKey {
+                    host: "target.internal".to_string(),
+                    port: 22,
+                    fingerprint: "SHA256:abc".to_string(),
+                })
+            },
+        );
+        assert!(result.is_ok());
+        assert!(saw_fetch.get() && saw_enroll.get());
+    }
+
+    #[cfg(unix)]
+    mod proxy_jump_sshd {
+        use super::*;
+        use crate::dial::tests::sshd;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        fn fixture_ssh_config(home: &std::path::Path, contents: &str) {
+            let ssh_dir = home.join(".ssh");
+            std::fs::create_dir_all(&ssh_dir).unwrap();
+            std::fs::write(ssh_dir.join("config"), contents).unwrap();
+        }
+
+        #[test]
+        #[ignore = "needs sshd and ssh-keygen on the machine"]
+        #[allow(clippy::too_many_lines)]
+        fn two_hop_proxy_jump_verifies_and_enrolls_bastion_then_target_with_passphrase() {
+            let bastion = sshd::Sshd::start();
+            let bastion2 = sshd::Sshd::start();
+            let target = sshd::Sshd::start();
+
+            // Replace bastion's authorized key with a passphrase-protected key
+            // so we also verify passphrase forwarding through the trust flow.
+            let passphrase = "jump-key-passphrase";
+            let bastion_key_path = bastion.directory.path().join("bastion_user_key");
+            let status = Command::new(sshd::locate("ssh-keygen"))
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    passphrase,
+                    "-C",
+                    "bastion-test",
+                    "-f",
+                ])
+                .arg(&bastion_key_path)
+                .status()
+                .expect("run ssh-keygen");
+            assert!(status.success());
+            let pubkey = std::fs::read_to_string(bastion_key_path.with_extension("pub")).unwrap();
+            std::fs::write(bastion.directory.path().join("authorized_keys"), pubkey).unwrap();
+
+            let home = TempDir::new().unwrap();
+            let bastion2_key_path = bastion2.directory.path().join("user_key");
+            let target_key_path = target.directory.path().join("user_key");
+            let user = std::env::var("USER").unwrap_or_else(|_| "alice".to_string());
+            fixture_ssh_config(
+                home.path(),
+                &format!(
+                    "Host bastion\n  HostName 127.0.0.1\n  Port {bp}\n  User {user}\n  IdentityFile {bk}\n\n\
+                 Host bastion2\n  HostName 127.0.0.1\n  Port {b2p}\n  User {user}\n  IdentityFile {b2k}\n\n\
+                 Host target\n  HostName 127.0.0.1\n  Port {tp}\n  User {user}\n  IdentityFile {tk}\n  ProxyJump bastion,bastion2\n",
+                    bp = bastion.port,
+                    bk = bastion_key_path.display(),
+                    b2p = bastion2.port,
+                    b2k = bastion2_key_path.display(),
+                    tp = target.port,
+                    tk = target_key_path.display(),
+                ),
+            );
+
+            let config = aliased_tunnel("target", None);
+            let plan = resolve_dial_plan_in(&config, &user, home.path()).unwrap();
+            let known_hosts = home.path().join("known_hosts");
+
+            // 1. Unknown bastion key refuses before reaching target.
+            let err = establish_session_with_plan(
+                &plan,
+                SshCredentials {
+                    secret: Some(passphrase),
+                    private_key: None,
+                },
+                |s, h, p| {
+                    let (k, _) = s.host_key().unwrap();
+                    host_key::verify_host_key_at_typed(&known_hosts, h, p, k, None)
+                },
+                |s, h, p| {
+                    let (k, _) = s.host_key().unwrap();
+                    host_key::verify_host_key_at_typed(&known_hosts, h, p, k, None)
+                },
+            )
+            .err()
+            .expect("unknown bastion key must be rejected");
+            assert!(matches!(
+                err,
+                EstablishError::HostKey(SshHostKeyError::Unknown { port, .. }) if port == bastion.port
+            ));
+
+            // 2. Changed bastion key refuses before reaching target.
+            host_key::enroll_host_key_at(
+                &known_hosts,
+                "127.0.0.1",
+                bastion.port,
+                b"wrong-key",
+                None,
+            )
+            .unwrap();
+            let err = establish_session_with_plan(
+                &plan,
+                SshCredentials {
+                    secret: Some(passphrase),
+                    private_key: None,
+                },
+                |s, h, p| {
+                    let (k, _) = s.host_key().unwrap();
+                    host_key::verify_host_key_at_typed(&known_hosts, h, p, k, None)
+                },
+                |_, _, _| panic!("target must not be dialed when bastion key mismatches"),
+            )
+            .err()
+            .expect("changed bastion key must be rejected");
+            assert!(matches!(
+                err,
+                EstablishError::HostKey(SshHostKeyError::Changed { port, .. }) if port == bastion.port
+            ));
+
+            // Reset known_hosts and perform show-then-pin enrollment:
+            // first bastion, then target (passing passphrase through bastion).
+            std::fs::remove_file(&known_hosts).unwrap();
+
+            let (bastion_sess, bastion_resolved) =
+                dial_first_untrusted_hop_in(&plan, Some(passphrase), &known_hosts).unwrap();
+            assert_eq!(bastion_resolved.port, bastion.port);
+            let (b_key, _) = bastion_sess.host_key().unwrap();
+            host_key::enroll_host_key_at(
+                &known_hosts,
+                &bastion_resolved.host,
+                bastion_resolved.port,
+                b_key,
+                Some(&bastion.fingerprint),
+            )
+            .unwrap();
+
+            // Second bastion enrollment must traverse the passphrase-protected first bastion.
+            let (bastion2_sess, bastion2_resolved) =
+                dial_first_untrusted_hop_in(&plan, Some(passphrase), &known_hosts).unwrap();
+            assert_eq!(bastion2_resolved.port, bastion2.port);
+            let (b2_key, _) = bastion2_sess.host_key().unwrap();
+            host_key::enroll_host_key_at(
+                &known_hosts,
+                &bastion2_resolved.host,
+                bastion2_resolved.port,
+                b2_key,
+                Some(&bastion2.fingerprint),
+            )
+            .unwrap();
+
+            // Target enrollment must traverse both bastions.
+            let (target_sess, target_resolved) =
+                dial_first_untrusted_hop_in(&plan, Some(passphrase), &known_hosts).unwrap();
+            assert_eq!(target_resolved.port, target.port);
+            let (t_key, _) = target_sess.host_key().unwrap();
+            host_key::enroll_host_key_at(
+                &known_hosts,
+                &target_resolved.host,
+                target_resolved.port,
+                t_key,
+                Some(&target.fingerprint),
+            )
+            .unwrap();
+
+            // 3. Full two-hop session establishment after enrolling both bastions and target.
+            let session = establish_session_with_plan(
+                &plan,
+                SshCredentials {
+                    secret: Some(passphrase),
+                    private_key: None,
+                },
+                |s, h, p| {
+                    let (k, _) = s.host_key().unwrap();
+                    host_key::verify_host_key_at_typed(&known_hosts, h, p, k, None)
+                },
+                |s, h, p| {
+                    let (k, _) = s.host_key().unwrap();
+                    host_key::verify_host_key_at_typed(&known_hosts, h, p, k, None)
+                },
+            )
+            .unwrap_or_else(|error| {
+                let message = match error {
+                    EstablishError::Other(error) => error.to_string(),
+                    EstablishError::HostKey(error) => error.to_string(),
+                };
+                panic!("two-hop session establishment failed: {message}");
+            });
+
+            assert!(session.authenticated());
+            drop(session);
         }
     }
 }
