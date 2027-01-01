@@ -32,6 +32,11 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
+    /// The stream from right after the last frame, with what was read ahead.
+    pub(super) fn into_inner(self) -> BufReader<R> {
+        self.inner
+    }
+
     /// The next frame without its newline, or `None` at a clean end of stream.
     ///
     /// A reply can carry values a copy-profile or unlock flow touched, so the

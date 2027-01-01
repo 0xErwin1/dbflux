@@ -14,6 +14,8 @@
 //! - [`connector`]: the `ssh` bridge, one process per link.
 //! - [`supervisor`]: one long-lived connection per machine with backoff and an
 //!   observable [`LinkState`].
+//! - [`agent_session`]: one agent's MCP stream to a machine, on a connection
+//!   of its own.
 //! - [`approvals`]: a machine's pending approvals, followed by push, and the
 //!   reading of its answer to a decision.
 //! - [`copy`]: what copying a connection to a machine sends, refuses and
@@ -24,6 +26,7 @@
 //! - [`service`]: [`MachineLinks`], the single object a UI holds.
 
 mod admin;
+mod agent_session;
 mod approvals;
 mod argv;
 mod backoff;
@@ -54,6 +57,7 @@ pub use admin::{
     read_profile_op, read_profile_settings, read_removal, read_replacement, read_test, read_update,
     remove_op, replace_op, test_op, typed_name_matches, update_op,
 };
+pub use agent_session::{AgentSessionError, AgentStream};
 pub use approvals::{
     ApprovalBook, BookChange, Decision, DecisionOutcome, EstimateLine, ListRead, estimate_line,
     interpret_decision,

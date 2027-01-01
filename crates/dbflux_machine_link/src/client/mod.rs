@@ -24,6 +24,7 @@
 //!   connection, and a consumer too slow for the stream is told how many it
 //!   missed (the stream is bounded) and reads the state again.
 
+mod agent;
 mod frame;
 
 use dbflux_core::DaemonEgressMode;
@@ -43,6 +44,7 @@ use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+pub(crate) use self::agent::start_agent_session;
 use self::frame::{FrameError, FrameReader};
 
 /// The id of the hello request; the reply must echo it.
@@ -320,7 +322,7 @@ impl OperatorClient {
         let mut sink: Box<dyn AsyncWrite + Send + Unpin> = Box::new(writer);
         let mut frames = FrameReader::new(reader, MAX_FRAME_BYTES);
 
-        send_hello(&mut sink, config).await?;
+        send_hello(&mut sink, config, &ALL_CAPABILITIES).await?;
         let reply = tokio::time::timeout(config.hello_timeout, frames.next_frame())
             .await
             .map_err(|_| ClientError::HelloTimeout)?;
@@ -587,6 +589,7 @@ fn encode_frame(request: &OperatorRequest) -> Result<Zeroizing<Vec<u8>>, ClientE
 async fn send_hello(
     sink: &mut Box<dyn AsyncWrite + Send + Unpin>,
     config: &ClientConfig,
+    capabilities: &[OperatorCapability],
 ) -> Result<(), ClientError> {
     let hello = OperatorRequest {
         id: HELLO_ID,
@@ -595,7 +598,7 @@ async fn send_hello(
         op: OperatorOp::Hello {
             protocol_version: OPERATOR_PROTOCOL_VERSION,
             client_name: config.client_name.clone(),
-            capabilities: ALL_CAPABILITIES.to_vec(),
+            capabilities: capabilities.to_vec(),
         },
     };
     let frame = encode_frame(&hello)?;

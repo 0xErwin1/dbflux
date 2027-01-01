@@ -3071,6 +3071,11 @@ changes nothing `ssh` sees. Both paths reach `ssh` quoted
 (`-o 'UserKnownHostsFile="…"'`), which keeps a directory with a space, as on macOS,
 one file instead of the whitespace-separated list OpenSSH would split it into.
 
+Several DBFlux processes can use the same pin directory at once. Two lock files in
+it, `run.lock` and `enrollment.lock`, keep one process from removing a copy that the
+`ssh` of another still reads, and from enrolling a machine while another unlinks it.
+The system releases both when their process ends, also after a crash.
+
 Only `ssh-ed25519` is accepted. A server whose `sshd` offers no Ed25519 host key
 makes `ssh` fail with "no matching host key type found"; the machine then shows as
 *pin mismatch* with a message to enable an Ed25519 `HostKey` and enroll again,
