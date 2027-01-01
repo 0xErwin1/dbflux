@@ -119,6 +119,25 @@ impl Client {
         Ok(())
     }
 
+    /// A request answered with a stream of events, whose head has arrived.
+    pub(crate) fn open_stream(&self, call: Call<'_>) -> Result<Response, ApiError> {
+        let response = self.exchange(call)?;
+
+        if response.status().as_u16() != 200 {
+            return Err(failure(response));
+        }
+
+        let is_events = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
+        if !is_events {
+            return Err(ApiError::Server(ServerFault::Unexpected));
+        }
+
+        Ok(response)
+    }
+
     pub(crate) fn request(&self, call: Call<'_>) -> Result<Request, ApiError> {
         let url = format!("{}{}", self.origin.as_str(), call.path);
         let mut request = self.http.request(call.method, url).timeout(self.deadline);
@@ -167,7 +186,7 @@ fn failure(response: Response) -> ApiError {
 }
 
 /// Reads at most `limit` bytes, counted after decompression.
-fn read(response: Response, limit: usize) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn read(response: Response, limit: usize) -> Result<Vec<u8>, ApiError> {
     let mut body = Vec::new();
 
     response
