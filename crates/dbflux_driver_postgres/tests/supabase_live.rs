@@ -71,6 +71,7 @@ fn with_each_endpoint(
 ) -> Result<(), DbError> {
     for (endpoint, variable) in ENDPOINTS {
         let connection = connect(endpoint_url(variable))?;
+        assert_eq!(connection.metadata().id, "supabase", "{endpoint}");
         let schema = format!("dbflux_live_{test}_{endpoint}_{}", std::process::id());
 
         connection.execute(&QueryRequest::new(format!("CREATE SCHEMA {schema}")))?;

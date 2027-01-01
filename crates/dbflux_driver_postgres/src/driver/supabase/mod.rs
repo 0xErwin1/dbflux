@@ -13,8 +13,9 @@ use dbflux_core::secrecy::SecretString;
 use dbflux_core::{
     Connection, ConnectionProfile, DaemonEgressMode, DbConfig, DbDriver, DbError, DbKind,
     DeploymentClass, DriverFormDef, DriverKey, DriverMetadata, FieldExportTransform, FormFieldKind,
-    FormSection, FormSectionIcon, FormTab, FormValues, Icon, StreamDialer, field_password,
-    field_required, field_use_uri, when_checked, when_unchecked, with_default, with_help,
+    FormSection, FormSectionIcon, FormTab, FormValues, Icon, LocalAccess, StreamDialer,
+    field_password, field_required, field_use_uri, when_checked, when_unchecked, with_default,
+    with_help,
 };
 use postgres::config::SslMode;
 
@@ -40,7 +41,8 @@ const DEFAULT_SSL_MODE: &str = "verify-full";
 const TRANSACTION_MODE_MESSAGE: &str = "Supabase transaction mode (port 6543) is not supported: \
     the transaction pooler breaks prepared statements and session state. Connect directly to \
     db.<project-ref>.supabase.co:5432, or use the Supavisor session pooler at \
-    aws-0-<region>.pooler.supabase.com:5432 with user postgres.<project-ref>.";
+    aws-<index>-<region>.pooler.supabase.com:5432 with user postgres.<project-ref>. The project's \
+    Connect dialog shows the exact host.";
 
 const UNVERIFIED_KEYWORD_STRING_MESSAGE: &str = "This Supabase keyword connection string declares \
     no sslmode, and keyword strings cannot request the verify-full mode Supabase connections \
@@ -55,10 +57,14 @@ const UNREADABLE_URI_MESSAGE: &str = "The Supabase connection string cannot be r
     characters in the user and password, for example %3F for ? and %40 for @.";
 
 const HOST_HELP: &str = "Direct connection: db.<project-ref>.supabase.co. Supavisor session \
-    pooler: aws-0-<region>.pooler.supabase.com, with user postgres.<project-ref>. \
+    pooler: aws-<index>-<region>.pooler.supabase.com, with user postgres.<project-ref>. Copy the \
+    host from the project's Connect dialog. \
     verify-full needs the root certificate from the project's Database Settings.";
 
-const PORT_HELP: &str = "5432 for a direct connection and for the session pooler. Transaction \
+const URI_HELP: &str = "A URI without sslmode connects with verify-full, which needs the root \
+    certificate from the project's Database Settings: add sslrootcert=<path> to the URI.";
+
+const PORT_HELP: &str = "Port 5432 for a direct connection and for the session pooler. Transaction \
     mode (port 6543) is not supported.";
 
 /// Supabase driver metadata: the PostgreSQL capabilities under the
@@ -85,11 +91,14 @@ pub static SUPABASE_FORM: LazyLock<DriverFormDef> = LazyLock::new(|| DriverFormD
                 fields: vec![
                     field_use_uri(),
                     when_checked(
-                        field_required(
-                            "uri",
-                            "Connection URI",
-                            FormFieldKind::Text,
-                            "postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres",
+                        with_help(
+                            field_required(
+                                "uri",
+                                "Connection URI",
+                                FormFieldKind::Text,
+                                "postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres",
+                            ),
+                            URI_HELP,
                         ),
                         "use_uri",
                     ),
@@ -289,10 +298,16 @@ fn invalid_profile(message: &str) -> DbError {
 
 /// The config a Supabase connection is made with, or why it is refused: the
 /// transaction pooler, RDS IAM, and a TLS mode that cannot be established.
+/// A config that stores no TLS mode gets [`DEFAULT_SSL_MODE`]. A stored one
+/// is kept.
 fn supabase_config(config: &DbConfig) -> Result<DbConfig, DbError> {
     let mut resolved = config.clone();
     let DbConfig::Postgres {
-        use_uri, uri, port, ..
+        use_uri,
+        uri,
+        port,
+        ssl_mode,
+        ..
     } = &mut resolved
     else {
         return Ok(resolved);
@@ -301,6 +316,9 @@ fn supabase_config(config: &DbConfig) -> Result<DbConfig, DbError> {
     if !*use_uri {
         if *port == TRANSACTION_POOLER_PORT {
             return Err(invalid_profile(TRANSACTION_MODE_MESSAGE));
+        }
+        if ssl_mode.as_deref().is_none_or(str::is_empty) {
+            *ssl_mode = Some(DEFAULT_SSL_MODE.to_string());
         }
     } else if let Some(uri) = uri {
         *uri = supabase_uri(uri)?;
@@ -361,19 +379,20 @@ impl DbDriver for SupabaseDriver {
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let profile = supabase_profile(profile)?;
-        self.0.connect_with_secrets(&profile, password, ssh_secret)
+        let connection = self.0.open_connection(&profile, password, ssh_secret)?;
+        Ok(Box::new(connection.with_metadata(&SUPABASE_METADATA)))
     }
 
     fn connect_with_transport(
         &self,
         profile: &ConnectionProfile,
         password: Option<&SecretString>,
-        ssh_secret: Option<&SecretString>,
+        _ssh_secret: Option<&SecretString>,
         dialer: Arc<dyn StreamDialer>,
     ) -> Result<Box<dyn Connection>, DbError> {
         let profile = supabase_profile(profile)?;
-        self.0
-            .connect_with_transport(&profile, password, ssh_secret, dialer)
+        let connection = transport::connect(&profile, password, dialer)?;
+        Ok(Box::new(connection.with_metadata(&SUPABASE_METADATA)))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -382,6 +401,12 @@ impl DbDriver for SupabaseDriver {
 
     fn form_definition(&self) -> &DriverFormDef {
         &SUPABASE_FORM
+    }
+
+    /// The driver refuses RDS IAM, but an imported URI that requests it is
+    /// still dropped unless allowed, so the rest of the connection imports.
+    fn imported_local_access(&self, values: &FormValues) -> Vec<(&'static str, LocalAccess)> {
+        self.0.imported_local_access(values)
     }
 
     fn export_field_transform(&self, field_id: &str, values: &FormValues) -> FieldExportTransform {

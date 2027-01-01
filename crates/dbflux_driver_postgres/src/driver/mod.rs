@@ -880,59 +880,8 @@ impl DbDriver for PostgresDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
-        let host_key_pin = host_key_pin_from_profile(profile)?;
-
-        if uses_rds_iam(profile) {
-            #[cfg(feature = "aws")]
-            return rds_iam::connect(profile);
-            #[cfg(not(feature = "aws"))]
-            return Err(DbError::InvalidProfile(
-                "RDS IAM requires a DBFlux build with AWS support.".into(),
-            ));
-        }
-        let config = extract_postgres_config(&profile.config)?;
-
-        let password = password.map(|value| value.expose_secret());
-        let ssh_secret = ssh_secret.map(|value| value.expose_secret());
-
-        if config.use_uri {
-            return self.connect_with_uri(
-                config.uri.as_deref().unwrap_or(""),
-                password,
-                &egress_policy,
-            );
-        }
-
-        if let Some(tunnel_config) = &config.ssh_tunnel {
-            self.connect_via_ssh_tunnel(
-                tunnel_config,
-                ssh_secret,
-                &config.host,
-                config.port,
-                &config.user,
-                &config.database,
-                password,
-                &config.ssl_mode,
-                &config.tls_files,
-                &egress_policy,
-                host_key_pin.as_deref(),
-            )
-        } else {
-            self.connect_direct(
-                &PostgresConnectParams {
-                    host: &config.host,
-                    port: config.port,
-                    user: &config.user,
-                    password,
-                    database: &config.database,
-                    ssl_mode: &config.ssl_mode,
-                    tls_files: &config.tls_files,
-                    tunnel_local_port: None,
-                },
-                &egress_policy,
-            )
-        }
+        let connection = self.open_connection(profile, password, ssh_secret)?;
+        Ok(Box::new(connection))
     }
 
     fn connect_with_transport(
@@ -942,7 +891,8 @@ impl DbDriver for PostgresDriver {
         _ssh_secret: Option<&SecretString>,
         transport: Arc<dyn dbflux_core::StreamDialer>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        transport::connect(profile, password, transport)
+        let connection = transport::connect(profile, password, transport)?;
+        Ok(Box::new(connection))
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {
@@ -1577,12 +1527,73 @@ fn is_tls_negotiation_failure(error: &postgres::Error) -> bool {
 }
 
 impl PostgresDriver {
+    fn open_connection(
+        &self,
+        profile: &ConnectionProfile,
+        password: Option<&SecretString>,
+        ssh_secret: Option<&SecretString>,
+    ) -> Result<PostgresConnection, DbError> {
+        let egress_policy = EgressTlsPolicy::from_profile(profile)?;
+        let host_key_pin = host_key_pin_from_profile(profile)?;
+
+        if uses_rds_iam(profile) {
+            #[cfg(feature = "aws")]
+            return rds_iam::connect(profile);
+            #[cfg(not(feature = "aws"))]
+            return Err(DbError::InvalidProfile(
+                "RDS IAM requires a DBFlux build with AWS support.".into(),
+            ));
+        }
+        let config = extract_postgres_config(&profile.config)?;
+
+        let password = password.map(|value| value.expose_secret());
+        let ssh_secret = ssh_secret.map(|value| value.expose_secret());
+
+        if config.use_uri {
+            return self.connect_with_uri(
+                config.uri.as_deref().unwrap_or(""),
+                password,
+                &egress_policy,
+            );
+        }
+
+        if let Some(tunnel_config) = &config.ssh_tunnel {
+            self.connect_via_ssh_tunnel(
+                tunnel_config,
+                ssh_secret,
+                &config.host,
+                config.port,
+                &config.user,
+                &config.database,
+                password,
+                &config.ssl_mode,
+                &config.tls_files,
+                &egress_policy,
+                host_key_pin.as_deref(),
+            )
+        } else {
+            self.connect_direct(
+                &PostgresConnectParams {
+                    host: &config.host,
+                    port: config.port,
+                    user: &config.user,
+                    password,
+                    database: &config.database,
+                    ssl_mode: &config.ssl_mode,
+                    tls_files: &config.tls_files,
+                    tunnel_local_port: None,
+                },
+                &egress_policy,
+            )
+        }
+    }
+
     fn connect_with_uri(
         &self,
         base_uri: &str,
         password: Option<&str>,
         egress_policy: &EgressTlsPolicy,
-    ) -> Result<Box<dyn Connection>, DbError> {
+    ) -> Result<PostgresConnection, DbError> {
         let uri = inject_password_into_pg_uri(base_uri, password);
         let uri = with_client_identity(&uri);
 
@@ -1627,7 +1638,8 @@ impl PostgresDriver {
         let (client, selected_schema) =
             connect_limit::capture_selected_schema(client, connect_limit::step_limit(&uri))?;
 
-        Ok(Box::new(PostgresConnection {
+        Ok(PostgresConnection {
+            metadata: &METADATA,
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
@@ -1637,14 +1649,14 @@ impl PostgresDriver {
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
-        }))
+        })
     }
 
     fn connect_direct(
         &self,
         params: &PostgresConnectParams,
         egress_policy: &EgressTlsPolicy,
-    ) -> Result<Box<dyn Connection>, DbError> {
+    ) -> Result<PostgresConnection, DbError> {
         // C1': strict egress requires verify-full on a direct connection.
         enforce_verified_tls(egress_policy, params.ssl_mode, params.host, false)
             .map_err(DbError::from)?;
@@ -1666,7 +1678,8 @@ impl PostgresDriver {
         let (client, selected_schema) =
             connect_limit::capture_selected_schema(client, connect_limit::step_limit(""))?;
 
-        Ok(Box::new(PostgresConnection {
+        Ok(PostgresConnection {
+            metadata: &METADATA,
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: None,
@@ -1676,7 +1689,7 @@ impl PostgresDriver {
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
-        }))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1693,7 +1706,7 @@ impl PostgresDriver {
         tls_files: &PgTlsFiles,
         egress_policy: &EgressTlsPolicy,
         host_key_pin: Option<&str>,
-    ) -> Result<Box<dyn Connection>, DbError> {
+    ) -> Result<PostgresConnection, DbError> {
         // C1': strict egress requires verify-full through a tunnel unless the
         // bastion-loopback exception was explicitly requested and applies.
         // Enforced before the tunnel is opened, so a refusal never dials SSH.
@@ -1761,7 +1774,8 @@ impl PostgresDriver {
         let (client, selected_schema) =
             connect_limit::capture_selected_schema(client, connect_limit::step_limit(""))?;
 
-        Ok(Box::new(PostgresConnection {
+        Ok(PostgresConnection {
+            metadata: &METADATA,
             client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
             notices,
             ssh_tunnel: Some(tunnel),
@@ -1771,7 +1785,7 @@ impl PostgresDriver {
             active_query: Arc::new(RwLock::new(None)),
             cancel_state: Arc::default(),
             selected_schema,
-        }))
+        })
     }
 }
 
@@ -1926,6 +1940,9 @@ fn pg_uri_host(uri: &str) -> String {
 }
 
 pub struct PostgresConnection {
+    /// The identity the connection was opened under: PostgreSQL, or a driver
+    /// that reuses this implementation.
+    metadata: &'static DriverMetadata,
     client: Arc<Mutex<OffRuntimeDrop<Client>>>,
     /// Notices the server sent on `client`. Only read under the `client`
     /// lock, so a drain sees exactly the notices of the calls made while it
@@ -2025,6 +2042,13 @@ fn send_cancel(
 }
 
 impl PostgresConnection {
+    /// The same connection under the identity of a driver that reuses this
+    /// implementation, so what reads the metadata names that driver.
+    fn with_metadata(mut self, metadata: &'static DriverMetadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
     /// Called when a statement succeeded, after its active-query marker is
     /// cleared and while the client is still held.
     ///
@@ -2460,7 +2484,7 @@ fn plan_postgres_semantic_request(request: &SemanticRequest) -> Result<SemanticP
 
 impl Connection for PostgresConnection {
     fn metadata(&self) -> &DriverMetadata {
-        &METADATA
+        self.metadata
     }
 
     fn ping(&self) -> Result<(), DbError> {

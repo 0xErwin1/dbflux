@@ -18,6 +18,11 @@ const DIRECT_HOST: &str = "db.abcdefghijklmnop.supabase.co";
 const SESSION_HOST: &str = "aws-0-us-east-1.pooler.supabase.com";
 const SESSION_USER: &str = "postgres.abcdefghijklmnop";
 
+/// A loopback address of its own, so a listener on the fixed pooler port does
+/// not meet the tests that expect nothing on 127.0.0.1:6543. Only Linux
+/// answers on all of 127.0.0.0/8 without setup.
+const POOLER_ADDRESS: &str = "127.0.0.2";
+
 fn form_values(host: &str, port: &str, user: &str) -> FormValues {
     [
         ("use_uri", ""),
@@ -201,6 +206,17 @@ fn supabase_form_keeps_the_postgres_fields_with_supabase_defaults() {
         "session mode is port 5432: {port_help}"
     );
 
+    for field in ["host", "uri"] {
+        let help = form
+            .field(field)
+            .and_then(|field| field.help.as_deref())
+            .unwrap_or_default();
+        assert!(
+            help.contains("root certificate"),
+            "verify-full fails without Supabase's CA, so {field} names it: {help}"
+        );
+    }
+
     let postgres = &*POSTGRES_FORM;
     assert!(postgres.field("rds_iam").is_some());
     assert!(postgres.supports_ssh());
@@ -353,33 +369,37 @@ fn assert_transaction_mode_message(message: &str) {
 
 #[test]
 fn the_transaction_pooler_port_is_refused_before_any_dial() {
-    let peer = HeldPeer::start();
     let driver = SupabaseDriver::new();
-    let mut profile = form_profile("127.0.0.1", peer.port(), SESSION_USER);
-    if let DbConfig::Postgres { port: slot, .. } = &mut profile.config {
-        *slot = 6543;
-    }
-
-    assert_transaction_mode_message(&connect_error(&driver, &profile).to_string());
-    assert_transaction_mode_message(&driver.test_connection(&profile).unwrap_err().to_string());
-
-    let dialer = Arc::new(CountingDialer(AtomicUsize::new(0)));
-    let error = failure(
-        driver.connect_with_transport(&profile, None, None, dialer.clone()),
-        "transaction mode must not connect through a provided stream",
-    );
-    assert_transaction_mode_message(&error.to_string());
-    assert_eq!(dialer.0.load(Ordering::SeqCst), 0, "no stream is requested");
-
+    let form = form_profile(POOLER_ADDRESS, 6543, SESSION_USER);
     let uri = uri_profile(
-        "postgresql://postgres.abcdefghijklmnop:secret@127.0.0.1:6543/postgres",
+        &format!("postgresql://{SESSION_USER}:secret@{POOLER_ADDRESS}:6543/postgres"),
         false,
     );
-    assert_transaction_mode_message(&connect_error(&driver, &uri).to_string());
 
+    #[cfg(target_os = "linux")]
+    let pooler = {
+        let listener = std::net::TcpListener::bind((POOLER_ADDRESS, 6543)).expect("pooler port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        listener
+    };
+
+    for profile in [form, uri] {
+        assert_transaction_mode_message(&connect_error(&driver, &profile).to_string());
+        assert_transaction_mode_message(&driver.test_connection(&profile).unwrap_err().to_string());
+
+        let dialer = Arc::new(CountingDialer(AtomicUsize::new(0)));
+        let error = failure(
+            driver.connect_with_transport(&profile, None, None, dialer.clone()),
+            "transaction mode must not connect through a provided stream",
+        );
+        assert_transaction_mode_message(&error.to_string());
+        assert_eq!(dialer.0.load(Ordering::SeqCst), 0, "no stream is requested");
+    }
+
+    #[cfg(target_os = "linux")]
     assert_eq!(
-        peer.dials(),
-        0,
+        pooler.accept().map(|_| ()).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
         "transaction mode never reaches the network"
     );
 }
@@ -483,6 +503,40 @@ fn a_uri_without_sslmode_connects_with_verified_tls() {
         1,
         "verify-full passes the strict gate: {error}"
     );
+}
+
+/// A profile that no form built, such as one stored without the field.
+#[test]
+fn a_form_profile_without_sslmode_connects_with_verified_tls() {
+    let driver = SupabaseDriver::new();
+
+    for (stored, resolved_mode) in [
+        (None, "verify-full"),
+        (Some(""), "verify-full"),
+        (Some("require"), "require"),
+        (Some("disable"), "disable"),
+    ] {
+        let mut profile = form_profile(DIRECT_HOST, 5432, "postgres");
+        if let DbConfig::Postgres { ssl_mode, .. } = &mut profile.config {
+            *ssl_mode = stored.map(str::to_string);
+        }
+
+        let resolved = supabase_config(&profile.config).expect("session mode");
+        let DbConfig::Postgres { ssl_mode, .. } = resolved else {
+            panic!("a PostgreSQL config");
+        };
+        assert_eq!(ssl_mode.as_deref(), Some(resolved_mode), "{stored:?}");
+
+        assert_eq!(
+            driver.daemon_egress_refusal(&profile, DaemonEgressMode::Strict),
+            (resolved_mode != "verify-full").then(|| {
+                PostgresDriver::new()
+                    .daemon_egress_refusal(&profile, DaemonEgressMode::Strict)
+                    .expect("the strict gate refuses a declared weaker mode")
+            }),
+            "{stored:?}"
+        );
+    }
 }
 
 #[test]
