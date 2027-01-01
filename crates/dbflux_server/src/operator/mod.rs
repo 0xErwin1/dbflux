@@ -31,6 +31,7 @@
 //! `unlock` serve approvals and the store's lock, and `tasks`, `shutdown` and
 //! `refusals` bound and stop all of it.
 
+mod agent_session;
 mod approval_detail;
 mod audit;
 mod carry;
@@ -103,6 +104,15 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// and the statement tasks.
 type SharedWriter = Arc<tokio::sync::Mutex<IdleTimeout<WriteHalf<UnixStream>>>>;
 
+/// How a protocol connection ended: cleanly, or by becoming an MCP stream.
+pub(super) enum ConnectionEnding {
+    Closed,
+    Switched {
+        client: String,
+        slot: dbflux_mcp_server::daemon::ConnectionSlot,
+    },
+}
+
 /// What one protocol connection is: the operator it serves and its own id,
 /// handed to the helpers the connection's dispatch loop runs.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +141,7 @@ struct ClientFeatures {
     copy_managed_access: bool,
     profile_edit: bool,
     connection_form: bool,
+    agent_session: bool,
 }
 
 impl ClientFeatures {
@@ -151,6 +162,7 @@ impl ClientFeatures {
             copy_managed_access: capabilities.contains(&OperatorCapability::CopyManagedAccess),
             profile_edit: capabilities.contains(&OperatorCapability::ProfileEdit),
             connection_form: capabilities.contains(&OperatorCapability::ConnectionForm),
+            agent_session: capabilities.contains(&OperatorCapability::AgentSession),
         }
     }
 }
@@ -291,9 +303,34 @@ impl From<OperatorResponse> for Answered {
     }
 }
 
-/// [`send`] for a response that may carry the audit notice.
-async fn send_answered(writer: &SharedWriter, answered: Answered) -> bool {
+/// [`send`] for an admitted task: keeps the admission until the writer lock
+/// is held, so waiting replies stay bounded, then releases it before writing
+/// so a switch right after the reply is not refused as busy.
+async fn send_releasing_admission(
+    writer: &SharedWriter,
+    response: OperatorResponse,
+    admission: tasks::StatementAdmission,
+) -> bool {
     let mut guard = writer.lock().await;
+    drop(admission);
+    match transport::write_frame(&mut *guard, &response).await {
+        Ok(()) => true,
+        Err(error) => {
+            log::info!("the operator connection no longer takes responses: {error}");
+            false
+        }
+    }
+}
+
+/// [`send_answered`] for an admitted task, releasing its admission only once
+/// the writer lock is held.
+async fn send_answered_releasing_admission(
+    writer: &SharedWriter,
+    answered: Answered,
+    admission: tasks::StatementAdmission,
+) -> bool {
+    let mut guard = writer.lock().await;
+    drop(admission);
     match transport::write_noticed_frame(
         &mut *guard,
         &answered.response,

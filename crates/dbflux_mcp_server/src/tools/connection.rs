@@ -43,7 +43,8 @@ impl DbFluxServer {
                 move || async move {
                     let pm = state.profile_manager.read().await;
                     let runtime = state.runtime.read().await;
-                    let client_id = &state.client_id;
+                    let client_id =
+                        dbflux_mcp::server::request_context::policy_actor_id(&state.client_id);
 
                     // Only show connections where this client has an assignment
                     let connections: Vec<serde_json::Value> = pm
@@ -66,7 +67,7 @@ impl DbFluxServer {
                                 .policy_assignments_for_engine()
                                 .iter()
                                 .any(|assignment| {
-                                    assignment.actor_id == *client_id
+                                    assignment.actor_id == client_id
                                         && assignment.scope.connection_id == profile.id.to_string()
                                 })
                         })

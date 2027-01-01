@@ -63,6 +63,14 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         }
     }
 
+    /// Takes the wrapped half and any bytes already buffered after the last
+    /// frame served, so a connection that becomes an MCP stream continues with
+    /// the exact bytes the peer already sent.
+    pub(crate) fn into_parts(self) -> (R, Zeroizing<Vec<u8>>) {
+        let unread = Zeroizing::new(self.pending.get(self.cursor..).unwrap_or_default().to_vec());
+        (self.inner, unread)
+    }
+
     /// Reads the next frame, returning its bytes without the newline.
     ///
     /// `Ok(None)` is a clean end of the stream with no frame half-read. A

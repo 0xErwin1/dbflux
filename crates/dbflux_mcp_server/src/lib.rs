@@ -25,6 +25,15 @@ use rmcp::{ServiceExt, transport::stdio};
 use crate::server::DbFluxServer;
 use crate::state::ServerState;
 
+#[cfg(test)]
+mod tests;
+
+/// The stdio server's default log filter. rmcp's own per-request frames are
+/// logged at the debug level of the `rmcp::service` target and quote the full
+/// request and result payloads, so that target is capped at `warn` while every
+/// other diagnostic keeps its level.
+const STDIO_LOG_FILTER: &str = "debug,hyper=warn,rmcp::service=warn";
+
 #[derive(Debug, Clone)]
 pub struct McpServerArgs {
     pub client_id: String,
@@ -45,7 +54,7 @@ pub async fn run_mcp_server(
     let bridge_config = BridgeConfig {
         include_audit_layer: true,
         fmt_writer,
-        env_filter_default: "debug,hyper=warn",
+        env_filter_default: STDIO_LOG_FILTER,
         ..BridgeConfig::default()
     };
 

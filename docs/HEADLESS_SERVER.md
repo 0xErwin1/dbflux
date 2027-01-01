@@ -1441,6 +1441,83 @@ still parses; `unknown` is never advertised and no operation needs it.
 | `sso_login` | `start_sso_login` and `cancel_sso_login`: [signing the server in to AWS SSO](#signing-the-server-in-to-aws-sso). Needs `push_events` too. |
 | `login_required` | A [connect that needs a sign-in](#operator-connects-that-use-an-auth-profile) is answered with a `login_required` reply that names the auth profile. |
 | `proxy_ca` | `copy_profile` takes the CA certificate of the HTTPS proxy, as the `proxy_ca` secret or as `ca_certificate_path` in `proxy_profile`. |
+| `agent_session` | `agent_session {client}` turns this connection, for good, into an MCP stream served by the machine's agent engine as that trusted client. Offered only when the daemon has an agent engine. |
+
+### Agent session over the operator channel
+
+An operator client that saw `agent_session` in the `hello` reply may send one
+last operator request:
+
+```json
+{"id":10,"sequence":2,"session_nonce":"…","op":"agent_session","client":"claude"}
+```
+
+On acceptance the daemon answers `{"id":10,"type":"agent_session_started","client":"claude"}`
+and from the next byte on the connection is an MCP stream served by the machine's
+existing agent engine (the same server, policies, approvals, sessions and audit
+trail the agent socket uses). No later frame is read as an operator request:
+operator frames for approvals, unlocks, profile edits or driver requests are only
+MCP input and do nothing, including frames sent in the same write as the switch.
+The reply to the switch is the last operator frame on that connection.
+
+- **Conditions.** The request is accepted only when the client is a trusted,
+  active client of the machine with a usable name (not empty, overlong,
+  whitespace or control characters; at most 64 characters), and when nothing of
+  this connection is open: no session, running test, object transfer,
+  in-flight statement or other request, and no SSO login it is waiting for.
+  Event frames already queued are written whole before the switch reply; no
+  writer is aborted mid-frame. A busy connection is refused with
+  `invalid_request` and stays an operator connection. An unknown or inactive
+  client is refused with `untrusted_client`, an invalid name with
+  `invalid_request`, and the connection closes; a refused request opens nothing,
+  stores nothing and takes no agent-stream or session slot.
+- **Identity and audit.** The agent engine's actor combines the operator uid
+  (`operator-uid-<uid>`) and the client id, separated by U+001F (a character no
+  configured client id can contain); policy assignments and trusted-client rows
+  still use the client id. Every audit row the engine writes
+  carries both in `actor_id` and `details_json` (`via: "operator_link"`,
+  `operator_uid`, `client`), plus the operator-link suffix in its summary. The
+  audit tools of the engine filter by that same actor. The switch itself writes
+  an `operator_agent_session` row for a success or a refusal (invalid name,
+  untrusted client, busy connection, cap reached, or no agent engine) naming the
+  operator uid and a bounded, control-free representation of the client (at most
+  64 characters); a long or unsafe name is never written or logged in full.
+  Rate-limited frames of a switched stream write their refusal row with the
+  operator uid, the client and the operator-link origin. Every daemon log line
+  for a first-frame MCP error names only the error kind, never its payload.
+- **Its rules.** The stream follows the agents' strict rules, not the operator's:
+  the MCP policy engine, connection MCP gates, read-only and environment rules,
+  approval queue and `self_approval_forbidden` apply unchanged. `approve_execution`
+  and `reject_execution` are not listed by `tools/list` on this stream and are
+  refused if called. No tool answers a stored credential.
+- **Caps.** Agent streams have their own per-uid cap, separate from
+  `max_connections_per_uid`: a switch holds one agent-stream slot only while it is
+  served, releases the operator connection slot before the MCP stream begins, and
+  leaves the operator's own connection allowance free. The slot is given back on a
+  clean close, a lost link, a refused client and a daemon stop. The default cap is
+  2 and is configured in `daemon.toml`; `max_agent_streams_per_uid = 0` refuses to
+  start like a zero `max_connections_per_uid`:
+
+  ```toml
+  [limits]
+  max_agent_streams_per_uid = 2
+  ```
+
+  A uid at its cap is refused with `too_many_sessions` (the operator cap code) and
+  the connection stays an operator connection.
+- **Ending.** Closing the link ends the agent's sessions and cancels its running
+  queries, unlike the agent socket's sessions, which outlive their connection.
+  A link that is lost ends the stream the same way. The switched stream keeps the
+  daemon's idle timeout (`idle_timeout_seconds`): a stream silent past it closes
+  and is torn down. Every exit from a link removes its per-link state, so a
+  profile change or removal closes the linked sessions and a daemon stop closes
+  and awaits them.
+- **Logs.** No MCP frame, argument or result reaches the daemon's log at any
+  level, including the debug level; first-frame errors log their kind only.
+
+An older daemon never advertises `agent_session` and answers an unknown operation
+the way it always did; an older desktop never sends it and sees the extra
+capability as unknown. The operator protocol version stays 2.
 
 ### Administering a connection
 
@@ -1970,7 +2047,7 @@ valid between calls.
 Fetching a page is not a statement: it writes no audit row, because the statement
 that produced the rows was audited, and it draws on the same request rate limit.
 
-**Retained-result budget.** Rows kept behind cursors share one daemon-wide budget of 128 MiB. Each operator connection may hold at most its share of it: the budget divided by `max_connections_per_uid`, the cap on concurrent operator connections. One connection (one desktop's sessions) therefore cannot starve another connection of the same operator, and every admitted connection can always keep a cursor. When a result does not fit, either in the daemon budget or in the connection's share, its first page is still delivered, with `cursor_unavailable: "memory_budget"` and no `next_cursor`. Cursors expire after 300 s. Their bytes are returned when a cursor is fetched, dropped by the session's next statement, or released when its session or connection closes. When a new result does not fit, the daemon first drops the expired cursors of every session and tries once more, so an idle session cannot keep budget that nobody can use. A larger `max_connections_per_uid` means a smaller share per connection.
+**Retained-result budget.** Rows kept behind cursors share one daemon-wide budget of 128 MiB. Each operator connection may hold at most its share of it: the budget divided by `max_connections_per_uid`, the cap on concurrent operator connections. Agent streams have their own cap (`max_agent_streams_per_uid`, default 2) and do not count against `max_connections_per_uid`. One connection (one desktop's sessions) therefore cannot starve another connection of the same operator, and every admitted connection can always keep a cursor. When a result does not fit, either in the daemon budget or in the connection's share, its first page is still delivered, with `cursor_unavailable: "memory_budget"` and no `next_cursor`. Cursors expire after 300 s. Their bytes are returned when a cursor is fetched, dropped by the session's next statement, or released when its session or connection closes. When a new result does not fit, the daemon first drops the expired cursors of every session and tries once more, so an idle session cannot keep budget that nobody can use. A larger `max_connections_per_uid` means a smaller share per connection.
 
 ### Limits and error codes
 
@@ -1982,8 +2059,9 @@ that produced the rows was audited, and it draws on the same request rate limit.
 | `protocol_violation` | The frame broke the protocol (see [The hello](#the-hello)); the connection closes and the refusal is audited. |
 | `read_only_unenforceable` | Sent by an older server: the driver cannot enforce read-only execution for a read. |
 | `too_many_statements` | 32 statements already in flight on the connection. |
-| `too_many_sessions` | 8 open sessions on the connection, or 16 for the uid. |
+| `too_many_sessions` | 8 open sessions on the connection, 16 for the uid, or the operator uid's `max_agent_streams_per_uid` agent streams. |
 | `rate_limited` | The uid's request bucket is empty; the connection stays open. |
+| `untrusted_client` | `agent_session` named a client the machine does not trust or has deactivated; the connection closes. |
 | `unlock_throttled` | The uid is waiting out an unlock backoff. |
 | `audit_unavailable` | The action's audit row could not be written within 6 s: a copy, unlock, approval or rejection is reported failed (an approval or rejection stays applied). A statement or driver request is different, see [A statement that ran without its audit row](#a-statement-that-ran-without-its-audit-row). |
 | `object_not_found` | A granular schema call named a database, schema or table the driver does not have. |

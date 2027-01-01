@@ -31,21 +31,23 @@ pub(crate) enum RefusalRecord {
     Row,
     /// Past the allowance: only count it.
     Suppressed,
-    /// The previous window closed with `suppressed` counted refusals; write one
-    /// aggregated row for them, then this refusal's own row.
-    RowAndSuppressed(RefusalWindowClosed),
+    /// The previous window closed with suppressed refusals; write one aggregate
+    /// per link identity for them, then this refusal's own row.
+    RowAndSuppressed(Vec<RefusalWindowClosed>),
 }
 
 /// A window the audit stopped writing refusal rows for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RefusalWindowClosed {
     pub suppressed: usize,
     pub opened_at: SystemTime,
     pub closed_at: SystemTime,
+    /// The trusted client when this count came through an operator link.
+    pub operator_link: Option<String>,
 }
 
 /// Suppressed refusals still unsaid when the accept loop stops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuppressedRefusals {
     pub uid: u32,
     pub reason: &'static str,
@@ -67,7 +69,9 @@ struct RefusalWindow {
     /// which period it covers.
     opened_at: SystemTime,
     rows: usize,
-    suppressed: usize,
+    /// Suppressed counts split by link client (`None` on the agent socket), so
+    /// different clients stay distinguishable while rows share the uid allowance.
+    suppressed: HashMap<Option<String>, usize>,
 }
 
 impl RefusalAudit {
@@ -84,8 +88,15 @@ impl RefusalAudit {
         Self::new(REFUSAL_AUDIT_ROWS_PER_WINDOW, REFUSAL_AUDIT_WINDOW)
     }
 
-    /// Decides what to write for one refusal of `uid` for `reason` at `now`.
-    pub(crate) fn decide(&mut self, uid: u32, reason: &'static str, now: Instant) -> RefusalRecord {
+    /// Decides what to write for one refusal of `uid` for `reason` at `now`,
+    /// with the link client when it came through an operator link.
+    pub(crate) fn decide_scoped(
+        &mut self,
+        uid: u32,
+        reason: &'static str,
+        operator_link: Option<&str>,
+        now: Instant,
+    ) -> RefusalRecord {
         let max_rows = self.max_rows;
         let window = self.window;
         let entry = self
@@ -95,24 +106,31 @@ impl RefusalAudit {
                 opened: now,
                 opened_at: SystemTime::now(),
                 rows: 0,
-                suppressed: 0,
+                suppressed: HashMap::new(),
             });
 
         if now >= entry.opened + window {
-            let suppressed = entry.suppressed;
-            let closed = RefusalWindowClosed {
-                suppressed,
-                opened_at: entry.opened_at,
-                closed_at: entry.opened_at + now.duration_since(entry.opened),
-            };
+            let opened_at = entry.opened_at;
+            let closed_at = opened_at + now.duration_since(entry.opened);
+            let suppressed = std::mem::take(&mut entry.suppressed);
+            let mut closed: Vec<RefusalWindowClosed> = suppressed
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(operator_link, count)| RefusalWindowClosed {
+                    suppressed: count,
+                    opened_at,
+                    closed_at,
+                    operator_link,
+                })
+                .collect();
+            closed.sort_by(|left, right| left.operator_link.cmp(&right.operator_link));
             entry.opened = now;
             entry.opened_at = SystemTime::now();
             entry.rows = 1;
-            entry.suppressed = 0;
-            return if suppressed > 0 {
-                RefusalRecord::RowAndSuppressed(closed)
-            } else {
+            return if closed.is_empty() {
                 RefusalRecord::Row
+            } else {
+                RefusalRecord::RowAndSuppressed(closed)
             };
         }
 
@@ -120,9 +138,17 @@ impl RefusalAudit {
             entry.rows += 1;
             RefusalRecord::Row
         } else {
-            entry.suppressed += 1;
+            *entry
+                .suppressed
+                .entry(operator_link.map(str::to_string))
+                .or_insert(0) += 1;
             RefusalRecord::Suppressed
         }
+    }
+
+    /// Decides for the agent socket, with no link identity.
+    pub(crate) fn decide(&mut self, uid: u32, reason: &'static str, now: Instant) -> RefusalRecord {
+        self.decide_scoped(uid, reason, None, now)
     }
 
     /// The suppressed counts that have not been reported yet, clearing them.
@@ -133,20 +159,30 @@ impl RefusalAudit {
     pub(crate) fn flush(&mut self) -> Vec<SuppressedRefusals> {
         let mut flushed = Vec::new();
         for ((uid, reason), window) in self.windows.iter_mut() {
-            if window.suppressed == 0 {
-                continue;
-            }
             let suppressed = std::mem::take(&mut window.suppressed);
-            flushed.push(SuppressedRefusals {
-                uid: *uid,
-                reason,
-                closed: RefusalWindowClosed {
-                    suppressed,
-                    opened_at: window.opened_at,
-                    closed_at: window.opened_at + window.opened.elapsed(),
-                },
-            });
+            let closed_at = window.opened_at + window.opened.elapsed();
+            for (operator_link, count) in suppressed {
+                if count == 0 {
+                    continue;
+                }
+                flushed.push(SuppressedRefusals {
+                    uid: *uid,
+                    reason,
+                    closed: RefusalWindowClosed {
+                        suppressed: count,
+                        opened_at: window.opened_at,
+                        closed_at,
+                        operator_link,
+                    },
+                });
+            }
         }
+        flushed.sort_by(|left, right| {
+            left.uid
+                .cmp(&right.uid)
+                .then(left.reason.cmp(right.reason))
+                .then(left.closed.operator_link.cmp(&right.closed.operator_link))
+        });
         flushed
     }
 }

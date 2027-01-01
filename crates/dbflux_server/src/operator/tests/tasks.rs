@@ -2,8 +2,13 @@
 //! connection.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::operator::tasks::{StatementTasks, run_after_cancellable_stage, run_to_completion};
+use crate::operator::{
+    Answered, OperatorResponse, SharedWriter, send_answered_releasing_admission,
+};
+use dbflux_mcp_server::daemon::{IdleDeadline, IdleTimeout};
 
 #[tokio::test]
 async fn dropping_the_statement_registry_aborts_the_tasks_it_tracks() {
@@ -31,6 +36,48 @@ async fn dropping_the_statement_registry_aborts_the_tasks_it_tracks() {
         1,
         "the statement task was aborted, not left detached"
     );
+}
+
+#[tokio::test]
+async fn a_pending_reply_keeps_its_admission_until_the_writer_is_held() {
+    let (stream, peer) = tokio::net::UnixStream::pair().expect("a socket pair");
+    let (read_half, write_half) = tokio::io::split(stream);
+    drop(read_half);
+    let deadline = IdleDeadline::new(Duration::from_secs(30));
+    let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(IdleTimeout::shared(
+        write_half, deadline,
+    )));
+    let tasks = StatementTasks::default();
+    let admission = tasks.try_admit().expect("one admission");
+    let guard = writer.lock().await;
+    let task = tokio::spawn({
+        let writer = Arc::clone(&writer);
+        async move {
+            send_answered_releasing_admission(
+                &writer,
+                Answered::from(OperatorResponse::error(1, "internal", "test reply")),
+                admission,
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(
+        tasks.in_flight(),
+        1,
+        "the admission stays held while the task waits for the writer"
+    );
+    drop(guard);
+    assert!(
+        task.await.expect("the reply task finishes"),
+        "the reply is written"
+    );
+    assert_eq!(
+        tasks.in_flight(),
+        0,
+        "the admission is released with the writer held before writing"
+    );
+    drop(peer);
 }
 
 #[tokio::test]
