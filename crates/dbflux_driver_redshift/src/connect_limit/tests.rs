@@ -175,7 +175,7 @@ fn the_limit_covers_every_host() {
 
 #[test]
 fn user_keepalive_settings_win() {
-    let text = "host=db keepalives_idle=300 tcp_user_timeout=45";
+    let text = "host=db keepalives_idle=300 tcp_user_timeout=45000";
     let mut config: postgres::Config = text.parse().expect("parses");
 
     apply_connect_defaults(&mut config, text);
