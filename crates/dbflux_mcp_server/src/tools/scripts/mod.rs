@@ -631,13 +631,13 @@ where
     F: FnMut(ExecutionClassification, ReadOnlyEnforcement) -> Fut,
     Fut: Future<Output = ScriptAttempt>,
 {
-    let reason = match attempt(classification, read_only).await {
+    match attempt(classification, read_only).await {
         ScriptAttempt::Completed(result) => return result,
-        ScriptAttempt::ReadOnlyRefused(reason) => reason,
-    };
+        ScriptAttempt::ReadOnlyRefused(_reason) => {}
+    }
 
     log::info!(
-        "execute_script: read-only enforcement was refused ({reason}); governing the script as a write"
+        "execute_script: read-only enforcement was refused; governing the script as a write"
     );
 
     // The refused attempt ran nothing and its usage capability is spent, so the

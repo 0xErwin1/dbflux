@@ -105,6 +105,12 @@ impl<T> IdleTimeout<T> {
         }
     }
 
+    /// The wrapped half, for a connection that hands its halves to another
+    /// transport (the operator's agent stream).
+    pub fn into_inner(self) -> T {
+        self.inner
+    }
+
     /// Points this half's timer at the connection's current deadline, if it moved.
     fn arm(&mut self) {
         let target = self.deadline.next_deadline();

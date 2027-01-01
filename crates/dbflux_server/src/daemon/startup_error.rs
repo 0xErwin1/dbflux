@@ -51,6 +51,7 @@ pub enum DaemonStartupError {
     /// the host, so the daemon refuses to start (C4).
     OperatorUidIsRoot,
     ZeroConnectionCap,
+    ZeroAgentStreamCap,
     ZeroIdleTimeout,
     MissingAgentGroup,
     AmbiguousAgentGroup,
@@ -132,6 +133,7 @@ impl fmt::Display for DaemonStartupError {
             | Self::OperatorUidIsDaemonUid { .. }
             | Self::OperatorUidIsRoot
             | Self::ZeroConnectionCap
+            | Self::ZeroAgentStreamCap
             | Self::ZeroIdleTimeout
             | Self::MissingAgentGroup
             | Self::AmbiguousAgentGroup
@@ -230,6 +232,11 @@ impl DaemonStartupError {
                 formatter,
                 "max_connections_per_uid is 0, which would refuse every agent the configuration \
                  registers; the daemon refuses to start"
+            ),
+            Self::ZeroAgentStreamCap => write!(
+                formatter,
+                "max_agent_streams_per_uid is 0, which would refuse every agent stream the \
+                 configuration allows; the daemon refuses to start"
             ),
             Self::ZeroIdleTimeout => write!(
                 formatter,

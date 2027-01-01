@@ -141,6 +141,7 @@ impl McpRuntime {
     /// The name a trusted client was registered under, for showing next to its
     /// id. `None` for a client that is not registered.
     pub fn trusted_client_label(&self, client_id: &str) -> Option<String> {
+        let client_id = crate::server::request_context::policy_actor_id(client_id);
         self.trusted_clients
             .get(client_id)
             .map(|client| client.name.clone())
@@ -160,7 +161,12 @@ impl McpRuntime {
         for assignment in self
             .policy_assignments_for_engine()
             .iter()
-            .filter(|assignment| assignment.applies_to(&plan.actor_id, &plan.connection_id))
+            .filter(|assignment| {
+                assignment.applies_to(
+                    crate::server::request_context::policy_actor_id(&plan.actor_id),
+                    &plan.connection_id,
+                )
+            })
         {
             policy_ids.extend(assignment.policy_ids.iter().cloned());
             for role in roles

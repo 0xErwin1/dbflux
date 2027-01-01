@@ -382,18 +382,12 @@ fn listed_columns(
         (None, true) => match syntax.and_then(|syntax| syntax.default_schema.clone()) {
             Some(schema) => Some(schema),
             None => {
-                log::debug!(
-                    "Column check skipped for '{}': no schema to look it up in",
-                    table.name
-                );
+                log::debug!("Column check skipped: no schema to look it up in");
                 return None;
             }
         },
-        (Some(qualifier), false) => {
-            log::debug!(
-                "Column check skipped for '{qualifier}.{}': the driver has no schemas",
-                table.name
-            );
+        (Some(_qualifier), false) => {
+            log::debug!("Column check skipped: the driver has no schemas");
             return None;
         }
         (None, false) => None,
@@ -406,11 +400,8 @@ fn listed_columns(
 
     let details = match connection.table_details(&database, schema.as_deref(), &table.name) {
         Ok(details) => details,
-        Err(error) => {
-            log::debug!(
-                "Column check skipped for '{}': cannot read its columns: {error}",
-                table.name
-            );
+        Err(_error) => {
+            log::debug!("Column check skipped: cannot read its columns");
             return None;
         }
     };
@@ -418,10 +409,7 @@ fn listed_columns(
     let columns = TableColumns::from_details(details).filter(|listed| !listed.columns.is_empty());
 
     if columns.is_none() {
-        log::debug!(
-            "Column check skipped for '{}': the metadata lists no columns",
-            table.name
-        );
+        log::debug!("Column check skipped: the metadata lists no columns");
     }
 
     columns
@@ -618,12 +606,12 @@ async fn table_columns(
 fn lookup_result<T>(result: Result<T, DbError>, action: &str) -> Option<T> {
     match result {
         Ok(value) => Some(value),
-        Err(DbError::NotSupported(reason) | DbError::Unsupported(reason)) => {
-            log::debug!("Not-found hint: the driver cannot {action}: {reason}");
+        Err(DbError::NotSupported(_reason) | DbError::Unsupported(_reason)) => {
+            log::debug!("Not-found hint: the driver cannot {action}");
             None
         }
-        Err(error) => {
-            log::error!("Not-found hint: failed to {action}: {error}");
+        Err(_error) => {
+            log::error!("Not-found hint: failed to {action}");
             None
         }
     }

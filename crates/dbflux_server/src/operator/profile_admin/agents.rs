@@ -17,6 +17,20 @@ use crate::operator::OperatorServer;
 pub trait AgentSessions: Send + Sync {
     /// Closes every agent's sessions on `profile_id`; how many agents held one.
     async fn close_sessions_of(&self, profile_id: &str) -> u32;
+
+    /// Serves one MCP stream that became an agent session over the operator
+    /// channel, as `client` for `operator_uid`.
+    async fn serve_agent_stream(
+        &self,
+        read: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        write: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        client: &str,
+        operator_uid: u32,
+        already_read: Vec<u8>,
+    ) -> Result<(), String> {
+        drop((read, write, client, operator_uid, already_read));
+        Err("the agent engine does not serve agent streams".to_string())
+    }
 }
 
 #[async_trait]
@@ -27,6 +41,17 @@ impl AgentSessions for DaemonServer {
             log::warn!("an agent's session on {profile_id} did not close cleanly: {failure}");
         }
         u32::try_from(closed).unwrap_or(u32::MAX)
+    }
+
+    async fn serve_agent_stream(
+        &self,
+        read: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+        write: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+        client: &str,
+        operator_uid: u32,
+        already_read: Vec<u8>,
+    ) -> Result<(), String> {
+        DaemonServer::serve_linked(self, read, write, client, operator_uid, already_read).await
     }
 }
 

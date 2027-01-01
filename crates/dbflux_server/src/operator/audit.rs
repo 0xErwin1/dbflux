@@ -614,6 +614,71 @@ pub(crate) fn unlock_refused_event(
     )
 }
 
+/// One `agent_session` request: a switched link or a refusal. The identity is
+/// the operator uid plus the bounded client that was named, never a long or
+/// unsafe client string.
+pub(crate) fn agent_session_event(
+    uid: u32,
+    connection_id: u64,
+    client: &str,
+    usable_client: bool,
+    outcome: EventOutcome,
+    error_code: Option<&'static str>,
+    reason: &'static str,
+) -> EventRecord {
+    let safe_client = super::dispatch::sanitize_for_log(client);
+    let shown_client = if safe_client.is_empty() {
+        "<empty>".to_string()
+    } else {
+        safe_client
+    };
+    let actor = if usable_client {
+        dbflux_mcp::server::request_context::operator_link_actor(uid, client)
+    } else {
+        operator_actor(uid)
+    };
+    let severity = if outcome == EventOutcome::Success {
+        EventSeverity::Info
+    } else {
+        EventSeverity::Warn
+    };
+    let mut event = EventRecord::new(
+        chrono::Utc::now().timestamp_millis(),
+        severity,
+        EventCategory::Governance,
+        outcome,
+    )
+    .with_action("operator_agent_session")
+    .with_origin(EventOrigin::local())
+    .with_actor_id(actor)
+    .with_object_ref("operator_connection", connection_id.to_string())
+    .with_summary(match outcome {
+        EventOutcome::Success => format!(
+            "Operator uid {uid} started an agent session for client '{shown_client}' via the \
+             operator link on connection {connection_id}"
+        ),
+        _ => format!(
+            "Operator uid {uid} refused an agent_session for client '{shown_client}' via the \
+             operator link on connection {connection_id} ({reason})"
+        ),
+    })
+    .with_details_json(
+        serde_json::json!({
+            "reason": reason,
+            "operator_uid": uid,
+            "client": shown_client,
+            "via": "operator_link",
+            "origin": "operator_link",
+            "connection_id": connection_id,
+        })
+        .to_string(),
+    );
+    if let Some(code) = error_code {
+        event = event.with_error(code, reason);
+    }
+    event
+}
+
 /// One frame that broke the operator protocol and ended its connection: a
 /// replayed or skipped sequence, another session's nonce or none, a second
 /// hello, a frame that is not a request. The row names the uid, the connection
