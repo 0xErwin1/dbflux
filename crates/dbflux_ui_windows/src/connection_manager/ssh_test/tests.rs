@@ -74,6 +74,28 @@ fn current_target(
     })
 }
 
+/// The target used by the SSH test action carries the inline key passphrase,
+/// rather than only the connection config, so the trust retry can authenticate.
+#[gpui::test]
+fn effective_inline_ssh_target_includes_private_key_passphrase(cx: &mut TestAppContext) {
+    let (manager, window) = open_inline_ssh_form(cx, "bastion.example.com", "22");
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.access.ssh_auth_method = SshAuthSelection::PrivateKey;
+            manager
+                .access
+                .input_ssh_key_passphrase
+                .update(cx, |input, cx| {
+                    input.set_value("test-only-key-passphrase", window, cx);
+                });
+            let (_, secret) = manager
+                .effective_ssh_test_target(cx)
+                .expect("inline SSH target exists");
+            assert_eq!(secret.as_deref(), Some("test-only-key-passphrase"));
+        });
+    });
+}
+
 fn unknown_refusal(host: &str) -> HostKeyRefusal {
     HostKeyRefusal {
         host: host.to_string(),
