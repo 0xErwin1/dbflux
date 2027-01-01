@@ -153,6 +153,7 @@ embedded_icons! {
     BrandBash => "icons/brand/gnubash.svg",
     BrandJavaScript => "icons/brand/javascript.svg",
     BrandInfluxDb => "icons/brand/influxdb.svg",
+    BrandSupabase => "icons/brand/supabase.svg",
     DbFlux => "branding/glyph.svg",
     BrainCircuit => "icons/ui/brain-circuit.svg",
     Bot => "icons/ui/bot.svg",
@@ -172,6 +173,7 @@ mod tests {
             AppIcon::BrandTrino,
             AppIcon::BrandPresto,
             AppIcon::BrandTurso,
+            AppIcon::BrandSupabase,
         ] {
             assert!(ALL_ICONS.contains(&icon));
             assert!(embedded_bytes(icon).starts_with(b"<svg"));

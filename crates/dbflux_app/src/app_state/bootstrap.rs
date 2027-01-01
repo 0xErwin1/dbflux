@@ -34,6 +34,9 @@ use dbflux_driver_sqlite::SqliteDriver;
 #[cfg(feature = "postgres")]
 use dbflux_driver_postgres::PostgresDriver;
 
+#[cfg(feature = "supabase")]
+use dbflux_driver_postgres::driver::SupabaseDriver;
+
 #[cfg(feature = "mysql")]
 use dbflux_core::DbKind;
 
@@ -1297,6 +1300,11 @@ impl AppState {
         #[cfg(feature = "postgres")]
         {
             drivers.insert("postgres".to_string(), Arc::new(PostgresDriver::new()));
+        }
+
+        #[cfg(feature = "supabase")]
+        {
+            drivers.insert("supabase".to_string(), Arc::new(SupabaseDriver::new()));
         }
 
         #[cfg(feature = "mysql")]

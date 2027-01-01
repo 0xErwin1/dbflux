@@ -57,6 +57,7 @@ mod rds_iam;
 mod rds_iam_profile;
 use rds_iam_profile::{RdsIam, RdsIamEndpoint, uses_rds_iam};
 mod selected_schema;
+mod supabase;
 mod transport;
 
 use self::selected_schema::SelectedSchemaSession;
@@ -65,6 +66,8 @@ use crate::tls::egress::{
     host_key_pin_from_profile,
 };
 use crate::tls::{PgTlsFiles, TlsVerification, build_tls_connector, take_uri_tls_files};
+
+pub use supabase::{SUPABASE_FORM, SUPABASE_METADATA, SupabaseDriver, TRANSACTION_POOLER_PORT};
 
 /// `connection_settings` keys the headless/daemon path sets to opt a profile
 /// into hardened egress TLS (C1'). Re-exported so the daemon references the

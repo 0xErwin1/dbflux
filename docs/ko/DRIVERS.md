@@ -21,6 +21,7 @@
 | 드라이버 | 카테고리 | 쿼리 언어 | 주요 기능 | 참고 / 제한 |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 관계형 | SQL | 관계형 베이스 + 스키마, SSH 터널, SSL, 인증, 외래 키, CHECK/UNIQUE 제약 조건, 사용자 정의 타입, `RETURNING`, 트랜잭션 DDL, 루틴, 다중 문 | 완전한 SQL 드라이버, 루틴 뷰어는 읽기 전용, `CREATE INDEX CONCURRENTLY`를 제외한 트랜잭션 DDL. |
+| Supabase | 관계형 | SQL | PostgreSQL와 같은 기능. 폼에는 RDS IAM과 SSH 터널이 없음 | PostgreSQL 구현을 공유하는 별도의 `supabase` 메타데이터로 등록. 기본적으로 `sslmode=verify-full`. 직접 연결과 Supavisor 세션 연결만 지원하며, 트랜잭션 모드(포트 6543)는 어떤 연결보다 먼저 거부됨. |
 | Amazon Redshift | 관계형 | SQL | 여러 데이터베이스, 스키마, 뷰, SSH 터널, SSL/클라이언트 인증서, 인증, 쿼리 취소, 프리페어드 스테이트먼트, 페이지 나누기, 정렬, 필터, CSV/JSON 내보내기 | PostgreSQL 와이어 프로토콜 기반 읽기 전용, 단일 문만 지원, Redshift 스토리지 힌트 제공, 쓰기/DDL, IAM/SSO, 인덱스 미지원. |
 | MySQL | 관계형 | SQL | 관계형 베이스 + SSH 터널, SSL, 인증, 외래 키, CHECK/UNIQUE 제약 조건, 루틴, 다중 문 | DDL은 트랜잭션이 적용되지 않음, 다중 문 스크립트는 텍스트 기준으로 분할되어 순차 실행, 루틴 목록은 FUNCTION/PROCEDURE만 포함. |
 | MariaDB | 관계형 | SQL | MySQL과 동일한 크레이트 및 기능 | MySQL 구현을 공유하는 별도의 `mariadb` 메타데이터로 등록됩니다. |
@@ -43,6 +44,14 @@
 ### PostgreSQL
 
 스키마 탐색, 저장 루틴(읽기 전용 뷰어), SSL, SSH 터널링, 취소 토큰을 통한 쿼리 취소, 트랜잭션 DDL, PostgreSQL 전용 코드 생성을 갖춘 완전한 SQL 드라이버입니다. 다중 문 스크립트는 단순 쿼리 프로토콜을 통해 일괄 실행됩니다. 자세한 내용은 [`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md)를 참조하세요.
+
+### Supabase
+
+Supabase 프로젝트를 위해 PostgreSQL 구현에 자체 `supabase` 등록을 붙인 것으로,
+직접 연결과 Supavisor 세션 풀러를 지원하며 기본적으로 `sslmode=verify-full`을
+사용합니다. Supavisor 트랜잭션 모드(포트 6543)는 어떤 연결 시도보다 먼저
+거부됩니다. Supabase 관련 내용은
+[`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md)의 Supabase 항목을 참고하세요.
 
 ### Amazon Redshift
 

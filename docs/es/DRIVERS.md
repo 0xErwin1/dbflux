@@ -35,6 +35,7 @@ en su `DriverMetadata` en código; nada se infiere.
 | Driver          | Categoría      | Lenguaje de query          | Capacidades clave                                                                                                                                                                                                  | Notas / limitaciones                                                                                                                                                               |
 | --------------- | -------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | PostgreSQL      | Relacional     | SQL                        | Base relacional + schemas, túnel SSH, SSL, auth, foreign keys, constraints check/unique, tipos personalizados, `RETURNING`, DDL transaccional, routines, multi-statement                                           | Driver SQL completo; el visor de routines es de solo lectura; DDL transaccional salvo `CREATE INDEX CONCURRENTLY`.                                                                 |
+| Supabase | Relacional | SQL | Las mismas capacidades que PostgreSQL; el formulario no ofrece RDS IAM ni túnel SSH | Registrada como una metadata `supabase` separada que comparte la implementación de PostgreSQL; `sslmode=verify-full` por defecto; solo conexión directa y session pooler de Supavisor; el modo transacción (puerto 6543) se rechaza antes de cualquier conexión. |
 | Amazon Redshift | Relacional     | SQL                        | Múltiples bases de datos, schemas, views, túnel SSH, SSL/certificados de cliente, auth, cancelación de queries, prepared statements, paginación, ordenamiento, filtrado, export CSV/JSON                           | Solo lectura sobre el protocolo wire de PostgreSQL; single-statement; expone hints de almacenamiento de Redshift; sin writes/DDL, IAM/SSO ni índices.                              |
 | MySQL           | Relacional     | SQL                        | Base relacional + túnel SSH, SSL, auth, foreign keys, constraints check/unique, routines, multi-statement                                                                                                          | El DDL no es transaccional; los scripts multi-statement se dividen por texto y se ejecutan en secuencia; el listado de routines cubre solo FUNCTION/PROCEDURE.                     |
 | MariaDB         | Relacional     | SQL                        | Mismo crate y capacidades que MySQL                                                                                                                                                                                | Registrado como metadatos `mariadb` separados que comparten la implementación de MySQL.                                                                                            |
@@ -61,6 +62,14 @@ Driver SQL completo con descubrimiento de schema, routines almacenadas (visor de
 solo lectura), SSL, túnel SSH, cancelación de queries vía cancel tokens, DDL
 transaccional y generación de código específica de PostgreSQL. Los scripts
 multi-statement se ejecutan como batch vía el simple query protocol. Ver
+[`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md).
+
+### Supabase
+
+La implementación de PostgreSQL con su propio registro `supabase`, para un
+proyecto de Supabase: la conexión directa y el session pooler de Supavisor, con
+`sslmode=verify-full` por defecto. El modo transacción de Supavisor (puerto 6543)
+se rechaza antes de cualquier intento de conexión. Véase las notas de Supabase en
 [`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md).
 
 ### Amazon Redshift

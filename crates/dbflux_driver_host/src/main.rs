@@ -473,7 +473,7 @@ fn parse_args() -> Args {
                 eprintln!();
                 eprintln!("Options:");
                 eprintln!(
-                    "  --driver <name>  Driver to host (sqlite, postgres, mysql, mariadb, mongodb, redis, dynamodb)"
+                    "  --driver <name>  Driver to host (sqlite, postgres, supabase, mysql, mariadb, mongodb, redis, dynamodb)"
                 );
                 eprintln!("  --socket <name>  Socket name to bind");
                 process::exit(0);
@@ -495,6 +495,13 @@ fn create_driver(name: &str) -> Result<Arc<dyn DbDriver>, String> {
 
         #[cfg(feature = "postgres")]
         "postgres" => Ok(Arc::new(dbflux_driver_postgres::PostgresDriver)),
+
+        // The Supabase identity is the PostgreSQL implementation under its own
+        // registration, so it ships with the `postgres` feature.
+        #[cfg(feature = "postgres")]
+        "supabase" => Ok(Arc::new(
+            dbflux_driver_postgres::driver::SupabaseDriver::new(),
+        )),
 
         #[cfg(feature = "mysql")]
         "mysql" => Ok(Arc::new(dbflux_driver_mysql::MysqlDriver::new(
@@ -522,6 +529,8 @@ fn create_driver(name: &str) -> Result<Arc<dyn DbDriver>, String> {
             available.push("sqlite");
             #[cfg(feature = "postgres")]
             available.push("postgres");
+            #[cfg(feature = "postgres")]
+            available.push("supabase");
             #[cfg(feature = "mysql")]
             {
                 available.push("mysql");
@@ -585,6 +594,29 @@ mod tests {
                 "unexpected error when dynamodb feature is disabled: {error}"
             );
         }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn create_driver_returns_the_supabase_identity_with_the_postgres_feature() {
+        let driver = create_driver("supabase").expect("supabase should be registered");
+        assert_eq!(driver.metadata().id, "supabase");
+        assert_eq!(driver.driver_key(), "builtin:supabase");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn an_unknown_driver_lists_supabase_among_the_available_ones() {
+        let error = match create_driver("oracle") {
+            Ok(_) => panic!("oracle is not a driver"),
+            Err(error) => error,
+        };
+        let available = error
+            .split("Available: ")
+            .nth(1)
+            .expect("the error lists the available drivers");
+        assert!(available.contains("supabase"), "{available}");
+        assert!(available.contains("postgres"), "{available}");
     }
 
     #[test]

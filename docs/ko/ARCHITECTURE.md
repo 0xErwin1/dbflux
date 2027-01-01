@@ -459,7 +459,7 @@ crates/
   dbflux_driver_host/       # RPC를 통해 드라이버를 서빙하는 호스트 프로세스
     src/main.rs             # 드라이버 RPC 서버 진입점
     src/session.rs          # 세션 매니저 및 메서드 디스패치
-  dbflux_driver_postgres/   # PostgreSQL 드라이버 구현
+  dbflux_driver_postgres/   # PostgreSQL 드라이버 구현 (+ Supabase 정체성)
   dbflux_driver_sqlite/     # SQLite 드라이버 구현
   dbflux_driver_mysql/      # MySQL/MariaDB 드라이버 구현
   dbflux_driver_mssql/      # Microsoft SQL Server 드라이버 구현
@@ -1077,7 +1077,7 @@ DBFlux는 완전한 거버넌스 계층과 함께 AI 클라이언트 통합을 �
 ## 구성
 
 - 워크스페이스 설정: `Cargo.toml`은 워크스페이스 멤버와 공유 종속성을 정의합니다.
-- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
+- 앱 기능: `crates/dbflux/Cargo.toml`은 `sqlite`, `postgres`, `supabase`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, `mcp` 기능 플래그를 게이트합니다 (이 브랜치에서 기본 활성화).
 - 런타임 데이터: 모든 런타임 구성은 `~/.local/share/dbflux/dbflux.db`(단일 SQLite 파일)에 저장됩니다.
   - `cfg_connection_profiles` + 하위 테이블 (인증, 프록시, SSH 바인딩)
   - `cfg_auth_profiles` (제공자에 구애받지 않는 인증 프로필 저장소)

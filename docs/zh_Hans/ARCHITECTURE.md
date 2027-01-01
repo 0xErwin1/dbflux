@@ -460,7 +460,7 @@ crates/
   dbflux_driver_host/       # 通过 RPC 提供驱动程序服务的宿主进程
     src/main.rs             # 驱动程序 RPC 服务器入口
     src/session.rs          # 会话管理器与方法分发
-  dbflux_driver_postgres/   # PostgreSQL 驱动程序实现
+  dbflux_driver_postgres/   # PostgreSQL 驱动程序实现（另含 Supabase 身份）
   dbflux_driver_sqlite/     # SQLite 驱动程序实现
   dbflux_driver_mysql/      # MySQL/MariaDB 驱动程序实现
   dbflux_driver_mssql/      # Microsoft SQL Server 驱动程序实现
@@ -1095,7 +1095,7 @@ DBFlux 支持 Model Context Protocol（MCP），用于接入 AI 客户端，并�
 ## 配置
 
 - 工作区设置：`Cargo.toml` 定义工作区成员与共享依赖。
-- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`trino`、`presto`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
+- 应用 feature：`crates/dbflux/Cargo.toml` 门控 `sqlite`、`postgres`、`supabase`、`mysql`、`mongodb`、`redis`、`dynamodb`、`cloudwatch`、`influxdb`、`mssql`、`redshift`、`clickhouse`、`trino`、`presto`、`s3`、`aws_secrets`、`lua`、`aws` 与 `mcp`（本分支默认启用）。
 - 运行时数据：所有运行时配置都存放在 `~/.local/share/dbflux/dbflux.db`（单个 SQLite 文件）。
   - `cfg_connection_profiles` + 子表（认证、代理、SSH 绑定）
   - `cfg_auth_profiles`（与提供程序无关的认证配置存储）
