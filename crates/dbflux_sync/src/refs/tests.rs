@@ -1,5 +1,5 @@
 //! The seam of a reference that may be missing: what a view asks of an item
-//! whose named record has not arrived on this desktop (S4).
+//! whose named record has not arrived on this desktop.
 //!
 //! The kinds of today name no record, so their items are always whole; the
 //! stand-in of [`ConnectionStandIn`] is what a kind whose items name records

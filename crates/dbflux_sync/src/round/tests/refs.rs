@@ -1,4 +1,4 @@
-//! References that may be missing through real rounds (S4): what another
+//! References that may be missing through real rounds: what another
 //! device sends resolves the item that names it here without a new edit, and
 //! a deletion elsewhere deletes nothing else here.
 //!

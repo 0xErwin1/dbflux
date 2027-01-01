@@ -634,6 +634,7 @@ mod tests {
     mod audit_hash_chain_migration_057;
     mod audit_settings_migration_014;
     mod concurrent_pending_migrations;
+    mod connection_soft_references_migration_063;
     mod editor_row_limit_migration;
     mod general_settings_error_toast_timeout_migration;
     mod general_settings_fonts_migration;

@@ -3,8 +3,8 @@
 //!
 //! A connection profile names its SSH tunnel, its proxy, its auth profile and
 //! its environments by id, and sync brings a profile that names a piece which
-//! has not arrived on this desktop (odd/tasks/sync-connections.md, S4). A
-//! reference is stored and read as an id that may not resolve:
+//! has not arrived on this desktop. A reference is stored and read as an id
+//! that may not resolve:
 //!
 //! - With the foreign key enforced, writing a profile that names a tunnel or a
 //!   proxy that is not stored aborts the whole write (`FOREIGN KEY constraint
@@ -57,12 +57,11 @@ impl Migration for MigrationImpl {
             let mut statement = tx
                 .prepare("SELECT \"table\" FROM pragma_foreign_key_list('cfg_connection_profiles')")
                 .map_err(map_err)?;
-            let names = statement
+            statement
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(map_err)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(map_err)?;
-            names
+                .map_err(map_err)?
         };
         let soft = ["cfg_proxy_profiles", "cfg_ssh_tunnel_profiles"]
             .into_iter()

@@ -1,7 +1,7 @@
 //! A connection profile names its SSH tunnel, its proxy, its auth profile and
 //! its environments by id, and a profile that arrives with sync may name one
-//! that has not arrived on this desktop (S4). A reference is stored and read
-//! as an id that may not resolve: never a foreign key that aborts a write of
+//! that has not arrived on this desktop. A reference is stored and read as
+//! an id that may not resolve: never a foreign key that aborts a write of
 //! the profile, never a cascade that deletes or rewrites the items that name
 //! it. An item whose reference is missing is kept, and when the missing piece
 //! arrives the item resolves without a new edit.

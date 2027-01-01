@@ -1,6 +1,5 @@
 //! What an item names of another kind, by id: a reference that may be
-//! missing, because the record it names has not arrived on this desktop
-//! (odd/tasks/sync-connections.md, S4).
+//! missing, because the record it names has not arrived on this desktop.
 //!
 //! A synced item may name a record that is not here: a connection names its
 //! SSH tunnel, its proxy, its auth profile, its folder and its environments.

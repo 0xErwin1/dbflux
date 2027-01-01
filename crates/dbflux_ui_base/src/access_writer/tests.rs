@@ -329,7 +329,7 @@ fn profile_using_proxy(proxy_id: Uuid) -> ConnectionProfile {
 }
 
 /// A connection profile that points at a proxy added in the same step is
-/// stored after the proxy row: its foreign key would reject it before.
+/// stored after the proxy row.
 #[gpui::test]
 fn a_profile_saved_with_its_new_proxy_waits_for_the_proxy_row(cx: &mut TestAppContext) {
     let fixture = fixture(cx);
@@ -413,8 +413,8 @@ fn deleting_a_referenced_proxy_clears_the_profile_and_removes_the_row(cx: &mut T
 }
 
 /// The other order, which the writer never produces but a slow background
-/// step could: the row delete lands first and nulls the stored reference
-/// (ON DELETE SET NULL), then the profile save writes the same null.
+/// step could: the row delete lands first and leaves the stored reference as
+/// it is, then the profile save clears it.
 #[gpui::test]
 fn the_row_delete_landing_before_the_profile_save_ends_the_same(cx: &mut TestAppContext) {
     let fixture = fixture(cx);
@@ -436,7 +436,11 @@ fn the_row_delete_landing_before_the_profile_save_ends_the_same(cx: &mut TestApp
     });
     dbflux_app::config_loader::delete_proxy_profile_at(&path, proxy_profile.id)
         .expect("the delete lands first");
-    assert_eq!(stored(&fixture, cx).profiles[0].proxy_profile_id, None);
+    assert_eq!(
+        stored(&fixture, cx).profiles[0].proxy_profile_id,
+        Some(proxy_profile.id),
+        "the delete of the row rewrites no profile"
+    );
 
     run(&fixture, cx, |state| state.remove_proxy(0));
     cx.run_until_parked();
@@ -642,13 +646,11 @@ fn a_write_the_flush_completed_is_not_completed_again(cx: &mut TestAppContext) {
     assert_eq!(fixture.writer.writes_made(), 1);
 }
 
-/// A failed tunnel save makes the save of the profile that points at it fail
-/// on its foreign key. Each failed write is reported once, and saving both
-/// again stores them.
+/// A failed tunnel save is reported once and does not take the profile that
+/// points at it along: the profile is stored with the id it names, and saving
+/// the tunnel again is enough for it to resolve.
 #[gpui::test]
-fn a_failed_tunnel_save_fails_the_profile_save_behind_it_and_both_are_reported(
-    cx: &mut TestAppContext,
-) {
+fn a_failed_tunnel_save_is_reported_and_the_profile_behind_it_is_stored(cx: &mut TestAppContext) {
     let fixture = fixture(cx);
     refuse_writes_to("cfg_ssh_tunnel_profiles", &fixture, cx);
     let (tunnel_profile, profile) = tunnel_with_dependent_profile();
@@ -660,26 +662,25 @@ fn a_failed_tunnel_save_fails_the_profile_save_behind_it_and_both_are_reported(
 
     assert_eq!(
         error_count(&fixture, cx),
-        2,
-        "the tunnel failure and the profile failure, once each"
+        1,
+        "the tunnel failure only, once"
     );
-    assert!(stored(&fixture, cx).profiles.is_empty());
+    let loaded = stored(&fixture, cx);
+    assert!(loaded.ssh_tunnels.is_empty());
+    assert_eq!(loaded.profiles.len(), 1);
+    assert_eq!(loaded.profiles[0].access_kind, profile.access_kind);
 
     accept_writes_to("cfg_ssh_tunnel_profiles", &fixture, cx);
     run(&fixture, cx, |state| {
         state.update_ssh_tunnel(tunnel_profile.clone())
     });
-    run(&fixture, cx, |state| state.update_profile(profile.clone()));
     cx.run_until_parked();
 
     let loaded = stored(&fixture, cx);
     assert_eq!(loaded.ssh_tunnels, vec![tunnel_profile]);
-    assert_eq!(
-        loaded.profiles.len(),
-        1,
-        "the next save of the profile stores it"
-    );
-    assert_eq!(error_count(&fixture, cx), 2);
+    assert_eq!(loaded.profiles.len(), 1);
+    assert_eq!(loaded.profiles[0].access_kind, profile.access_kind);
+    assert_eq!(error_count(&fixture, cx), 1);
 }
 
 /// The quit hook registered with the app, not only a direct flush, stores

@@ -1,5 +1,5 @@
 //! The question a reference that may be missing asks: whether the record it
-//! names is stored here, tracked or not (S4).
+//! names is stored here, tracked or not.
 
 use super::*;
 
