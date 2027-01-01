@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn proxy_jump_pending_write_retries_after_would_block_without_dropping_bytes() {
+    use std::io;
+
+    let mut pending = b"jump payload".to_vec();
+    let mut accepted = Vec::new();
+    let mut block_once = true;
+
+    let moved = super::flush_pending(&mut pending, |bytes| {
+        if block_once {
+            block_once = false;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let count = bytes.len().min(4);
+        accepted.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    })
+    .unwrap();
+
+    assert!(!moved);
+    assert_eq!(pending, b"jump payload");
+
+    let moved = super::flush_pending(&mut pending, |bytes| {
+        let count = bytes.len().min(4);
+        accepted.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    })
+    .unwrap();
+
+    assert!(moved);
+    assert!(pending.is_empty());
+    assert_eq!(accepted, b"jump payload");
+}
+
 /// How long a test waits for the peer to have served its dial.
 const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 

@@ -808,6 +808,26 @@ fn attach_jump_stream(
     Ok(())
 }
 
+fn flush_pending(
+    pending: &mut Vec<u8>,
+    mut write: impl FnMut(&[u8]) -> std::io::Result<usize>,
+) -> std::io::Result<bool> {
+    let mut moved = false;
+    while !pending.is_empty() {
+        match write(pending) {
+            Ok(0) => break,
+            Ok(count) => {
+                pending.drain(..count);
+                moved = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(moved)
+}
+
 trait JumpLocalSocket: Read + Write + Send + 'static {
     fn set_nonblocking_mode(&self) -> std::io::Result<()>;
     fn shutdown_side(&self, how: std::net::Shutdown);
@@ -914,24 +934,14 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
     }
 
     fn flush_to_remote(&mut self) -> bool {
-        let mut moved = false;
-        while !self.to_remote.is_empty() {
-            match self.remote.write(&self.to_remote) {
-                Ok(0) => break,
-                Ok(count) => {
-                    self.to_remote.drain(..count);
-                    moved = true;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    log::debug!("[SSH] ProxyJump channel write failed: {error}");
-                    self.failed = true;
-                    return true;
-                }
+        match flush_pending(&mut self.to_remote, |pending| self.remote.write(pending)) {
+            Ok(moved) => moved,
+            Err(error) => {
+                log::debug!("[SSH] ProxyJump channel write failed: {error}");
+                self.failed = true;
+                true
             }
         }
-        moved
     }
 
     fn read_from_local(&mut self) -> bool {
@@ -964,24 +974,14 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
     }
 
     fn flush_to_local(&mut self) -> bool {
-        let mut moved = false;
-        while !self.to_local.is_empty() {
-            match self.local.write(&self.to_local) {
-                Ok(0) => break,
-                Ok(count) => {
-                    self.to_local.drain(..count);
-                    moved = true;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    log::debug!("[SSH] ProxyJump local write failed: {error}");
-                    self.failed = true;
-                    return true;
-                }
+        match flush_pending(&mut self.to_local, |pending| self.local.write(pending)) {
+            Ok(moved) => moved,
+            Err(error) => {
+                log::debug!("[SSH] ProxyJump local write failed: {error}");
+                self.failed = true;
+                true
             }
         }
-        moved
     }
 
     fn read_from_remote(&mut self) -> bool {
