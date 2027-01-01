@@ -4949,8 +4949,42 @@ mod tests {
     use super::ConnectionManagerWindow;
     use super::auth_profile_needs_login;
     use super::auth_profile_ref_field_id_from_form;
-    use dbflux_core::AuthSessionState;
+    use super::render::host_port_row_help;
+    use dbflux_core::{AuthSessionState, FormFieldDef, FormFieldKind, field, with_help};
     use std::collections::{HashMap, HashSet};
+
+    // --- host_port_row_help ---
+
+    fn row_field(id: &str, help: Option<&str>) -> FormFieldDef {
+        let field = field(id, id, FormFieldKind::Text, "");
+        match help {
+            Some(help) => with_help(field, help),
+            None => field,
+        }
+    }
+
+    #[test]
+    fn the_host_and_port_row_shows_the_help_of_the_fields_in_it() {
+        let host = row_field("host", Some("Host help."));
+        let port = row_field("port", Some("Port help."));
+        let uri = row_field("uri", Some("URI help."));
+        let plain = row_field("host", None);
+
+        assert_eq!(
+            host_port_row_help(&host, &port, None).as_deref(),
+            Some("Host help. Port help.")
+        );
+        assert_eq!(
+            host_port_row_help(&plain, &port, None).as_deref(),
+            Some("Port help.")
+        );
+        assert_eq!(
+            host_port_row_help(&host, &port, Some(&uri)).as_deref(),
+            Some("URI help.")
+        );
+        assert_eq!(host_port_row_help(&plain, &plain, None), None);
+        assert_eq!(host_port_row_help(&host, &port, Some(&plain)), None);
+    }
 
     // --- parse_hook_tokens ---
 

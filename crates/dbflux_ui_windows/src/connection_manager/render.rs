@@ -1259,7 +1259,7 @@ impl ConnectionManagerWindow {
             primary_label,
             primary_required && primary_enabled,
             control,
-            None::<&str>,
+            host_port_row_help(host_field, port_field, uri_field.filter(|_| using_uri)),
             cx,
         )
         .into_any_element()
@@ -1322,6 +1322,25 @@ impl ConnectionManagerWindow {
             .icon_only()
             .tab_stop(false)
     }
+}
+
+/// The help under the row that shares Host and Port, or shows the URI instead
+/// of both.
+pub(super) fn host_port_row_help(
+    host_field: &FormFieldDef,
+    port_field: &FormFieldDef,
+    shown_uri_field: Option<&FormFieldDef>,
+) -> Option<String> {
+    if let Some(uri_field) = shown_uri_field {
+        return uri_field.help.clone();
+    }
+
+    let help: Vec<&str> = [host_field, port_field]
+        .into_iter()
+        .filter_map(|field| field.help.as_deref())
+        .collect();
+
+    (!help.is_empty()).then(|| help.join(" "))
 }
 
 impl Render for ConnectionManagerWindow {
