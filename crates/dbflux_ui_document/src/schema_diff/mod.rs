@@ -9,6 +9,7 @@ pub mod changeset;
 mod constraint_statements;
 pub mod diff_source;
 mod keyboard;
+mod live_source;
 pub mod pane;
 pub mod view;
 

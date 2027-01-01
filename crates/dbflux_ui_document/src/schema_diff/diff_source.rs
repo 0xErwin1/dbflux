@@ -6,10 +6,8 @@
 //! partition that separates changes the driver can apply from the ones it must
 //! surface as unsupported.
 
-use std::collections::HashMap;
-
 use dbflux_core::{
-    CodeGenerator, DbSchemaInfo, DdlRejection, ExecutionClassification, RiskedChange, SchemaChange,
+    CodeGenerator, DdlRejection, ExecutionClassification, RiskedChange, SchemaChange,
     TableAlterRequest, TableInfo, TableRef, classify_table_added, classify_table_removed,
     normalize_selected_table_alter,
 };
@@ -71,27 +69,6 @@ pub fn same_connection_reference_databases(
         .filter(|db| Some(db.as_str()) != own_database)
         .cloned()
         .collect()
-}
-
-/// Resolves the shallow table list for a same-connection reference database
-/// from the connection's per-database schema cache.
-///
-/// A database whose schema has not been loaded yet is reported as an error
-/// rather than silently treated as empty: an empty reference would make the
-/// diff engine see every table as a drop, producing a bogus destructive plan.
-/// This upholds the "no silently-incomplete metadata" invariant the deep
-/// resolver already enforces for column detail.
-pub fn resolve_same_connection_shallow(
-    database_schemas: &HashMap<String, DbSchemaInfo>,
-    database: &str,
-) -> Result<Vec<TableInfo>, String> {
-    match database_schemas.get(database) {
-        Some(schema) => Ok(schema.tables.clone()),
-        None => Err(dbflux_i18n::t!(
-            "document.schema_diff.source.schema_not_loaded",
-            database = database
-        )),
-    }
 }
 
 /// Three-level risk badge shown per change, derived from the shared governance
@@ -1004,30 +981,6 @@ mod tests {
 
     // -- Reference target model (same-connection vs other connection) ------
 
-    fn db_schema_with_tables(name: &str, table_names: &[&str]) -> dbflux_core::DbSchemaInfo {
-        dbflux_core::DbSchemaInfo {
-            name: name.to_string(),
-            tables: table_names
-                .iter()
-                .map(|t| TableInfo {
-                    name: t.to_string(),
-                    schema: Some("public".to_string()),
-                    columns: None,
-                    indexes: None,
-                    foreign_keys: None,
-                    constraints: None,
-                    sample_fields: None,
-                    presentation: Default::default(),
-                    child_items: None,
-                    storage_hints: None,
-                    pseudo_columns: Box::default(),
-                })
-                .collect(),
-            views: Vec::new(),
-            custom_types: None,
-        }
-    }
-
     #[test]
     fn same_connection_databases_excludes_the_targets_own_database() {
         let available = vec![
@@ -1048,34 +1001,6 @@ mod tests {
         let out = same_connection_reference_databases(&available, None);
 
         assert_eq!(out, available);
-    }
-
-    #[test]
-    fn resolve_same_connection_shallow_returns_the_loaded_tables() {
-        let mut schemas = std::collections::HashMap::new();
-        schemas.insert(
-            "atlas_test".to_string(),
-            db_schema_with_tables("atlas_test", &["users", "orders"]),
-        );
-
-        let resolved = resolve_same_connection_shallow(&schemas, "atlas_test")
-            .expect("a loaded database resolves to its cached tables");
-
-        assert_eq!(resolved.len(), 2);
-        assert_eq!(resolved[0].name, "users");
-        assert_eq!(resolved[1].name, "orders");
-    }
-
-    #[test]
-    fn resolve_same_connection_shallow_errors_when_the_database_is_not_loaded() {
-        let schemas: std::collections::HashMap<String, dbflux_core::DbSchemaInfo> =
-            std::collections::HashMap::new();
-
-        let err = resolve_same_connection_shallow(&schemas, "atlas_test")
-            .expect_err("an unloaded reference database must not silently resolve to empty");
-
-        assert!(err.contains("atlas_test"));
-        assert!(err.to_lowercase().contains("sidebar"));
     }
 
     #[test]
@@ -1159,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_not_loaded_message_keys_resolve_in_both_locales_and_interpolates() {
+    fn schema_not_loaded_message_keys_resolve_in_both_locales() {
         for locale in ["en", "es"] {
             let value = dbflux_i18n::t!(
                 "document.schema_diff.source.schema_not_loaded",
@@ -1172,18 +1097,6 @@ mod tests {
                 "resolved to its own key in {locale}"
             );
         }
-
-        let mut schemas: HashMap<String, dbflux_core::DbSchemaInfo> = HashMap::new();
-        let err = resolve_same_connection_shallow(&schemas, "atlas_test")
-            .expect_err("an unloaded database must error");
-
-        assert!(err.contains("atlas_test"));
-
-        schemas.insert(
-            "atlas_test".to_string(),
-            db_schema_with_tables("atlas_test", &["users"]),
-        );
-        assert!(resolve_same_connection_shallow(&schemas, "atlas_test").is_ok());
     }
 
     #[test]

@@ -298,6 +298,7 @@ impl Connection for Fake {
 fn deps(connection: &Arc<Fake>) -> DdlApplyDeps {
     DdlApplyDeps {
         connection: Arc::clone(connection) as Arc<dyn Connection>,
+        database: None,
         event_sink: None,
         connection_id: "connection".to_string(),
         driver_id: "test".to_string(),
@@ -352,6 +353,7 @@ fn selection(changes: Vec<TableChange>) -> ChangesetSelection {
     ChangesetSelection {
         changes,
         creation_metadata: Vec::new(),
+        copy_schema: None,
     }
 }
 

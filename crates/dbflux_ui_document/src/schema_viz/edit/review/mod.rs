@@ -200,6 +200,7 @@ pub(super) fn build_review(
         let selection = ChangesetSelection {
             changes: changes.clone(),
             creation_metadata,
+            copy_schema: None,
         };
         match prepare_changeset(connection, deps, before, &selection) {
             Ok(units) => prepared = Some(units),
@@ -406,6 +407,10 @@ impl SchemaVizDocument {
     fn review_deps(&self, connection: &Arc<dyn Connection>, cx: &App) -> DdlApplyDeps {
         DdlApplyDeps {
             connection: Arc::clone(connection),
+            database: self
+                .database
+                .clone()
+                .filter(|database| !database.is_empty()),
             event_sink: Some(Arc::new(self.app_state.read(cx).audit_service().clone())),
             connection_id: self.profile_id.to_string(),
             driver_id: connection.metadata().id.clone(),

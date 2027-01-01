@@ -266,6 +266,39 @@ pub(crate) fn build_statements_for_table_action(
     })
 }
 
+/// Builds a whole-table action, copying a new table from `copy_schema` when the
+/// driver cannot describe it under its target name.
+///
+/// A driver such as MySQL renders `CREATE TABLE` by reading the live object,
+/// which so far exists only in the reference database. `copy_schema` is that
+/// database, and is given only when the same connection reaches it. The target
+/// name is tried first, so a driver that renders from the table itself never
+/// gets a name that points back at the reference.
+pub(crate) fn build_statements_for_copied_table_action(
+    connection: &dyn Connection,
+    action: &TableLevelAction,
+    copy_schema: Option<&str>,
+) -> Result<Vec<String>, DdlRejection> {
+    let rejection = match build_statements_for_table_action(connection, action) {
+        Ok(statements) => return Ok(statements),
+        Err(rejection) => rejection,
+    };
+
+    let (TableLevelAction::Create(table, None), Some(copy_schema)) = (action, copy_schema) else {
+        return Err(rejection);
+    };
+
+    let source = TableInfo {
+        schema: Some(copy_schema.to_string()),
+        ..(**table).clone()
+    };
+    build_statements_for_table_action(
+        connection,
+        &TableLevelAction::Create(Box::new(source), None),
+    )
+    .map_err(|_| rejection)
+}
+
 /// Builds the full ordered statement list for `changes` (and, if present, a
 /// whole-table `table_action` run first), failing fast on the first change
 /// the driver cannot express. Mirrors the MCP `run_alter_transactional`
@@ -325,6 +358,9 @@ fn build_all_statements(
 #[derive(Clone)]
 pub struct DdlApplyDeps {
     pub connection: Arc<dyn Connection>,
+    /// The database the statements run in. A connection that reaches several
+    /// databases runs them in the session's current one when this is `None`.
+    pub database: Option<String>,
     pub event_sink: Option<Arc<dyn EventSink>>,
     pub connection_id: String,
     pub driver_id: String,
@@ -771,6 +807,10 @@ impl DdlApplyExecutor {
         }
     }
 
+    fn request(&self, sql: impl Into<String>) -> QueryRequest {
+        QueryRequest::new(sql).with_database(self.deps.database.clone())
+    }
+
     /// Executes `statements` as BEGIN / DDL... / COMMIT, rolling back on the
     /// first failure. Mirrors MCP `run_alter_transactional`.
     fn apply_transactional(
@@ -782,7 +822,7 @@ impl DdlApplyExecutor {
             ExecutorError::Transaction("driver does not support SQL transactions".to_string())
         })?;
 
-        let begin_req = QueryRequest::new(vocab.begin);
+        let begin_req = self.request(vocab.begin);
         if let Err(e) = self
             .deps
             .notices
@@ -794,7 +834,7 @@ impl DdlApplyExecutor {
         }
 
         for (index, statement) in statements.iter().enumerate() {
-            let request = QueryRequest::new(statement.clone());
+            let request = self.request(statement.clone());
             if let Err(e) = self
                 .deps
                 .notices
@@ -810,7 +850,7 @@ impl DdlApplyExecutor {
             }
         }
 
-        let commit_req = QueryRequest::new(vocab.commit);
+        let commit_req = self.request(vocab.commit);
         if let Err(e) = self
             .deps
             .notices
@@ -841,7 +881,7 @@ impl DdlApplyExecutor {
         let mut executed = 0usize;
 
         for statement in statements {
-            let request = QueryRequest::new(statement.clone());
+            let request = self.request(statement.clone());
             if let Err(e) = self
                 .deps
                 .notices
@@ -870,7 +910,7 @@ impl DdlApplyExecutor {
     /// the caller can treat a failed rollback as a distinct, observable outcome
     /// rather than silently assuming the transaction was undone.
     fn attempt_rollback(&self, vocab: &TransactionVocab) -> Result<(), String> {
-        let rollback_req = QueryRequest::new(vocab.rollback);
+        let rollback_req = self.request(vocab.rollback);
         self.deps
             .notices
             .execute(self.deps.connection.as_ref(), &rollback_req)
@@ -1886,6 +1926,7 @@ mod tests {
         let driver_id = connection.metadata().id.clone();
         DdlApplyDeps {
             connection: connection as Arc<dyn Connection>,
+            database: Some("shop".to_string()),
             event_sink: sink.map(|s| s as Arc<dyn EventSink>),
             connection_id: "profile-test".to_string(),
             driver_id,

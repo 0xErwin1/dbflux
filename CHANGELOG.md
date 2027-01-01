@@ -68,6 +68,7 @@ All notable changes to DBFlux will be documented in this file.
 - Saving an AWS profile leaves its `[services]` section alone unless the endpoint changed, never modifies one that another profile names with a comment after it, and says why when the file could not be read or written. The credentials file is only written when a key was entered
 - A new AWS profile whose name differs only in case from an existing one is added instead of being dropped without a message
 - AWS config backups carry the whole file name, so two files in one directory no longer share one, and a write no longer reuses a `.tmp` file that was already there
+- The schema comparison now compares and changes the database it shows. Apply ran on the database the session was working on, on PostgreSQL, SQL Server and other servers with several databases, and the schema designer had the same fault. Comparing with another connection reported every table as new, and comparing two MySQL databases proposed dropping every table of the first. Creating a missing MySQL table no longer adds its foreign keys twice, and a schema that is not loaded is reported instead of being read as empty
 
 ### Security
 

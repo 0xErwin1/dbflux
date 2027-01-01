@@ -3888,6 +3888,7 @@ document:
       primary_key_changed: Cambiar clave primaria
       type_changed: "Cambiar el tipo de %{column} de %{before} a %{after}"
     source:
+      database_not_selected: "\"%{connection}\" no tiene una base de datos actual. Abre primero una de sus bases de datos y vuelve a ejecutar Calcular diferencia."
       risk:
         destructive: Destructivo
         safe: Seguro
@@ -3923,6 +3924,7 @@ document:
       select_at_least_one_to_apply: Selecciona al menos un cambio para aplicar.
       snapshot_load_failed: "Error al cargar la instantánea: %{error}"
       snapshot_missing: La instantánea seleccionada ya no existe.
+      target_database_changed: "La base de datos de destino cambió desde esta comparación. Vuelve a ejecutar Calcular diferencia."
       snapshot_not_picked: Elige una instantánea para comparar.
     view:
       compare_against: Comparar con

@@ -291,25 +291,31 @@ pub struct ProjectedDatabase<'a> {
 pub type TableLookup<'a> = std::collections::HashMap<(Option<&'a str>, &'a str), &'a TableInfo>;
 
 impl<'a> ProjectedDatabase<'a> {
+    /// Every table of the projection, in source order. `None` means the
+    /// database is not loaded; `Some(empty)` is an authoritative empty result.
+    pub fn tables(&self) -> Option<Vec<&'a TableInfo>> {
+        match self.source {
+            DatabaseSource::Relational(relational) => Some(
+                relational
+                    .schemas
+                    .iter()
+                    .flat_map(|group| group.tables.iter())
+                    .chain(relational.tables.iter())
+                    .collect(),
+            ),
+            DatabaseSource::Lazy(info) => Some(info.tables.iter().collect()),
+            DatabaseSource::Unloaded => None,
+        }
+    }
+
     /// Every table of the projection keyed by `(schema, name)`, for callers
     /// that resolve many of its nodes: [`Self::table`] searches the tree and
     /// scans every table per call, which made a tree rebuild quadratic in the
     /// table count. A name listed twice resolves to its first entry, as
     /// [`Self::table`] does.
     pub fn table_lookup(&self) -> TableLookup<'a> {
-        let tables: Box<dyn Iterator<Item = &'a TableInfo>> = match self.source {
-            DatabaseSource::Relational(relational) => Box::new(
-                relational
-                    .schemas
-                    .iter()
-                    .flat_map(|group| group.tables.iter())
-                    .chain(relational.tables.iter()),
-            ),
-            DatabaseSource::Lazy(info) => Box::new(info.tables.iter()),
-            DatabaseSource::Unloaded => Box::new(std::iter::empty()),
-        };
         let mut lookup = TableLookup::new();
-        for table in tables {
+        for table in self.tables().unwrap_or_default() {
             lookup
                 .entry((table.schema.as_deref(), table.name.as_str()))
                 .or_insert(table);
@@ -394,6 +400,13 @@ pub fn project_database_with_metadata<'a>(
         database,
         &profile_view(state, profile_id, connected),
     ))
+}
+
+/// The database a connected profile refers to when none is named; see
+/// [`implicit_database`].
+pub fn implicit_database_name(state: &AppStateEntity, profile_id: Uuid) -> Option<String> {
+    let connected = state.connections().get(&profile_id)?;
+    implicit_database(&profile_view(state, profile_id, connected))
 }
 
 fn profile_view<'a>(

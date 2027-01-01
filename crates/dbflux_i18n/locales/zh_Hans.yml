@@ -3888,6 +3888,7 @@ document:
       primary_key_changed: 更改主键
       type_changed: "将 %{column} 的类型从 %{before} 改为 %{after}"
     source:
+      database_not_selected: "%{connection} 没有当前数据库。请先打开其中一个数据库，然后再次执行计算差异。"
       risk:
         destructive: 破坏性
         safe: 安全
@@ -3923,6 +3924,7 @@ document:
       select_at_least_one_to_apply: 请至少选择一项要应用的更改。
       snapshot_load_failed: "加载快照失败：%{error}"
       snapshot_missing: 所选快照已不存在。
+      target_database_changed: "自本次比较以来目标数据库已更改。请再次执行计算差异。"
       snapshot_not_picked: 请选择要对比的快照。
     view:
       compare_against: 对比对象

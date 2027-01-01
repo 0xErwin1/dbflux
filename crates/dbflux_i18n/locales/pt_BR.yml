@@ -3885,6 +3885,7 @@ document:
       primary_key_changed: Alterar chave primária
       type_changed: "Alterar o tipo de %{column} %{before} → %{after}"
     source:
+      database_not_selected: "\"%{connection}\" não tem um banco de dados atual. Abra primeiro um dos bancos de dados e execute Calcular diferenças novamente."
       risk:
         destructive: Destrutiva
         safe: Segura
@@ -3920,6 +3921,7 @@ document:
       select_at_least_one_to_apply: Selecione pelo menos uma alteração para aplicar.
       snapshot_load_failed: "Falha ao carregar o snapshot: %{error}"
       snapshot_missing: O snapshot selecionado não existe mais.
+      target_database_changed: "O banco de dados de destino mudou desde esta comparação. Execute Calcular diferenças novamente."
       snapshot_not_picked: Escolha um snapshot para comparar.
     view:
       compare_against: Comparar com

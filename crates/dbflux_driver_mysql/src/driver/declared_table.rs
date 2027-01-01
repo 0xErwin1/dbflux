@@ -33,6 +33,48 @@ fn refuse(reason: String) -> DbError {
     DbError::NotSupported(reason)
 }
 
+/// Removes the foreign keys from the output of `SHOW CREATE TABLE`, which
+/// writes one definition per line.
+pub(super) fn without_foreign_keys(create_table: &str) -> String {
+    let mut lines: Vec<&str> = create_table
+        .lines()
+        .filter(|line| !is_foreign_key_definition(line))
+        .collect();
+
+    if let Some(end) = lines.iter().position(|line| line.starts_with(')'))
+        && let Some(last) = end.checked_sub(1).and_then(|index| lines.get_mut(index))
+    {
+        *last = last.trim_end_matches(',');
+    }
+
+    let mut statement = lines.join("\n");
+    if create_table.ends_with('\n') {
+        statement.push('\n');
+    }
+    statement
+}
+
+/// Skips the constraint's quoted name, so text inside a name or a check
+/// expression is never taken for the keyword. The quote is `"` instead of a
+/// backtick under `ANSI_QUOTES`.
+fn is_foreign_key_definition(line: &str) -> bool {
+    let Some(quoted) = line.trim_start().strip_prefix("CONSTRAINT ") else {
+        return false;
+    };
+    let Some(quote) = quoted.chars().next().filter(|c| matches!(c, '`' | '"')) else {
+        return false;
+    };
+
+    let mut rest = quoted.get(1..).unwrap_or_default();
+    while let Some((_, after)) = rest.split_once(quote) {
+        match after.strip_prefix(quote) {
+            Some(escaped) => rest = escaped,
+            None => return after.starts_with(" FOREIGN KEY "),
+        }
+    }
+    false
+}
+
 pub(super) fn declared_create_table_ddl(
     table: &TableInfo,
     metadata: &TableCreationMetadata,

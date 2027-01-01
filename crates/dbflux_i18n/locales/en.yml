@@ -3888,6 +3888,7 @@ document:
       primary_key_changed: Change primary key
       type_changed: "Change %{column} type %{before} → %{after}"
     source:
+      database_not_selected: "\"%{connection}\" has no current database. Open one of its databases first, then run Compute Diff again."
       risk:
         destructive: Destructive
         safe: Safe
@@ -3923,6 +3924,7 @@ document:
       select_at_least_one_to_apply: Select at least one change to apply.
       snapshot_load_failed: "Failed to load snapshot: %{error}"
       snapshot_missing: Selected snapshot no longer exists.
+      target_database_changed: "The target database changed since this comparison. Run Compute Diff again."
       snapshot_not_picked: Pick a snapshot to compare against.
     view:
       compare_against: Compare against
