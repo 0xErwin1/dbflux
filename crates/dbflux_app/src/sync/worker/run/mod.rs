@@ -4,16 +4,17 @@
 mod account;
 mod flow;
 mod leave;
+mod listen;
 mod names;
 mod report;
 mod view;
 
 #[cfg(test)]
-use std::{sync::mpsc::Sender, time::Duration};
+use std::time::Duration;
 use std::{
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     time::Instant,
 };
@@ -27,13 +28,16 @@ use super::{
     WorkerConfig,
     failure::{Failure, Fault},
     request::{Request, RequestId},
-    schedule::{Schedule, Wake},
+    schedule::{Schedule, StreamEnd, Wake},
     state::{Revocation, Status, StoppedReason, SyncState},
 };
 
 pub(super) enum Message {
     Request(RequestId, Request),
     Stop,
+    /// The stream of events is open, so a round misses nothing from here on.
+    StreamOpened,
+    StreamEnded(StreamEnd),
     /// The clock was moved.
     #[cfg(test)]
     Wake,
@@ -70,6 +74,8 @@ pub(super) struct Runner {
     config: WorkerConfig,
     shared: Arc<Mutex<SyncState>>,
     clock: Clock,
+    /// For the thread that listens.
+    queue: Sender<Message>,
     schedule: Schedule,
     client: Option<Client>,
     runtime: Option<StorageRuntime>,
@@ -100,13 +106,19 @@ pub(super) struct Runner {
 }
 
 impl Runner {
-    pub(super) fn new(config: WorkerConfig, shared: Arc<Mutex<SyncState>>, clock: Clock) -> Self {
+    pub(super) fn new(
+        config: WorkerConfig,
+        shared: Arc<Mutex<SyncState>>,
+        clock: Clock,
+        queue: Sender<Message>,
+    ) -> Self {
         let schedule = Schedule::new(clock.now());
 
         Self {
             config,
             shared,
             clock,
+            queue,
             schedule,
             client: None,
             runtime: None,
@@ -129,7 +141,7 @@ impl Runner {
         }
     }
 
-    /// Returns when it is asked to stop or nobody holds the worker.
+    /// Returns when it is asked to stop, as dropping the worker does.
     pub(super) fn run(&mut self, inbox: &Receiver<Message>) {
         loop {
             let Some(message) = self.next_message(inbox) else {
@@ -139,6 +151,8 @@ impl Runner {
             match message {
                 Message::Request(id, request) => self.handle(id, request),
                 Message::Stop => return,
+                Message::StreamOpened => self.schedule.stream_opened(self.clock.now()),
+                Message::StreamEnded(end) => self.schedule.stream_ended(self.clock.now(), end),
                 #[cfg(test)]
                 Message::Wake => {}
                 #[cfg(test)]
@@ -170,7 +184,9 @@ impl Runner {
                 due => due.map(|(at, _)| at - now),
             };
             #[cfg(test)]
-            self.settling.clear();
+            if !self.schedule.stream_is_opening() {
+                self.settling.clear();
+            }
 
             match wait {
                 None => return inbox.recv().ok(),
@@ -190,6 +206,10 @@ impl Runner {
             Wake::Look => self.look(),
             Wake::Join => {
                 self.poll_join();
+                Ok(())
+            }
+            Wake::Listen => {
+                self.listen();
                 Ok(())
             }
         };

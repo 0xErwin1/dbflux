@@ -23,9 +23,13 @@ fn stopped_gate(rig: &Rig) {
 
 /// Nothing is tried again however long it takes.
 fn no_next_try(rig: &Rig) {
-    let before = (rig.world.requests(), rig.keyring.calls());
+    let made = || {
+        let world = &rig.world;
+        (world.requests(), world.streams(), rig.keyring.calls())
+    };
+    let before = made();
     rig.advance(secs(3600));
-    assert_eq!((rig.world.requests(), rig.keyring.calls()), before);
+    assert_eq!(made(), before);
 }
 
 #[test]

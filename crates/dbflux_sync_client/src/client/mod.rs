@@ -16,8 +16,8 @@ use crate::error::{ApiError, ServerFault};
 
 pub(crate) use limits::*;
 pub(crate) use token::Token;
-pub(crate) use transport::Call;
 pub use transport::Client;
+pub(crate) use transport::{Call, read};
 pub(crate) use wire::*;
 pub use wire::{ChallengeFor, Challenged, Device, Heads, IdentityAppend, NewAccount, SpaceWraps};
 

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Enrolling, MemoryStore, Reply, Request, TestServer};
+use super::{Enrolling, MemoryStore, Reply, Request, TestServer, events};
 use crate::{Anchor, Client, Replica, Session, SignerKeys};
 
 pub(crate) const RECORDS_KEY: u8 = 0x51;
@@ -55,7 +55,7 @@ pub(crate) struct State {
     /// for them.
     keys: BTreeMap<u8, String>,
     recovery: String,
-    sessions: HashMap<String, LoginSigner>,
+    pub(super) sessions: HashMap<String, LoginSigner>,
     issued: u64,
     /// Challenges given out and not used yet.
     challenges: BTreeSet<[u8; 32]>,
@@ -811,6 +811,7 @@ pub(crate) struct Honest {
     cut: Arc<Mutex<Option<Cut>>>,
     pub(super) instead: Arc<Mutex<Option<Instead>>>,
     pub(super) before: Arc<Mutex<Option<Before>>>,
+    pub(super) events: Arc<Mutex<events::Events>>,
 }
 
 /// The connection lost at one request: after `left` more of them, and either
@@ -854,11 +855,15 @@ impl World {
             cut: Arc::default(),
             instead: Arc::default(),
             before: Arc::default(),
+            events: Arc::default(),
         };
         let double = honest.clone();
         let origin = Arc::new(std::sync::OnceLock::new());
         let bound = Arc::clone(&origin);
         let server = TestServer::start(move |request| {
+            if request.path == events::PATH {
+                return double.answer_events(request);
+            }
             // No lock is held while it runs, so it may make requests of its own.
             let before = double.before.lock().unwrap().clone();
             if let Some(before) = before {
