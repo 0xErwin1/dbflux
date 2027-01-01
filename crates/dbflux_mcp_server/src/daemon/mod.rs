@@ -27,6 +27,7 @@ mod frame;
 mod idle;
 mod limits;
 mod lines;
+mod linked;
 mod refusals;
 mod request_rate;
 mod shutdown;
@@ -36,7 +37,8 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex as StdMutex, Once};
 use std::time::Duration;
 
 use rmcp::ServiceExt;
@@ -51,7 +53,8 @@ use crate::server::DbFluxServer;
 use crate::state::ServerState;
 
 pub use idle::{IdleDeadline, IdleTimeout};
-pub use limits::ConnectionBudget;
+pub use limits::{ConnectionBudget, ConnectionSlot};
+use linked::{LinkedClient, LinkedTeardown};
 
 use accept_policy::{AcceptFailureMonitor, AcceptStep, TransientAccept, accept_step};
 use audit_queue::{AUDIT_DRAIN_BOUND, AuditQueue, CloseOnDrop};
@@ -107,6 +110,114 @@ pub struct DaemonLimits {
     idle_timeout: Duration,
     request_burst: u32,
     request_refill_per_second: u32,
+    max_agent_streams_per_uid: usize,
+}
+
+/// The default cap of agent streams one operator uid may hold at once.
+pub const DEFAULT_MAX_AGENT_STREAMS_PER_UID: usize = 2;
+
+/// A `tracing` subscriber that keeps the MCP transport's own frame, argument
+/// and result events out of the `log` fallback while forwarding every other
+/// crate's `tracing` diagnostics to the installed `log` logger unchanged.
+struct McpQuietTracing;
+
+fn is_mcp_tracing_target(target: &str) -> bool {
+    target == "rmcp" || target.starts_with("rmcp::")
+}
+
+#[derive(Default)]
+struct ForwardedFields {
+    message: Option<String>,
+    fields: Vec<String>,
+}
+
+impl tracing::field::Visit for ForwardedFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = Some(format!("{value:?}"));
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl ForwardedFields {
+    fn text(self) -> String {
+        match self.message {
+            Some(message) if self.fields.is_empty() => message,
+            Some(message) => format!("{message} {}", self.fields.join(" ")),
+            None => self.fields.join(" "),
+        }
+    }
+}
+
+impl tracing::Subscriber for McpQuietTracing {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        !is_mcp_tracing_target(metadata.target())
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let metadata = event.metadata();
+        if is_mcp_tracing_target(metadata.target()) {
+            return;
+        }
+        let level = match *metadata.level() {
+            tracing::Level::ERROR => log::Level::Error,
+            tracing::Level::WARN => log::Level::Warn,
+            tracing::Level::INFO => log::Level::Info,
+            tracing::Level::DEBUG => log::Level::Debug,
+            tracing::Level::TRACE => log::Level::Trace,
+        };
+        let logger = log::logger();
+        let log_metadata = log::Metadata::builder()
+            .level(level)
+            .target(metadata.target())
+            .build();
+        if !logger.enabled(&log_metadata) {
+            return;
+        }
+        let mut fields = ForwardedFields::default();
+        event.record(&mut fields);
+        let text = fields.text();
+        logger.log(
+            &log::Record::builder()
+                .level(level)
+                .target(metadata.target())
+                .args(format_args!("{text}"))
+                .build(),
+        );
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn quiet_mcp_tracing() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Suppress only the MCP transport's own frame events, which quote
+        // arguments and results; other `tracing` events keep reaching `log`.
+        if let Err(error) = tracing::subscriber::set_global_default(McpQuietTracing) {
+            log::debug!("a tracing subscriber was already installed: {error}");
+        }
+    });
 }
 
 impl DaemonLimits {
@@ -118,7 +229,19 @@ impl DaemonLimits {
             idle_timeout,
             request_burst: DEFAULT_REQUEST_BURST,
             request_refill_per_second: DEFAULT_REQUEST_REFILL_PER_SECOND,
+            max_agent_streams_per_uid: DEFAULT_MAX_AGENT_STREAMS_PER_UID,
         }
+    }
+
+    /// Replaces the cap of agent streams one operator uid may hold over the
+    /// operator channel.
+    pub fn with_agent_streams_per_uid(mut self, max_agent_streams_per_uid: usize) -> Self {
+        self.max_agent_streams_per_uid = max_agent_streams_per_uid;
+        self
+    }
+
+    pub fn max_agent_streams_per_uid(&self) -> usize {
+        self.max_agent_streams_per_uid
     }
 
     /// Replaces the request-rate bucket every peer uid gets (see the struct docs).
@@ -142,6 +265,20 @@ impl DaemonLimits {
 
     pub fn idle_timeout(&self) -> Duration {
         self.idle_timeout
+    }
+}
+
+/// The safe kind of a first-frame MCP error, never its payload.
+fn initialize_error_kind(error: &rmcp::service::ServerInitializeError) -> &'static str {
+    use rmcp::service::ServerInitializeError;
+    match error {
+        ServerInitializeError::ExpectedInitializeRequest(_) => "expected initialize request",
+        ServerInitializeError::ConnectionClosed(_) => "connection closed",
+        ServerInitializeError::UnexpectedInitializeResponse(_) => "unexpected initialize response",
+        ServerInitializeError::InitializeFailed(_) => "initialize failed",
+        ServerInitializeError::TransportError { .. } => "transport error",
+        ServerInitializeError::Cancelled => "cancelled",
+        _ => "server initialize error",
     }
 }
 
@@ -233,10 +370,19 @@ pub struct DaemonServer {
     audit_writer: Arc<StdMutex<Option<JoinHandle<()>>>>,
     /// The socket the accept loop serves, for the final refusal flush.
     audit_socket: Arc<StdMutex<Option<PathBuf>>>,
+    /// Client states served over operator links, keyed by a unique link id so
+    /// two links of the same client never share sessions.
+    linked: Arc<StdMutex<HashMap<u64, LinkedClient>>>,
+    /// The next unique operator-link id.
+    next_link_id: Arc<AtomicU64>,
+    /// Teardowns spawned when an operator-link task was stopped or panicked, so
+    /// shutdown waits for them before the process exits.
+    linked_teardowns: Arc<StdMutex<Vec<LinkedTeardown>>>,
 }
 
 impl DaemonServer {
     pub fn new(state: ServerState, limits: DaemonLimits) -> Self {
+        quiet_mcp_tracing();
         let budget = ConnectionBudget::new(limits.max_connections_per_uid());
         let request_rates = Arc::new(RequestRates::new(
             limits.request_burst(),
@@ -256,6 +402,9 @@ impl DaemonServer {
             silent_peers: Arc::new(StdMutex::new(RefusalAudit::production())),
             audit_writer: Arc::new(StdMutex::new(None)),
             audit_socket: Arc::new(StdMutex::new(None)),
+            linked: Arc::new(StdMutex::new(HashMap::new())),
+            next_link_id: Arc::new(AtomicU64::new(1)),
+            linked_teardowns: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
@@ -296,7 +445,7 @@ impl DaemonServer {
             stream,
             client_id,
             Vec::new(),
-            PeerScope { uid, socket_path },
+            PeerScope::agent_socket(uid, socket_path),
         )
         .await
     }
@@ -347,11 +496,16 @@ impl DaemonServer {
         let service = server
             .serve(tokio::io::split(server_side))
             .await
-            .map_err(|error| format!("cannot start the MCP session for '{client_id}': {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "cannot start the MCP session for '{client_id}': {}",
+                    initialize_error_kind(&error)
+                )
+            })?;
         service
             .waiting()
             .await
-            .map_err(|error| format!("the MCP session for '{client_id}' failed: {error}"))?;
+            .map_err(|_| format!("the MCP session for '{client_id}' did not finish cleanly"))?;
         // The session ended cleanly: the writer may still owe the peer a refusal
         // that was queued before the input closed.
         bridge.drain_output().await;
@@ -371,14 +525,21 @@ impl DaemonServer {
     /// awaited, all bounded by `timeout` so one wedged client cannot keep the
     /// daemon alive (C3, C11).
     pub async fn shutdown_clients(&self, timeout: Duration) -> Vec<String> {
-        let errors = shutdown::tear_down_clients(
-            self.client_states(),
-            timeout,
-            shutdown::CLIENT_TEARDOWN_TIMEOUT,
-            |state| Box::pin(DbFluxServer::shutdown_client(state)),
-            |state| Box::pin(DbFluxServer::force_shutdown_client(state)),
-        )
-        .await;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut errors = self.stop_linked_teardowns(deadline).await;
+        let remaining = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(1));
+        errors.extend(
+            shutdown::tear_down_clients(
+                self.client_states(),
+                remaining,
+                shutdown::CLIENT_TEARDOWN_TIMEOUT,
+                |state| Box::pin(DbFluxServer::shutdown_client(state)),
+                |state| Box::pin(DbFluxServer::force_shutdown_client(state)),
+            )
+            .await,
+        );
 
         for error in &errors {
             log::error!("a client was not torn down cleanly: {error}");
@@ -409,14 +570,26 @@ impl DaemonServer {
     /// One state per client that ever connected, in a stable order so a shutdown
     /// reports the same way twice.
     fn client_states(&self) -> Vec<(String, ServerState)> {
-        let clients = match self.clients.lock() {
-            Ok(clients) => clients,
+        let mut states: Vec<(String, ServerState)> = {
+            let clients = match self.clients.lock() {
+                Ok(clients) => clients,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            clients
+                .iter()
+                .map(|(client_id, state)| (client_id.clone(), state.clone()))
+                .collect()
+        };
+        let linked = match self.linked.lock() {
+            Ok(linked) => linked,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let mut states: Vec<(String, ServerState)> = clients
-            .iter()
-            .map(|(client_id, state)| (client_id.clone(), state.clone()))
-            .collect();
+        states.extend(
+            linked
+                .iter()
+                .map(|(id, entry)| (format!("{}#link-{id}", entry.label), entry.state.clone())),
+        );
+        drop(linked);
         states.sort_by(|left, right| left.0.cmp(&right.0));
         states
     }
@@ -569,10 +742,7 @@ impl DaemonServer {
                 stream,
                 client_id,
                 first_bytes,
-                PeerScope {
-                    uid,
-                    socket_path: socket_path.to_path_buf(),
-                },
+                PeerScope::agent_socket(uid, socket_path.to_path_buf()),
             )
             .await
         {
@@ -612,7 +782,7 @@ impl DaemonServer {
             RefusalRecord::Row => String::new(),
             RefusalRecord::RowAndSuppressed(closed) => format!(
                 " ({} more such connections were closed since the last line)",
-                closed.suppressed
+                closed.iter().map(|window| window.suppressed).sum::<usize>()
             ),
         };
         let silent_seconds = FIRST_BYTE_WAIT.as_secs();

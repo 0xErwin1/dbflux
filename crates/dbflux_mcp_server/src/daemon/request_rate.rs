@@ -127,6 +127,27 @@ impl RequestRates {
 pub(crate) struct PeerScope {
     pub(crate) uid: u32,
     pub(crate) socket_path: PathBuf,
+    /// The trusted client when the stream came through an operator's link;
+    /// `None` on the agent socket.
+    pub(crate) operator_link: Option<String>,
+}
+
+impl PeerScope {
+    pub(crate) fn agent_socket(uid: u32, socket_path: PathBuf) -> Self {
+        Self {
+            uid,
+            socket_path,
+            operator_link: None,
+        }
+    }
+
+    pub(crate) fn operator_link(uid: u32, client_id: &str) -> Self {
+        Self {
+            uid,
+            socket_path: PathBuf::new(),
+            operator_link: Some(client_id.to_string()),
+        }
+    }
 }
 
 /// The JSON-RPC error line for a refused request, or `None` for a frame nobody

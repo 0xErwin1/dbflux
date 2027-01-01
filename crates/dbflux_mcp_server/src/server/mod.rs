@@ -430,7 +430,12 @@ fn supervise_detached_hook_process(
 fn terminate_detached_processes(state: &ServerState, connection_id: &str) -> Vec<String> {
     let mut failed_processes = Vec::new();
     let mut errors = Vec::new();
-    for shared in state.detached_processes.take(connection_id) {
+    let mut attempted = std::collections::HashSet::new();
+    while let Some(shared) = state
+        .detached_processes
+        .take_next_exact(connection_id, &attempted)
+    {
+        attempted.insert(Arc::as_ptr(&shared) as usize);
         if let Err(error) = terminate_shared_detached_process(&shared) {
             errors.push(format!("Failed to terminate detached MCP hook: {error}"));
             failed_processes.push(shared);
@@ -536,11 +541,7 @@ fn run_session_factory_shutdown(connection: Arc<CachedConnection>) -> Vec<String
 /// block again. Never takes the per-profile setup lock, which a concurrent
 /// connect may hold. The session shutdown runs on a detached OS thread and is
 /// not awaited, so this stays within the overall shutdown bound.
-async fn cleanup_connection_without_hooks(
-    state: &ServerState,
-    connection_id: &str,
-    termination_outcomes: &mut TerminationOutcomes,
-) {
+async fn cleanup_connection_without_hooks(state: &ServerState, connection_id: &str) {
     let retired_connections = {
         let mut cache = state.connection_cache.write().await;
         cache.drain_connection_variants_with_keys(connection_id)
@@ -554,12 +555,6 @@ async fn cleanup_connection_without_hooks(
         .pending_session_shutdowns()
         .take_variants(connection_id);
     drop(dispatch_session_shutdown(recovered));
-    terminate_detached_process_variants_with_outcomes(
-        state,
-        connection_id,
-        termination_outcomes,
-        terminate_shared_detached_process,
-    );
 }
 
 /// What a bounded teardown found, split by what each line means.
@@ -634,56 +629,55 @@ impl TeardownFindings {
 /// messages stay separate.
 #[derive(Default)]
 struct TerminationOutcomes {
-    failures_by_handle: Vec<(usize, String)>,
+    /// Latest outcome for every handle seen, including `None` for a success so
+    /// a later successful retry can clear an earlier failure after merging.
+    by_handle: Vec<(usize, Option<String>)>,
+    unkeyed: Vec<String>,
 }
 
 impl TerminationOutcomes {
-    /// Records the latest outcome for a handle: a failure replaces the
-    /// handle's previous entry, and a success (a later attempt that worked)
-    /// removes it, so only final failures surface and a transient first
-    /// failure is omitted.
+    /// Records the latest outcome for a handle: a later outcome replaces the
+    /// previous one, and a success clears a failure so only final failures
+    /// surface and a transient first failure is omitted.
     fn record(&mut self, shared: &Arc<SharedDetachedProcess>, error: Option<String>) {
-        let handle = Arc::as_ptr(shared) as usize;
-        let existing = self
-            .failures_by_handle
-            .iter()
-            .position(|(failed_handle, _)| *failed_handle == handle);
-        match (existing, error) {
-            (Some(position), Some(error)) => {
-                if let Some((_, latest_failure)) = self.failures_by_handle.get_mut(position) {
-                    *latest_failure = error;
-                }
-            }
-            (Some(position), None) => {
-                self.failures_by_handle.remove(position);
-            }
-            (None, Some(error)) => self.failures_by_handle.push((handle, error)),
-            (None, None) => {}
+        self.record_by_handle(Arc::as_ptr(shared) as usize, error);
+    }
+
+    fn record_by_handle(&mut self, handle: usize, error: Option<String>) {
+        if let Some((_, latest)) = self.by_handle.iter_mut().find(|(seen, _)| *seen == handle) {
+            *latest = error;
+        } else {
+            self.by_handle.push((handle, error));
         }
     }
 
+    fn record_unkeyed(&mut self, error: String) {
+        self.unkeyed.push(error);
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (handle, error) in other.by_handle {
+            self.record_by_handle(handle, error);
+        }
+        self.unkeyed.extend(other.unkeyed);
+    }
+
     fn into_final_errors(self) -> Vec<String> {
-        self.failures_by_handle
+        let mut errors: Vec<String> = self
+            .by_handle
             .into_iter()
-            .map(|(_, error)| error)
-            .collect()
+            .filter_map(|(_, error)| error)
+            .collect();
+        errors.extend(self.unkeyed);
+        errors
     }
 }
 
-fn terminate_detached_process_variants(state: &ServerState, profile_id: &str) -> Vec<String> {
-    let mut outcomes = TerminationOutcomes::default();
-    terminate_detached_process_variants_with_outcomes(
-        state,
-        profile_id,
-        &mut outcomes,
-        terminate_shared_detached_process,
-    );
-    outcomes.into_final_errors()
-}
-
-/// One termination pass over a profile's detached process variants. Every
-/// attempt records its outcome per handle in `outcomes`; failed handles are
-/// re-registered so a later attempt can retry them.
+/// One termination pass over a profile's detached process variants. Each
+/// handle leaves the registry only while its own termination is attempted, so
+/// unprocessed hooks stay reachable by a concurrent forced cleanup and a
+/// failed handle is put back for retry. Every attempt records its outcome per
+/// handle in `outcomes`.
 fn terminate_detached_process_variants_with_outcomes<F>(
     state: &ServerState,
     profile_id: &str,
@@ -692,25 +686,101 @@ fn terminate_detached_process_variants_with_outcomes<F>(
 ) where
     F: Fn(&Arc<SharedDetachedProcess>) -> Result<(), String>,
 {
-    for (connection_id, processes) in state.detached_processes.take_variants(profile_id) {
-        let mut failed_processes = Vec::new();
-        for shared in processes {
-            match terminate(&shared) {
-                Ok(()) => outcomes.record(&shared, None),
-                Err(error) => {
-                    outcomes.record(
-                        &shared,
-                        Some(format!(
-                            "Failed to terminate detached MCP hook for '{connection_id}': {error}"
-                        )),
-                    );
-                    failed_processes.push(shared);
-                }
+    let mut attempted = std::collections::HashSet::new();
+    while let Some((connection_id, shared)) = state
+        .detached_processes
+        .take_next_variant(profile_id, &attempted)
+    {
+        attempted.insert(Arc::as_ptr(&shared) as usize);
+        match terminate(&shared) {
+            Ok(()) => outcomes.record(&shared, None),
+            Err(error) => {
+                outcomes.record(
+                    &shared,
+                    Some(format!(
+                        "Failed to terminate detached MCP hook for '{connection_id}': {error}"
+                    )),
+                );
+                state
+                    .detached_processes
+                    .register(&connection_id, vec![shared]);
             }
         }
-        state
-            .detached_processes
-            .register(&connection_id, failed_processes);
+    }
+}
+
+/// Terminates a profile's detached hooks off the async worker: a hook stuck in
+/// unkillable I/O can block the termination call, and the caller's deadline
+/// must still be able to stop waiting for this task.
+async fn terminate_detached_process_variants_blocking(
+    state: &ServerState,
+    profile_id: &str,
+    outcomes: &mut TerminationOutcomes,
+) {
+    let state = state.clone();
+    let target = profile_id.to_string();
+    let label = profile_id.to_string();
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut local = TerminationOutcomes::default();
+        terminate_detached_process_variants_with_outcomes(
+            &state,
+            &target,
+            &mut local,
+            terminate_shared_detached_process,
+        );
+        // A cancelled deadline drops the receiver; report late failures
+        // instead of losing the hook's error with the closed link.
+        if let Err(local) = result_sender.send(local) {
+            for error in local.into_final_errors() {
+                log::error!(
+                    "detached hook termination failed after its teardown deadline: {error}"
+                );
+            }
+        }
+    });
+    match worker.await {
+        Ok(()) => match result_receiver.await {
+            Ok(local) => outcomes.merge(local),
+            Err(_) => outcomes.record_unkeyed(format!(
+                "terminating detached hooks for '{label}' sent no outcome"
+            )),
+        },
+        Err(error) => outcomes.record_unkeyed(format!(
+            "terminating detached hooks for '{label}' did not finish cleanly: {error}"
+        )),
+    }
+}
+
+async fn terminate_detached_processes_blocking(
+    state: &ServerState,
+    connection_id: &str,
+) -> Vec<String> {
+    let state = state.clone();
+    let target = connection_id.to_string();
+    let label = connection_id.to_string();
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let errors = terminate_detached_processes(&state, &target);
+        // As with the variant pass, a cancelled deadline drops the receiver;
+        // report late failures rather than dropping them with the link.
+        if let Err(errors) = result_sender.send(errors) {
+            for error in errors {
+                log::error!(
+                    "detached hook termination failed after its teardown deadline: {error}"
+                );
+            }
+        }
+    });
+    match worker.await {
+        Ok(()) => result_receiver.await.unwrap_or_else(|_| {
+            vec![format!(
+                "terminating detached hooks for '{label}' sent no outcome"
+            )]
+        }),
+        Err(error) => vec![format!(
+            "terminating detached hooks for '{label}' did not finish cleanly: {error}"
+        )],
     }
 }
 
@@ -1207,7 +1277,9 @@ async fn record_hook_execution_failure(
     )
     .with_error("hook_execution_failed", "Connection hook failed");
 
-    if let Err(error) = audit_service.record(event) {
+    if let Err(error) =
+        audit_service.record(dbflux_mcp::server::request_context::with_operator_link_details(event))
+    {
         log::warn!("Unable to record MCP connection hook audit event: {error}");
     }
 }
@@ -1283,7 +1355,9 @@ async fn record_hook_executions(
             event.with_error("hook_execution_failed", "Connection hook failed")
         };
 
-        if let Err(error) = audit_service.record(event) {
+        if let Err(error) = audit_service
+            .record(dbflux_mcp::server::request_context::with_operator_link_details(event))
+        {
             log::warn!("Unable to record MCP connection hook audit event: {error}");
         }
     }
@@ -2264,7 +2338,9 @@ impl DbFluxServer {
             .detached_processes
             .pending_session_shutdowns()
             .register(&retired_connections);
-        let mut errors = terminate_detached_process_variants(&state, connection_id);
+        let mut outcomes = TerminationOutcomes::default();
+        terminate_detached_process_variants_blocking(&state, connection_id, &mut outcomes).await;
+        let mut errors = outcomes.into_final_errors();
         if retired_connections.is_empty() {
             return if errors.is_empty() {
                 Ok(())
@@ -2333,9 +2409,12 @@ impl DbFluxServer {
                     Err(error) => errors.push(error),
                 }
             }
-            errors.extend(terminate_detached_processes(&state, connection_key));
+            errors.extend(terminate_detached_processes_blocking(&state, connection_key).await);
         }
-        errors.extend(terminate_detached_process_variants(&state, connection_id));
+        let mut last_outcomes = TerminationOutcomes::default();
+        terminate_detached_process_variants_blocking(&state, connection_id, &mut last_outcomes)
+            .await;
+        errors.extend(last_outcomes.into_final_errors());
 
         if errors.is_empty() {
             Ok(())
@@ -2427,6 +2506,7 @@ impl DbFluxServer {
 
         let mut findings = TeardownFindings::default();
         let mut termination_outcomes = TerminationOutcomes::default();
+        let mut deferred_termination = Vec::new();
         for connection_id in connection_ids {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -2435,14 +2515,8 @@ impl DbFluxServer {
                     timeout.as_millis()
                 ));
                 state.detached_processes.cancel_running_hooks();
-                terminate_detached_process_variants_with_outcomes(
-                    &state,
-                    &connection_id,
-                    &mut termination_outcomes,
-                    terminate_shared_detached_process,
-                );
-                cleanup_connection_without_hooks(&state, &connection_id, &mut termination_outcomes)
-                    .await;
+                cleanup_connection_without_hooks(&state, &connection_id).await;
+                deferred_termination.push(connection_id);
                 continue;
             }
 
@@ -2460,18 +2534,8 @@ impl DbFluxServer {
                         timeout.as_millis()
                     ));
                     state.detached_processes.cancel_running_hooks();
-                    terminate_detached_process_variants_with_outcomes(
-                        &state,
-                        &connection_id,
-                        &mut termination_outcomes,
-                        terminate_shared_detached_process,
-                    );
-                    cleanup_connection_without_hooks(
-                        &state,
-                        &connection_id,
-                        &mut termination_outcomes,
-                    )
-                    .await;
+                    cleanup_connection_without_hooks(&state, &connection_id).await;
+                    deferred_termination.push(connection_id);
                 }
             }
         }
@@ -2482,14 +2546,22 @@ impl DbFluxServer {
             .take_all();
         drop(dispatch_session_shutdown(leftover_entries));
 
-        let remaining_process_ids = state.detached_processes.connection_ids();
-        for connection_id in remaining_process_ids {
-            terminate_detached_process_variants_with_outcomes(
+        for connection_id in deferred_termination {
+            terminate_detached_process_variants_blocking(
                 &state,
                 &connection_id,
                 &mut termination_outcomes,
-                terminate_shared_detached_process,
-            );
+            )
+            .await;
+        }
+        let remaining_process_ids = state.detached_processes.connection_ids();
+        for connection_id in remaining_process_ids {
+            terminate_detached_process_variants_blocking(
+                &state,
+                &connection_id,
+                &mut termination_outcomes,
+            )
+            .await;
         }
         findings.extend_failures(termination_outcomes.into_final_errors());
 
@@ -2603,6 +2675,26 @@ impl DbFluxServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DbFluxServer {
+    /// Lists the tools this connection offers; an agent stream on an
+    /// operator's link hides the approval tools, which it can never call.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.tool_router.list_all();
+        if self.state.is_operator_link() {
+            tools.retain(|tool| {
+                !matches!(tool.name.as_ref(), "approve_execution" | "reject_execution")
+            });
+        }
+        Ok(ListToolsResult {
+            tools,
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
     /// Dispatches a tool call with its arguments in scope, so governance can
     /// queue a call that needs approval and match it to an approval later.
     async fn call_tool(
@@ -3938,8 +4030,7 @@ mod tests {
             .register(&retired);
 
         // The deadline path for A, which has no session of its own.
-        let mut outcomes = TerminationOutcomes::default();
-        cleanup_connection_without_hooks(&agent_a, &profile_id, &mut outcomes).await;
+        cleanup_connection_without_hooks(&agent_a, &profile_id).await;
 
         let still_pending = agent_b
             .detached_processes

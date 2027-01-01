@@ -68,18 +68,37 @@ impl DetachedProcessRegistry {
             .extend(processes);
     }
 
-    pub(crate) fn take(&self, connection_id: &str) -> Vec<Arc<SharedDetachedProcess>> {
+    /// Takes one handle of an exact connection id out for an attempt, leaving
+    /// the rest registered and skipping handles already attempted in this pass.
+    pub(crate) fn take_next_exact(
+        &self,
+        connection_id: &str,
+        attempted: &std::collections::HashSet<usize>,
+    ) -> Option<Arc<SharedDetachedProcess>> {
         let mut registered = match self.processes.lock() {
             Ok(registered) => registered,
             Err(poisoned) => poisoned.into_inner(),
         };
-        registered.remove(connection_id).unwrap_or_default()
+        let processes = registered.get_mut(connection_id)?;
+        let index = processes
+            .iter()
+            .position(|shared| !attempted.contains(&(Arc::as_ptr(shared) as usize)))?;
+        let shared = processes.remove(index);
+        if processes.is_empty() {
+            registered.remove(connection_id);
+        }
+        Some(shared)
     }
 
-    pub(crate) fn take_variants(
+    /// Takes one handle of a profile out for an attempt, leaving the rest of
+    /// its batch registered so a concurrent forced cleanup still reaches them.
+    /// Handles already attempted in this pass are skipped so a failed handle
+    /// that was put back is retryable by the next pass without looping here.
+    pub(crate) fn take_next_variant(
         &self,
         profile_id: &str,
-    ) -> Vec<(String, Vec<Arc<SharedDetachedProcess>>)> {
+        attempted: &std::collections::HashSet<usize>,
+    ) -> Option<(String, Arc<SharedDetachedProcess>)> {
         let mut registered = match self.processes.lock() {
             Ok(registered) => registered,
             Err(poisoned) => poisoned.into_inner(),
@@ -91,9 +110,25 @@ impl DetachedProcessRegistry {
             .cloned()
             .collect();
         keys.sort_unstable();
-        keys.into_iter()
-            .filter_map(|key| registered.remove(&key).map(|processes| (key, processes)))
-            .collect()
+        for key in keys {
+            let Some(processes) = registered.get_mut(&key) else {
+                continue;
+            };
+            let index = processes
+                .iter()
+                .position(|shared| !attempted.contains(&(Arc::as_ptr(shared) as usize)));
+            if let Some(index) = index {
+                let shared = processes.remove(index);
+                if processes.is_empty() {
+                    registered.remove(&key);
+                }
+                return Some((key, shared));
+            }
+            if processes.is_empty() {
+                registered.remove(&key);
+            }
+        }
+        None
     }
 
     pub(crate) fn connection_ids(&self) -> Vec<String> {
@@ -344,6 +379,21 @@ impl ServerState {
         state.detached_processes = Arc::new(DetachedProcessRegistry::new());
         state.client_id = client_id;
         state
+    }
+
+    /// The per-link view of a shared state for an agent reached through an
+    /// operator's link: the actor id names the operator's uid and the client,
+    /// and policy lookups use the client part.
+    pub fn for_operator_link(&self, operator_uid: u32, client_id: &str) -> Self {
+        self.for_client(dbflux_mcp::server::request_context::operator_link_actor(
+            operator_uid,
+            client_id,
+        ))
+    }
+
+    /// Whether this state serves an agent reached through an operator's link.
+    pub fn is_operator_link(&self) -> bool {
+        dbflux_mcp::server::request_context::is_operator_link(&self.client_id)
     }
 
     /// Reads the AWS config again, so a profile written after startup is

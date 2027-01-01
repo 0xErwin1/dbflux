@@ -152,6 +152,66 @@ async fn daemon_over(database: FakeDatabase, sso_login_lifetime: Option<Duration
     harness
 }
 
+async fn daemon_with_agent_engine() -> Harness {
+    let harness = Harness::start_with(
+        FakeDatabase::new(),
+        ProfileSetup {
+            aws: true,
+            agent_engine: true,
+            ..ProfileSetup::default()
+        },
+    )
+    .await;
+    harness
+        .server
+        .state
+        .auth_profile_manager
+        .write()
+        .await
+        .items = dbflux_aws::AwsSsoAuthProvider::new().reflect_profiles();
+    {
+        let mut runtime = harness.server.state.runtime.write().await;
+        runtime
+            .upsert_trusted_client_mut(dbflux_mcp::TrustedClientDto {
+                id: "claude".to_string(),
+                name: "Claude on the link".to_string(),
+                issuer: None,
+                active: true,
+            })
+            .expect("the trusted client");
+    }
+    harness
+}
+
+#[tokio::test]
+async fn a_switch_is_refused_while_an_sso_login_waits_and_allowed_after_it_ends() {
+    let Some(_home) =
+        isolated("a_switch_is_refused_while_an_sso_login_waits_and_allowed_after_it_ends")
+    else {
+        return;
+    };
+    let harness = daemon_with_agent_engine().await;
+    let mut peer = harness.full_peer().await;
+    let login_id = start(&mut peer).await;
+
+    let refused = peer
+        .call(json!({"op": "agent_session", "client": "claude"}))
+        .await;
+    assert_eq!(refused["type"], "error", "{refused}");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+
+    let reply = peer.call(cancel_op("team")).await;
+    assert_eq!(reply["type"], "sso_login_cancelled", "{reply}");
+    assert_eq!(
+        finished(&mut peer, &login_id).await,
+        json!({"result": "cancelled"})
+    );
+    let switched = peer
+        .call(json!({"op": "agent_session", "client": "claude"}))
+        .await;
+    assert_eq!(switched["type"], "agent_session_started", "{switched}");
+}
+
 fn start_op(auth_profile: &str) -> Value {
     json!({"op": "start_sso_login", "auth_profile": auth_profile})
 }

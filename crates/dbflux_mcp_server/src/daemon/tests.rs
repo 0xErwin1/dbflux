@@ -123,7 +123,8 @@ fn the_refusal_audit_records_at_most_its_rows_per_window_and_aggregates_the_rest
         RefusalRecord::RowAndSuppressed(closed) => closed,
         other => panic!("the window must report what it suppressed, got {other:?}"),
     };
-    assert_eq!(closed.suppressed, 4);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].suppressed, 4);
     assert_eq!(
         audit.decide(7, REASON, opened + window + Duration::from_secs(2)),
         RefusalRecord::Row
@@ -142,6 +143,171 @@ fn each_uid_has_its_own_refusal_window() {
         audit.decide(8, REASON, opened),
         RefusalRecord::Row,
         "one agent's reconnect loop must not silence another agent's refusal"
+    );
+}
+
+#[test]
+fn suppressed_refusals_keep_each_link_client_distinguishable() {
+    let mut audit = RefusalAudit::new(1, Duration::from_secs(60));
+    let opened = Instant::now();
+    let reason = super::request_rate::RATE_LIMITED;
+
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("claude"), opened),
+        RefusalRecord::Row
+    );
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("claude"), opened),
+        RefusalRecord::Suppressed
+    );
+    assert_eq!(
+        audit.decide_scoped(7, reason, Some("other"), opened),
+        RefusalRecord::Suppressed,
+        "the row allowance stays shared per uid and reason"
+    );
+
+    let closed =
+        match audit.decide_scoped(7, reason, Some("claude"), opened + Duration::from_secs(61)) {
+            RefusalRecord::RowAndSuppressed(closed) => closed,
+            other => panic!("the window must report its clients, got {other:?}"),
+        };
+    assert_eq!(closed.len(), 2, "one aggregate per link client: {closed:?}");
+    assert!(closed.iter().any(|window| {
+        window.operator_link.as_deref() == Some("claude") && window.suppressed == 1
+    }));
+    assert!(closed.iter().any(|window| {
+        window.operator_link.as_deref() == Some("other") && window.suppressed == 1
+    }));
+}
+
+#[tokio::test]
+async fn a_suppressed_link_rate_refusal_keeps_its_operator_link_identity() {
+    let audit_path = dbflux_audit::temp_sqlite_path("daemon_link_suppressed.sqlite");
+    let audit_service =
+        dbflux_audit::AuditService::new_sqlite(&audit_path).expect("test audit service");
+    let daemon = DaemonServer::new(
+        daemon_state_with_audit(audit_service),
+        DaemonLimits::new(2, Duration::from_secs(30)),
+    );
+    let now = SystemTime::now();
+    let closed = RefusalWindowClosed {
+        suppressed: 3,
+        opened_at: now,
+        closed_at: now,
+        operator_link: Some("claude".to_string()),
+    };
+
+    daemon
+        .record_suppressed(
+            4242,
+            std::path::Path::new(""),
+            &closed,
+            super::request_rate::RATE_LIMITED,
+        )
+        .await;
+
+    let rows = daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(
+        row.actor_id,
+        dbflux_mcp::server::request_context::operator_link_actor(4242, "claude")
+    );
+    assert_eq!(row.object_id.as_deref(), Some("claude"), "{row:?}");
+    assert!(
+        row.summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("Suppressed 3")),
+        "{row:?}"
+    );
+    let details = row.details_json.as_deref().expect("details");
+    assert!(details.contains("\"client\":\"claude\""), "{details}");
+    assert!(details.contains("\"via\":\"operator_link\""), "{details}");
+}
+
+#[tokio::test]
+async fn an_agent_socket_aggregate_closed_by_a_link_refusal_keeps_the_socket_path() {
+    let daemon = daemon_with_burst(1, "daemon_mixed_rate_window.sqlite");
+    let socket = "/run/dbflux/agent.sock";
+    *daemon.audit_socket.lock().expect("the audit socket lock") =
+        Some(std::path::PathBuf::from(socket));
+    *daemon.refusals.lock().expect("the refusals lock") =
+        RefusalAudit::new(1, Duration::from_millis(200));
+    let opened = std::time::Instant::now();
+    {
+        let mut refusals = daemon.refusals.lock().expect("the refusals lock");
+        assert_eq!(
+            refusals.decide(9, super::request_rate::RATE_LIMITED, opened),
+            RefusalRecord::Row
+        );
+        assert_eq!(
+            refusals.decide(9, super::request_rate::RATE_LIMITED, opened),
+            RefusalRecord::Suppressed
+        );
+    }
+    let link_scope = super::request_rate::PeerScope::operator_link(9, "claude");
+    let decision = {
+        let mut refusals = daemon.refusals.lock().expect("the refusals lock");
+        refusals.decide_scoped(
+            9,
+            super::request_rate::RATE_LIMITED,
+            Some("claude"),
+            opened + Duration::from_secs(1),
+        )
+    };
+    let closed = match decision {
+        RefusalRecord::RowAndSuppressed(closed) => closed,
+        other => panic!("the link refusal closes the window: {other:?}"),
+    };
+    assert!(
+        closed
+            .iter()
+            .any(|window| { window.operator_link.is_none() && window.suppressed == 1 })
+    );
+    for window in &closed {
+        daemon
+            .record_suppressed(
+                9,
+                std::path::Path::new(""),
+                window,
+                super::request_rate::RATE_LIMITED,
+            )
+            .await;
+    }
+    daemon
+        .record_rate_row(&link_scope, std::path::Path::new(""))
+        .await;
+
+    let rows = daemon
+        .state
+        .runtime
+        .read()
+        .await
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("read the audit log");
+    let aggregate = rows
+        .iter()
+        .find(|row| {
+            row.actor_id == "agent-uid-9"
+                && row
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("Suppressed 1"))
+        })
+        .unwrap_or_else(|| panic!("the agent-socket aggregate was recorded: {rows:?}"));
+    assert_eq!(aggregate.object_type.as_deref(), Some("agent_socket"));
+    assert_eq!(
+        aggregate.object_id.as_deref(),
+        Some(socket),
+        "{aggregate:?}"
     );
 }
 
@@ -285,8 +451,9 @@ fn a_flushed_refusal_window_does_not_count_its_refusals_twice() {
         RefusalRecord::RowAndSuppressed(closed) => closed,
         other => panic!("the next window reports what it suppressed, got {other:?}"),
     };
+    assert_eq!(closed.len(), 1);
     assert_eq!(
-        closed.suppressed, 2,
+        closed[0].suppressed, 2,
         "the window counts only the refusals after the flush"
     );
 }
@@ -298,6 +465,7 @@ fn the_aggregated_row_names_the_window_it_covers() {
         suppressed: 9,
         opened_at: opened,
         closed_at: opened + Duration::from_secs(60),
+        operator_link: None,
     };
 
     let summary =
@@ -388,7 +556,7 @@ fn other_uid() -> u32 {
 
 /// The state a daemon test serves from: one audit service of the test's choosing
 /// and nothing else configured.
-fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerState {
+pub(super) fn daemon_state_with_audit(audit_service: dbflux_audit::AuditService) -> ServerState {
     ServerState {
         client_id: "daemon-test".to_string(),
         runtime: Arc::new(RwLock::new(McpRuntime::new(
@@ -854,6 +1022,14 @@ async fn the_request_bucket_does_not_overflow_on_extreme_values() {
 }
 
 #[test]
+fn the_mcp_tracing_filter_silences_only_the_mcp_transport() {
+    assert!(super::is_mcp_tracing_target("rmcp"));
+    assert!(super::is_mcp_tracing_target("rmcp::service"));
+    assert!(!super::is_mcp_tracing_target("rmcp_macros"));
+    assert!(!super::is_mcp_tracing_target("dbflux_mcp_server::daemon"));
+}
+
+#[test]
 fn the_production_request_rate_is_documented_and_bounded() {
     assert_eq!(DEFAULT_REQUEST_BURST, 100);
     assert_eq!(DEFAULT_REQUEST_REFILL_PER_SECOND, 50);
@@ -1267,10 +1443,7 @@ fn daemon_with_burst(burst: u32, file: &str) -> DaemonServer {
 #[tokio::test]
 async fn a_partial_frame_cut_off_by_a_read_error_is_not_charged() {
     let daemon = daemon_with_burst(1, "daemon_partial_frame.sqlite");
-    let scope = super::request_rate::PeerScope {
-        uid: 4242,
-        socket_path: "/run/dbflux/agent.sock".into(),
-    };
+    let scope = super::request_rate::PeerScope::agent_socket(4242, "/run/dbflux/agent.sock".into());
     let (refusals, mut refused) = super::request_rate::refusal_channel();
     let peer = ReadsThenFails {
         prefix: Some(br#"{"jsonrpc":"2.0","id":1,"meth"#.to_vec()),
@@ -1567,10 +1740,7 @@ async fn queued_refusals_are_bounded_by_bytes_and_oversized_ones_are_not_queued(
 #[tokio::test]
 async fn a_refused_request_with_an_id_larger_than_the_budget_closes_the_connection() {
     let daemon = daemon_with_burst(0, "daemon_oversized_refusal.sqlite");
-    let scope = super::request_rate::PeerScope {
-        uid: 4343,
-        socket_path: "/run/dbflux/agent.sock".into(),
-    };
+    let scope = super::request_rate::PeerScope::agent_socket(4343, "/run/dbflux/agent.sock".into());
     let (refusals, mut refused) = super::request_rate::refusal_channel_with(256);
     let frame = format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":\"{}\",\"method\":\"ping\"}}\n",
