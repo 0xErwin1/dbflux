@@ -20,6 +20,7 @@ All notable changes to DBFlux will be documented in this file.
 - The headless server can unlock its secret store at start from a passphrase file you provide: declare `auto_unlock = "credential-file"`, and `store init --from-credential` creates the store from the same file. See `docs/HEADLESS_SERVER.md`
 - **NixOS module for the headless server** — `services.dbflux-server`, exported by the flake as `nixosModules.default`, creates the users, sockets, `daemon.toml` and SSH forced commands, and can unlock the store from a passphrase file. See `docs/HEADLESS_SERVER.md`
 * **Contact by email** — Security reports can go to `security@dbflux.dev` without a GitHub account, privacy questions to `privacy@dbflux.dev`, and anything else to `hello@dbflux.dev`, linked from the website footer
+* **Supabase connections** — Supabase is now its own connection type, over the direct connection or the Supavisor session pooler. It verifies the server by default (`verify-full`), which needs the root certificate from the project's Database Settings. The transaction pooler (port 6543) is not supported and is refused with the alternatives. See `docs/DRIVERS.md`
 
 ### Changed
 
