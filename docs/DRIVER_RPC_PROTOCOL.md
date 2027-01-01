@@ -50,7 +50,7 @@ Messages are framed as:
 - 4-byte little-endian length (`u32`)
 - postcard payload
 
-Maximum message size: `16 MiB`.
+Maximum message size: `16 MiB`. From driver RPC v1.14 a larger driver response is sent in fragments (see **Larger responses** below).
 
 Socket cleanup is automatic on process exit/drop (provided by `interprocess`).
 
@@ -86,7 +86,7 @@ Notes:
 
 DBFlux connects and sends `Hello` first.
 
-The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below). v1.12 is additive: it appends variants to those two enums for object content (see **Object content** below). v1.13 is additive: it appends one request variant and one response variant for secret stores (see **Secret stores** below).
+The active driver RPC API family is `driver_rpc`. In the current dedicated driver RPC transport, that family is implicit in the protocol itself rather than transmitted on the wire during `Hello`. Compatibility is enforced by the driver RPC endpoint plus the selected protocol major version; minor versions are negotiated deterministically within that major line. Minor versions up to v1.7 are additive; v1.8 is a wire-format fix that changes how some existing payloads are encoded, and every shape that decoded before is byte-identical (see **Wire-format fix** below). v1.9 is additive again. v1.10 is additive too: it appends two request variants and leaves every v1.9 payload byte-identical (see **Cell SQL expressions** below). v1.11 is additive: it appends one request variant and one response variant for object storage (see **Object storage** below). v1.12 is additive: it appends variants to those two enums for object content (see **Object content** below). v1.13 is additive: it appends one request variant and one response variant for secret stores (see **Secret stores** below). v1.14 is additive: it appends one response variant for responses larger than a frame (see **Larger responses** below).
 
 Client request:
 
@@ -333,6 +333,16 @@ Dispatched store operations report failures as `Failed { failure, refused }`: `f
 
 A host refuses these requests on a session that negotiated an older minor with `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). On such a session `IpcConnection` clears `SECRET_STORE` and `REGION_SWITCH` and sends nothing. `IpcConnection` sends `Stores` once when the session opens if the session negotiated driver RPC protocol 1.13 or newer and the driver declares `SECRET_STORE`; otherwise it sends none.
 
+### Larger responses (v1.14+)
+
+A driver response that encodes to more than 16 MiB, usually a large result set, is sent as several `DriverResponseBody::ResponseFragment { data }` frames instead of one. It is the last variant of `DriverResponseBody`.
+
+- **Sending.** Encode the complete response envelope once, cut the bytes into fragments, and send them in order with the same `request_id`. `done` is `false` on every fragment except the last. `dbflux_ipc::send_driver_response` does this with fragments of 8 MiB and sends a response that fits one frame unchanged.
+- **Receiving.** Join the `data` of the fragments and decode the original envelope from it. `dbflux_ipc::ResponseAssembly` does this.
+- **Bounds.** A fragmented response adds up to at most 1 GiB. Requests are never fragmented. The connection to a linked machine does not fragment either: it answers `response_too_large` (see [Headless server](HEADLESS_SERVER.md)).
+
+`send_driver_response` answers a response that cannot be sent, because the session negotiated an older minor or the response passes 1 GiB, with a `Transport` error that gives its size and the limit. The connection and its sessions stay open.
+
 ## Auth-provider RPC contract
 
 The active auth-provider RPC API family is `auth_provider_rpc` at `1.3`.
@@ -441,6 +451,7 @@ The service should parse `profile_json`, expect `DbConfig::External`, and valida
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | sidebar root sections |
 | `ObjectStore` → `ObjectStore` (v1.11+) | object storage |
 | `SecretStore` → `SecretStore` (v1.13+) | secret stores |
+| any → `ResponseFragment` (v1.14+) | a response larger than one frame |
 
 The protocol also supports browse, CRUD, key-value, and code generation operations. See `crates/dbflux_ipc/src/driver_protocol.rs` for the full enum set.
 

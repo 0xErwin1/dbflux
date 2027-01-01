@@ -1,7 +1,7 @@
 use crate::audit::AuditEventEmitDto;
 use crate::envelope::{
     DRIVER_RPC_V1_6, DRIVER_RPC_V1_7, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_V1_11,
-    DRIVER_RPC_V1_12, DRIVER_RPC_V1_13, ProtocolVersion,
+    DRIVER_RPC_V1_12, DRIVER_RPC_V1_13, DRIVER_RPC_V1_14, ProtocolVersion,
 };
 use crate::object_store::{ObjectStoreRequest, ObjectStoreResponse};
 use crate::secret_store::{SecretStoreRequest, SecretStoreResponse};
@@ -1001,6 +1001,14 @@ pub fn protocol_carries_secret_store(version: ProtocolVersion) -> bool {
         || (version.major == DRIVER_RPC_V1_13.major && version.minor >= DRIVER_RPC_V1_13.minor)
 }
 
+/// Whether a response larger than one frame is sent as `ResponseFragment`
+/// frames on a session that negotiated `version`. Introduced in v1.14; an older
+/// peer cannot decode them, so it is answered with an error.
+pub fn protocol_carries_response_fragments(version: ProtocolVersion) -> bool {
+    version.major > DRIVER_RPC_V1_14.major
+        || (version.major == DRIVER_RPC_V1_14.major && version.minor >= DRIVER_RPC_V1_14.minor)
+}
+
 /// Request envelope for driver RPC operations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverRequestEnvelope {
@@ -1189,6 +1197,11 @@ pub enum DriverResponseBody {
     ObjectStore(ObjectStoreResponse),
     // v1.13
     SecretStore(SecretStoreResponse),
+    // v1.14: a piece of an encoded response that does not fit one frame. See
+    // `driver_response`.
+    ResponseFragment {
+        data: Vec<u8>,
+    },
 }
 
 /// Response envelope for driver RPC operations.

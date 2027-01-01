@@ -238,7 +238,7 @@ fn run_server(
                         request.session_id,
                         body.as_ref().clone(),
                     );
-                    framing::send_msg(&mut stream, &response)?;
+                    dbflux_ipc::send_driver_response(&mut stream, &response)?;
                 }
             }
         }

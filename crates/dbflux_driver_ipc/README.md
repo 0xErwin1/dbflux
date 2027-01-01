@@ -29,7 +29,8 @@ The remote driver advertises what it supports, and the bridge adapts:
 
 - `SchemaIntrospection` — the sidebar builds a schema tree from the driver
 - `MultiDatabase` — the connection exposes more than one database
-- `ChunkedResults` — large result sets stream in chunks rather than one response
+- `ChunkedResults` — reserved; a response over 16 MiB is sent in fragments on
+  protocol v1.14 and later without declaring it, up to 1 GiB
 - `Cancellation` — a running query can be cancelled from the UI
 - `AuditEmit` — the driver may emit its own audit events (protocol v1.2 and later)
 

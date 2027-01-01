@@ -778,6 +778,12 @@ fn response_variants() -> Vec<(&'static str, DriverResponseBody)> {
             },
         ),
         (
+            "ResponseFragment",
+            DriverResponseBody::ResponseFragment {
+                data: vec![0, 127, 128, 255],
+            },
+        ),
+        (
             "QueryChunk",
             DriverResponseBody::QueryChunk(QueryResultChunk {
                 chunk_index: 0,
@@ -1162,6 +1168,7 @@ fn response_variant_name(body: &DriverResponseBody) -> &'static str {
         DriverResponseBody::ExecuteResult { .. } => "ExecuteResult",
         DriverResponseBody::ExecuteWithHandleResult { .. } => "ExecuteWithHandleResult",
         DriverResponseBody::QueryChunk(_) => "QueryChunk",
+        DriverResponseBody::ResponseFragment { .. } => "ResponseFragment",
         DriverResponseBody::Cancelled => "Cancelled",
         DriverResponseBody::CleanupComplete => "CleanupComplete",
         DriverResponseBody::Schema { .. } => "Schema",

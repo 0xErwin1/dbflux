@@ -3,7 +3,8 @@ use serde::de::DeserializeOwned;
 use std::io::{self, Read, Write};
 use zeroize::{Zeroize, Zeroizing};
 
-const MAX_MSG_SIZE: u32 = 16 * 1024 * 1024;
+/// The most bytes one framed message may carry.
+pub const MAX_MSG_SIZE: u32 = 16 * 1024 * 1024;
 
 const READ_CHUNK: usize = 8 * 1024;
 
@@ -39,7 +40,7 @@ impl Write for FrameBuffer {
 /// Appends to a zeroizing vector without releasing an unwiped allocation when
 /// it grows: the new buffer is allocated first, filled, then the old one is
 /// wiped before it is freed.
-fn append_zeroized(pending: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) {
+pub(crate) fn append_zeroized(pending: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) {
     if pending.len() + chunk.len() <= pending.capacity() {
         pending.extend_from_slice(chunk);
         return;
@@ -54,20 +55,28 @@ fn append_zeroized(pending: &mut Zeroizing<Vec<u8>>, chunk: &[u8]) {
     pending.extend_from_slice(chunk);
 }
 
-pub fn send_msg<W: Write, T: Serialize>(mut writer: W, msg: &T) -> io::Result<()> {
-    // A frame can carry a secret value or a login, so it is wiped when done
-    // and every growth wipes the buffer it releases.
-    let bytes = postcard::to_io(msg, FrameBuffer::new())
-        .map_err(io::Error::other)?
-        .0;
-    let len = bytes.len() as u32;
+/// Serializes a message. It can carry a secret value or a login, so the buffer
+/// is wiped when dropped and every growth wipes the allocation it releases.
+pub(crate) fn encode_msg<T: Serialize>(msg: &T) -> io::Result<Zeroizing<Vec<u8>>> {
+    postcard::to_io(msg, FrameBuffer::new())
+        .map(|buffer| buffer.0)
+        .map_err(io::Error::other)
+}
 
-    if len > MAX_MSG_SIZE {
-        return Err(io::Error::other("message too large"));
-    }
+pub fn send_msg<W: Write, T: Serialize>(writer: W, msg: &T) -> io::Result<()> {
+    send_encoded(writer, &encode_msg(msg)?)
+}
+
+/// Frames a message [`encode_msg`] serialized. Refuses one over
+/// [`MAX_MSG_SIZE`] before writing anything.
+pub(crate) fn send_encoded<W: Write>(mut writer: W, bytes: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(bytes.len())
+        .ok()
+        .filter(|len| *len <= MAX_MSG_SIZE)
+        .ok_or_else(|| io::Error::other("message too large"))?;
 
     writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&bytes)?;
+    writer.write_all(bytes)?;
     writer.flush()?;
     Ok(())
 }

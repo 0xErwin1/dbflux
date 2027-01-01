@@ -26,7 +26,8 @@
 
 - `SchemaIntrospection` — 사이드바가 드라이버로부터 스키마 트리를 만듭니다
 - `MultiDatabase` — 연결이 둘 이상의 데이터베이스를 노출합니다
-- `ChunkedResults` — 큰 결과 집합이 하나의 응답이 아니라 청크로 스트리밍됩니다
+- `ChunkedResults` — 예약됨. 프로토콜 v1.14부터 16 MiB를 넘는 응답은 이 기능을 선언하지 않아도
+  최대 1 GiB까지 조각으로 전송됩니다
 - `Cancellation` — 실행 중인 쿼리를 UI에서 취소할 수 있습니다
 - `AuditEmit` — 드라이버가 자체 감사 이벤트를 발행할 수 있습니다 (프로토콜 v1.2 이상)
 
