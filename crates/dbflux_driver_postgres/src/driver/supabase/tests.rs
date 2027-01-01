@@ -10,7 +10,7 @@ use dbflux_core::{
     DeploymentClass, FormValues, Icon, ProvidedStream, QueryLanguage, StreamDialer, TransportRoute,
 };
 
-use super::{SUPABASE_FORM, SupabaseDriver, with_declared_or_verified_tls};
+use super::{SUPABASE_FORM, SupabaseDriver, supabase_config};
 use crate::driver::{METADATA, POSTGRES_FORM, PostgresDriver, STRICT_EGRESS_TLS_SETTING};
 use crate::test_peer::HeldPeer;
 
@@ -384,6 +384,54 @@ fn the_transaction_pooler_port_is_refused_before_any_dial() {
     );
 }
 
+/// The connection rewrites these parameters before the stack parses the URI,
+/// so the port has to be read from the rewritten string.
+#[test]
+fn a_transaction_mode_uri_is_refused_whatever_tls_parameters_it_declares() {
+    let driver = SupabaseDriver::new();
+
+    for query in [
+        "sslmode=verify-full",
+        "sslmode=verify-ca",
+        "sslmode=allow",
+        "sslmode=REQUIRE",
+        "%73slmode=verify-full",
+        "sslmode=verify-full&sslrootcert=/nonexistent/ca.pem",
+        "sslrootcert=/nonexistent/ca.pem",
+        "sslcert=/nonexistent/c.pem&sslkey=/nonexistent/k.pem",
+    ] {
+        let uri = format!("postgresql://user:secret@127.0.0.1:6543/postgres?{query}");
+        let profile = uri_profile(&uri, false);
+        let dialer = Arc::new(CountingDialer(AtomicUsize::new(0)));
+
+        assert_transaction_mode_message(&connect_error(&driver, &profile).to_string());
+        assert_transaction_mode_message(
+            &failure(
+                driver.connect_with_transport(&profile, None, None, dialer.clone()),
+                query,
+            )
+            .to_string(),
+        );
+        assert_eq!(dialer.0.load(Ordering::SeqCst), 0, "{query}");
+        assert_transaction_mode_message(
+            &failure(driver.build_config(&uri_values(&uri)), query).to_string(),
+        );
+        for mode in [DaemonEgressMode::Strict, DaemonEgressMode::Relaxed] {
+            assert_transaction_mode_message(
+                &driver
+                    .daemon_egress_refusal(&profile, mode)
+                    .unwrap_or_else(|| panic!("{query} is refused in {mode:?}")),
+            );
+        }
+    }
+
+    let several_hosts =
+        "postgresql://user@127.0.0.1:5432,127.0.0.1:6543/postgres?sslmode=verify-full";
+    assert_transaction_mode_message(
+        &connect_error(&driver, &uri_profile(several_hosts, false)).to_string(),
+    );
+}
+
 #[test]
 fn the_transaction_pooler_is_also_refused_by_the_daemon_gate() {
     let mut profile = form_profile(SESSION_HOST, 6543, SESSION_USER);
@@ -457,6 +505,69 @@ fn an_explicit_uri_sslmode_is_kept() {
     );
 }
 
+/// The stack reads credentials up to the first `@`, so after a `?` in the
+/// password the query this driver sees is not the one the stack runs with.
+#[test]
+fn a_uri_whose_tls_mode_the_stack_reads_differently_is_refused_before_any_dial() {
+    let peer = HeldPeer::start();
+    let uri = format!("postgresql://user:pa?ss@127.0.0.1:{}/postgres", peer.port());
+
+    let error = connect_error(&SupabaseDriver::new(), &uri_profile(&uri, false));
+
+    assert!(matches!(error, DbError::InvalidProfile(_)), "{error}");
+    assert!(error.to_string().contains("percent-encode"), "{error}");
+    assert!(!error.to_string().contains("pa?ss"), "no password in it");
+    assert_eq!(peer.dials(), 0, "an unverified connection never dials");
+
+    let encoded = uri_profile(&uri.replace("pa?ss", "pa%3Fss"), true);
+    connect_error(&SupabaseDriver::new(), &encoded);
+    assert_eq!(peer.dials(), 1, "the encoded password connects verified");
+}
+
+#[test]
+fn the_strict_daemon_gate_reads_the_verified_default_of_a_uri() {
+    let driver = SupabaseDriver::new();
+    let uri = "postgresql://user:secret@db.abcdefghijklmnop.supabase.co:5432/postgres";
+
+    assert_eq!(
+        driver.daemon_egress_refusal(&uri_profile(uri, false), DaemonEgressMode::Strict),
+        None
+    );
+
+    let weaker = uri_profile(&format!("{uri}?sslmode=require"), false);
+    let refusal = driver
+        .daemon_egress_refusal(&weaker, DaemonEgressMode::Strict)
+        .expect("a declared weaker mode is still refused");
+    assert!(refusal.contains("require"), "{refusal}");
+}
+
+/// The form offers no RDS IAM, so a profile that asks for it would use this
+/// machine's AWS credentials without the import preview naming them.
+#[test]
+fn a_profile_that_requests_rds_iam_is_refused_before_any_dial() {
+    let driver = SupabaseDriver::new();
+    let peer = HeldPeer::start();
+    let uri = format!(
+        "postgresql://user@127.0.0.1:{}/postgres?sslmode=verify-full&dbfluxAuth=rds-iam",
+        peer.port()
+    );
+    let mut form = form_profile("127.0.0.1", peer.port(), "postgres");
+    form.connection_settings = Some(FormValues::from([(
+        "rds_iam".to_string(),
+        "true".to_string(),
+    )]));
+
+    for error in [
+        connect_error(&driver, &uri_profile(&uri, false)),
+        connect_error(&driver, &form),
+        failure(driver.build_config(&uri_values(&uri)), "RDS IAM"),
+    ] {
+        assert!(matches!(error, DbError::InvalidProfile(_)), "{error}");
+        assert!(error.to_string().contains("RDS IAM"), "{error}");
+    }
+    assert_eq!(peer.dials(), 0);
+}
+
 #[test]
 fn a_keyword_string_without_sslmode_is_refused_before_any_dial() {
     let peer = HeldPeer::start();
@@ -496,8 +607,8 @@ fn a_keyword_string_with_a_declared_sslmode_is_left_as_written() {
         let conn_string = format!("host=127.0.0.1 dbname=postgres {sslmode}");
         let profile = uri_profile(&conn_string, false);
 
-        let resolved = with_declared_or_verified_tls(&profile).expect("a declared mode is kept");
-        assert_eq!(resolved.config, profile.config, "{sslmode}");
+        let resolved = supabase_config(&profile.config).expect("a declared mode is kept");
+        assert_eq!(resolved, profile.config, "{sslmode}");
     }
 }
 

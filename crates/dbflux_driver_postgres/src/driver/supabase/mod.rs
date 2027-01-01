@@ -18,7 +18,10 @@ use dbflux_core::{
 };
 use postgres::config::SslMode;
 
-use super::{METADATA, PostgresDriver, transport, uri_sslmode_value};
+use super::{
+    METADATA, PostgresDriver, RdsIamEndpoint, parse_pg_sslmode, take_uri_tls_files, transport,
+    uri_sslmode_value, uses_rds_iam, with_protocol_sslmode,
+};
 
 #[cfg(test)]
 mod tests;
@@ -28,9 +31,10 @@ mod tests;
 pub const TRANSACTION_POOLER_PORT: u16 = 6543;
 
 /// The libpq `sslmode` a Supabase connection is made with when nothing
-/// declares one. Supabase serves certificates for `*.supabase.co` and
-/// `*.pooler.supabase.com`, so the connection verifies both the chain and
-/// the host instead of libpq's `prefer`, which accepts a plaintext fallback.
+/// declares one: the connection verifies both the chain and the host instead
+/// of libpq's `prefer`, which accepts a plaintext fallback. Supabase signs its
+/// certificates with its own CA, so the profile has to name the root
+/// certificate downloaded from the project's Database Settings.
 const DEFAULT_SSL_MODE: &str = "verify-full";
 
 const TRANSACTION_MODE_MESSAGE: &str = "Supabase transaction mode (port 6543) is not supported: \
@@ -43,8 +47,16 @@ const UNVERIFIED_KEYWORD_STRING_MESSAGE: &str = "This Supabase keyword connectio
     default to. Use a postgresql:// URI, which is verified by default, or declare sslmode in the \
     string to choose another mode.";
 
+const RDS_IAM_MESSAGE: &str = "RDS IAM authentication is not available for a Supabase connection. \
+    Remove dbfluxAuth=rds-iam, or use a PostgreSQL connection for an Amazon RDS database.";
+
+const UNREADABLE_URI_MESSAGE: &str = "The Supabase connection string cannot be read reliably, so \
+    its port and TLS mode cannot be checked. Check its syntax, and percent-encode reserved \
+    characters in the user and password, for example %3F for ? and %40 for @.";
+
 const HOST_HELP: &str = "Direct connection: db.<project-ref>.supabase.co. Supavisor session \
-    pooler: aws-0-<region>.pooler.supabase.com, with user postgres.<project-ref>.";
+    pooler: aws-0-<region>.pooler.supabase.com, with user postgres.<project-ref>. \
+    verify-full needs the root certificate from the project's Database Settings.";
 
 const PORT_HELP: &str = "5432 for a direct connection and for the session pooler. Transaction \
     mode (port 6543) is not supported.";
@@ -180,37 +192,6 @@ impl Default for SupabaseDriver {
     }
 }
 
-/// Whether a profile addresses Supavisor's transaction pooler: a form profile
-/// on its port, or a URI (or keyword string) the connection stack reads that
-/// port from. A URI the stack cannot parse is left to the connection, which
-/// refuses it before any dial.
-fn is_transaction_mode(config: &DbConfig) -> bool {
-    let DbConfig::Postgres {
-        use_uri, uri, port, ..
-    } = config
-    else {
-        return false;
-    };
-
-    if *use_uri {
-        return uri
-            .as_deref()
-            .and_then(|uri| uri.parse::<postgres::Config>().ok())
-            .is_some_and(|parsed| parsed.get_ports().contains(&TRANSACTION_POOLER_PORT));
-    }
-
-    *port == TRANSACTION_POOLER_PORT
-}
-
-fn reject_transaction_mode(config: &DbConfig) -> Result<(), DbError> {
-    if is_transaction_mode(config) {
-        return Err(DbError::InvalidProfile(
-            TRANSACTION_MODE_MESSAGE.to_string(),
-        ));
-    }
-    Ok(())
-}
-
 /// Whether a libpq keyword string (`host=... dbname=...`) declares an
 /// `sslmode`. The connection stack parses it behind two different leading
 /// modes: the last declaration wins, so only a string that declares none
@@ -226,49 +207,117 @@ fn keyword_string_declares_sslmode(conn_string: &str) -> bool {
         })
 }
 
-/// The profile's config with the Supabase TLS default: a URI that declares
-/// no `sslmode` is connected with [`DEFAULT_SSL_MODE`]. A declared mode, and
-/// a form profile, are left as they are.
+/// `uri` with the Supabase TLS default: a URI that declares no `sslmode` gets
+/// [`DEFAULT_SSL_MODE`], and a declared one is kept.
 ///
 /// The stack's keyword syntax has no `verify-full`, so a keyword string that
 /// declares no mode cannot be given the default. It is refused rather than
 /// connected unverified.
-fn with_declared_or_verified_tls(
-    profile: &ConnectionProfile,
-) -> Result<ConnectionProfile, DbError> {
-    let DbConfig::Postgres {
-        use_uri: true,
-        uri: Some(uri),
-        ..
-    } = &profile.config
-    else {
-        return Ok(profile.clone());
-    };
-
+fn with_declared_or_verified_tls(uri: &str) -> Result<String, DbError> {
     let is_uri = uri.starts_with("postgres://") || uri.starts_with("postgresql://");
 
     if !is_uri {
         if keyword_string_declares_sslmode(uri) {
-            return Ok(profile.clone());
+            return Ok(uri.to_string());
         }
-        return Err(DbError::InvalidProfile(
-            UNVERIFIED_KEYWORD_STRING_MESSAGE.to_string(),
-        ));
+        return Err(invalid_profile(UNVERIFIED_KEYWORD_STRING_MESSAGE));
     }
 
     if uri_sslmode_value(uri)?.is_some() {
-        return Ok(profile.clone());
+        return Ok(uri.to_string());
     }
 
-    let mut upgraded = profile.clone();
-    if let DbConfig::Postgres {
-        uri: Some(slot), ..
-    } = &mut upgraded.config
-    {
-        let separator = if uri.contains('?') { '&' } else { '?' };
-        *slot = format!("{uri}{separator}sslmode={DEFAULT_SSL_MODE}");
+    let separator = if uri.contains('?') { '&' } else { '?' };
+    Ok(format!("{uri}{separator}sslmode={DEFAULT_SSL_MODE}"))
+}
+
+/// The URI a Supabase connection is made with, or why it is refused.
+///
+/// The port and the TLS mode are read by the stack's own parser from the
+/// string the connection hands it, after the same rewrites: as written, a
+/// libpq-only parameter would fail to parse, and a reserved character in the
+/// password can hide the query from the stack. A string it cannot parse is
+/// refused, so nothing connects unchecked.
+fn supabase_uri(uri: &str) -> Result<String, DbError> {
+    if RdsIamEndpoint::requested_in_uri(uri) {
+        return Err(invalid_profile(RDS_IAM_MESSAGE));
     }
-    Ok(upgraded)
+
+    // Read before the TLS default, so the pooler is named even when the
+    // string would be refused for its TLS mode too.
+    if stack_config(uri).is_some_and(|parsed| uses_transaction_pooler(&parsed)) {
+        return Err(invalid_profile(TRANSACTION_MODE_MESSAGE));
+    }
+
+    let resolved = with_declared_or_verified_tls(uri)?;
+    let parsed = stack_config(&resolved).ok_or_else(|| invalid_profile(UNREADABLE_URI_MESSAGE))?;
+
+    if uses_transaction_pooler(&parsed) {
+        return Err(invalid_profile(TRANSACTION_MODE_MESSAGE));
+    }
+
+    if let Some(declared) = uri_sslmode_value(&resolved)? {
+        let expected = match parse_pg_sslmode(&declared).protocol_sslmode() {
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
+            _ => SslMode::Require,
+        };
+        if parsed.get_ssl_mode() != expected {
+            return Err(invalid_profile(UNREADABLE_URI_MESSAGE));
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// The stack's reading of a connection string, after the rewrites every
+/// connect path applies before handing it over.
+fn stack_config(uri: &str) -> Option<postgres::Config> {
+    take_uri_tls_files(&with_protocol_sslmode(uri))
+        .0
+        .parse()
+        .ok()
+}
+
+fn uses_transaction_pooler(parsed: &postgres::Config) -> bool {
+    parsed.get_ports().contains(&TRANSACTION_POOLER_PORT)
+}
+
+fn invalid_profile(message: &str) -> DbError {
+    DbError::InvalidProfile(message.to_string())
+}
+
+/// The config a Supabase connection is made with, or why it is refused: the
+/// transaction pooler, RDS IAM, and a TLS mode that cannot be established.
+fn supabase_config(config: &DbConfig) -> Result<DbConfig, DbError> {
+    let mut resolved = config.clone();
+    let DbConfig::Postgres {
+        use_uri, uri, port, ..
+    } = &mut resolved
+    else {
+        return Ok(resolved);
+    };
+
+    if !*use_uri {
+        if *port == TRANSACTION_POOLER_PORT {
+            return Err(invalid_profile(TRANSACTION_MODE_MESSAGE));
+        }
+    } else if let Some(uri) = uri {
+        *uri = supabase_uri(uri)?;
+    }
+
+    Ok(resolved)
+}
+
+/// `profile` as every connect path and the daemon gate use it.
+fn supabase_profile(profile: &ConnectionProfile) -> Result<ConnectionProfile, DbError> {
+    if uses_rds_iam(profile) {
+        return Err(invalid_profile(RDS_IAM_MESSAGE));
+    }
+
+    let mut resolved = profile.clone();
+    resolved.config = supabase_config(&profile.config)?;
+    Ok(resolved)
 }
 
 impl DbDriver for SupabaseDriver {
@@ -293,13 +342,16 @@ impl DbDriver for SupabaseDriver {
         profile: &ConnectionProfile,
         mode: DaemonEgressMode,
     ) -> Option<String> {
-        // Transaction mode is never servable, whatever the egress mode.
-        reject_transaction_mode(&profile.config)
-            .err()
-            .map(|error| error.to_string())
-            .or_else(|| {
-                dbflux_core::daemon_egress::gated_refusal(self, profile, mode, transport::preflight)
-            })
+        // A profile the driver never connects is refused in either mode.
+        match supabase_profile(profile) {
+            Ok(profile) => dbflux_core::daemon_egress::gated_refusal(
+                self,
+                &profile,
+                mode,
+                transport::preflight,
+            ),
+            Err(error) => Some(error.to_string()),
+        }
     }
 
     fn connect_with_secrets(
@@ -308,8 +360,7 @@ impl DbDriver for SupabaseDriver {
         password: Option<&SecretString>,
         ssh_secret: Option<&SecretString>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        reject_transaction_mode(&profile.config)?;
-        let profile = with_declared_or_verified_tls(profile)?;
+        let profile = supabase_profile(profile)?;
         self.0.connect_with_secrets(&profile, password, ssh_secret)
     }
 
@@ -320,8 +371,7 @@ impl DbDriver for SupabaseDriver {
         ssh_secret: Option<&SecretString>,
         dialer: Arc<dyn StreamDialer>,
     ) -> Result<Box<dyn Connection>, DbError> {
-        reject_transaction_mode(&profile.config)?;
-        let profile = with_declared_or_verified_tls(profile)?;
+        let profile = supabase_profile(profile)?;
         self.0
             .connect_with_transport(&profile, password, ssh_secret, dialer)
     }
@@ -344,7 +394,8 @@ impl DbDriver for SupabaseDriver {
 
     fn build_config(&self, values: &FormValues) -> Result<DbConfig, DbError> {
         let mut config = self.0.build_config(values)?;
-        reject_transaction_mode(&config)?;
+        // Only checked: the saved profile keeps the URI as it was written.
+        supabase_config(&config)?;
         if let DbConfig::Postgres { ssl_mode, .. } = &mut config {
             *ssl_mode = Some(DEFAULT_SSL_MODE.to_string());
         }
