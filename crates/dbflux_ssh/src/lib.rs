@@ -854,6 +854,26 @@ impl JumpLocalSocket for TcpStream {
     }
 }
 
+trait JumpRemote: Read + Write {
+    fn remote_eof(&self) -> bool;
+    fn send_remote_eof(&mut self) -> std::io::Result<()>;
+    fn close_remote(&mut self) -> std::io::Result<()>;
+}
+
+impl JumpRemote for ssh2::Channel {
+    fn remote_eof(&self) -> bool {
+        self.eof()
+    }
+
+    fn send_remote_eof(&mut self) -> std::io::Result<()> {
+        self.send_eof().map_err(std::io::Error::from)
+    }
+
+    fn close_remote(&mut self) -> std::io::Result<()> {
+        self.close().map_err(std::io::Error::from)
+    }
+}
+
 /// Non-blocking pump between a `ProxyJump` `direct-tcpip` channel and the local
 /// socket fed to the downstream `ssh2::Session`. Buffers pending writes on
 /// `WouldBlock` / `Interrupted` so backpressure never drops the SSH session.
@@ -871,8 +891,8 @@ fn run_jump_bridge<L: JumpLocalSocket>(jump_session: Session, channel: ssh2::Cha
     drop(jump_session);
 }
 
-struct JumpBridge<L: JumpLocalSocket> {
-    remote: ssh2::Channel,
+struct JumpBridge<R: JumpRemote, L: JumpLocalSocket> {
+    remote: R,
     local: L,
     to_remote: Vec<u8>,
     to_local: Vec<u8>,
@@ -885,8 +905,8 @@ struct JumpBridge<L: JumpLocalSocket> {
     buffer: Vec<u8>,
 }
 
-impl<L: JumpLocalSocket> JumpBridge<L> {
-    fn new(remote: ssh2::Channel, local: L) -> Self {
+impl<R: JumpRemote, L: JumpLocalSocket> JumpBridge<R, L> {
+    fn new(remote: R, local: L) -> Self {
         Self {
             remote,
             local,
@@ -926,7 +946,7 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
     fn release(&mut self) {
         if !self.released {
             self.released = true;
-            if let Err(error) = self.remote.close() {
+            if let Err(error) = self.remote.close_remote() {
                 log::debug!("[SSH] ProxyJump channel close failed: {error}");
             }
             self.local.shutdown_side(std::net::Shutdown::Both);
@@ -990,7 +1010,7 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
         }
         match self.remote.read(&mut self.buffer) {
             Ok(0) => {
-                if self.remote.eof() {
+                if self.remote.remote_eof() {
                     self.remote_finished = true;
                     return true;
                 }
@@ -1003,7 +1023,7 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
                 true
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if self.remote.eof() {
+                if self.remote.remote_eof() {
                     self.remote_finished = true;
                     return true;
                 }
@@ -1021,13 +1041,12 @@ impl<L: JumpLocalSocket> JumpBridge<L> {
     fn finish_halves(&mut self) -> bool {
         let mut moved = false;
         if self.local_finished && self.to_remote.is_empty() && !self.eof_sent {
-            match self.remote.send_eof() {
+            match self.remote.send_remote_eof() {
                 Ok(()) => {
                     self.eof_sent = true;
                     moved = true;
                 }
-                Err(error) => {
-                    let io_err = std::io::Error::from(error);
+                Err(io_err) => {
                     if io_err.kind() != std::io::ErrorKind::WouldBlock {
                         log::debug!("[SSH] ProxyJump channel eof failed: {io_err}");
                         self.eof_sent = true;
