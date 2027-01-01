@@ -274,6 +274,15 @@ impl Schedule {
         });
     }
 
+    /// What the server of that account was waited for does not hold for the
+    /// next one.
+    pub(super) fn account_gone(&mut self, now: Instant) {
+        self.stream_failures = 0;
+        if let Stream::Due(_) = self.stream {
+            self.stream = Stream::Due(now);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn stream_is_opening(&self) -> bool {
         matches!(self.stream, Stream::Opening(_))

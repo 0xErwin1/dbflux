@@ -352,3 +352,16 @@ fn a_halted_schedule_opens_no_stream() {
 
     assert_eq!(schedule.next(), None);
 }
+
+#[test]
+fn a_stream_that_is_open_outlives_a_halt() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    schedule.halt();
+    schedule.account_gone(start);
+    schedule.asked(start + secs(5));
+    schedule.ran(start + secs(5), false, false);
+
+    assert_eq!(schedule.next(), Some((start + secs(6), Wake::Poll)));
+}

@@ -100,6 +100,34 @@ fn a_busy_server_is_left_alone_for_as_long_as_it_asks() {
 }
 
 #[test]
+fn what_one_account_was_asked_to_wait_does_not_hold_for_the_next() {
+    let (mut rig, laptop, _) = member();
+    rig.world.refuse_streams(Reply::busy(3600));
+    rig.start();
+    assert_eq!(rig.world.streams(), 1);
+    let told = rig.ask(Request::TurnOff {
+        delete_local: false,
+        without_server: false,
+    });
+    assert_eq!(told.answer(), Answer::Done);
+
+    let told = rig.ask(Request::Join {
+        server: rig.server(),
+        name: "desk".to_owned(),
+    });
+    let flow = told.id;
+    let FlowStep::JoinCode { code, .. } = told.step(flow) else {
+        panic!("expected a code: {:?}", told.events);
+    };
+    joining::approve_on(&rig.world, &laptop.machine, &code);
+    rig.advance(secs(2));
+    assert_eq!(rig.say(flow, Step::CodesMatch).answer(), Answer::Done);
+
+    assert_eq!(rig.status(), Status::UpToDate);
+    assert_eq!(rig.world.streams(), 2);
+}
+
+#[test]
 fn a_server_that_announces_without_end_does_not_keep_the_device_going() {
     for body in [PULL, ""] {
         let (mut rig, _laptop, _) = member();
