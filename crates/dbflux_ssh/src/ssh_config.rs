@@ -65,6 +65,8 @@ pub const MAX_INCLUDE_DEPTH: usize = 16;
 /// Maximum total number of config bytes read (including includes) before
 /// descending stops.
 pub const MAX_TOTAL_BYTES: u64 = 1024 * 1024;
+/// Maximum `ProxyJump` hop recursion depth before resolution fails closed.
+pub const MAX_PROXY_JUMP_DEPTH: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -111,6 +113,9 @@ pub struct ResolvedHost {
     pub user: Option<String>,
     pub port: u16,
     pub identity_file: Option<PathBuf>,
+    /// Ordered `ProxyJump` hops to dial before reaching this host (outermost
+    /// bastion first). Empty when no `ProxyJump` applies (or `ProxyJump none`).
+    pub proxy_jump: Vec<ResolvedHost>,
 }
 
 /// Errors produced when resolving a host from an SSH config.
@@ -123,6 +128,11 @@ pub enum SshConfigError {
         /// `"ProxyJump"` or `"ProxyCommand"`.
         directive: &'static str,
     },
+    /// A `ProxyJump` directive has an invalid hop specification or exceeds the
+    /// maximum jump depth.
+    InvalidProxyJump { alias: String, detail: String },
+    /// A `ProxyJump` chain contains a cycle.
+    ProxyJumpCycle { cycle: Vec<String> },
     /// No `Host` or `Match` block matched the alias.
     UnknownHost { alias: String },
     /// A config file (the root config or an included file that matched an
@@ -139,6 +149,12 @@ impl std::fmt::Display for SshConfigError {
                     f,
                     "host {alias:?} requires the unsupported directive {directive}"
                 )
+            }
+            Self::InvalidProxyJump { alias, detail } => {
+                write!(f, "host {alias:?} has invalid ProxyJump: {detail}")
+            }
+            Self::ProxyJumpCycle { cycle } => {
+                write!(f, "ProxyJump cycle detected: {}", cycle.join(" -> "))
             }
             Self::UnknownHost { alias } => {
                 write!(
@@ -314,8 +330,20 @@ impl SshConfigFile {
                 message: message.clone(),
             });
         }
+        let mut visiting = Vec::new();
+        self.resolve_host_inner(alias, local_user, home, true, &mut visiting)
+    }
+
+    fn resolve_host_inner(
+        &self,
+        alias: &str,
+        local_user: &str,
+        home: &Path,
+        require_match: bool,
+        visiting: &mut Vec<String>,
+    ) -> Result<ResolvedHost, SshConfigError> {
         let state = self.resolve_state_with_local_user(alias, local_user);
-        if !state.matched {
+        if require_match && !state.matched {
             return Err(SshConfigError::UnknownHost {
                 alias: alias.to_string(),
             });
@@ -326,7 +354,43 @@ impl SshConfigFile {
                 directive: directive.as_str(),
             });
         }
-        Ok(self.finalize(state, alias, Some(local_user), home))
+
+        let mut proxy_jump = Vec::new();
+        if let Some(raw_jump) = state.proxy_jump.as_deref()
+            && !raw_jump.trim().eq_ignore_ascii_case("none")
+        {
+            if visiting.len() >= MAX_PROXY_JUMP_DEPTH {
+                return Err(SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("exceeded maximum jump depth of {MAX_PROXY_JUMP_DEPTH}"),
+                });
+            }
+            let hops = parse_proxy_jump_hops(alias, raw_jump)?;
+            visiting.push(alias.to_string());
+            for hop in hops {
+                if visiting.iter().any(|seen| seen == &hop.host) {
+                    let mut cycle = visiting.clone();
+                    cycle.push(hop.host);
+                    visiting.pop();
+                    return Err(SshConfigError::ProxyJumpCycle { cycle });
+                }
+                let mut resolved_hop =
+                    self.resolve_host_inner(&hop.host, local_user, home, false, visiting)?;
+                if let Some(user) = hop.user {
+                    resolved_hop.user = Some(user);
+                }
+                if let Some(port) = hop.port {
+                    resolved_hop.port = port;
+                }
+                // Flatten nested ProxyJumps so outermost bastion comes first.
+                let nested = std::mem::take(&mut resolved_hop.proxy_jump);
+                proxy_jump.extend(nested);
+                proxy_jump.push(resolved_hop);
+            }
+            visiting.pop();
+        }
+
+        Ok(self.finalize(state, alias, Some(local_user), home, proxy_jump))
     }
 
     /// Lines that could not be parsed, for the UI to surface. Never aborts
@@ -363,6 +427,7 @@ impl SshConfigFile {
             user: None,
             port: None,
             identity_file: None,
+            proxy_jump: None,
             unsupported: None,
         };
         // OpenSSH's `read_config_file` starts with the block state active:
@@ -516,8 +581,9 @@ impl SshConfigFile {
                 }
             }
             KnownKeyword::ProxyJump(value) => {
-                walk.state
-                    .mark_unsupported(value, UnsupportedDirective::ProxyJump);
+                if walk.state.proxy_jump.is_none() {
+                    walk.state.proxy_jump = Some(value.clone());
+                }
             }
             KnownKeyword::ProxyCommand(value) => {
                 walk.state
@@ -532,6 +598,7 @@ impl SshConfigFile {
         alias: &str,
         local_user: Option<&str>,
         home: &Path,
+        proxy_jump: Vec<ResolvedHost>,
     ) -> ResolvedHost {
         let host_name = state.host_name.unwrap_or_else(|| alias.to_string());
         let user_for_tokens = state.user.as_deref().or(local_user);
@@ -539,11 +606,13 @@ impl SshConfigFile {
             .identity_file
             .as_deref()
             .map(|raw| expand_identity_file(raw, &host_name, user_for_tokens, home));
+
         ResolvedHost {
             host_name,
             user: state.user,
             port: state.port.unwrap_or(DEFAULT_PORT),
             identity_file,
+            proxy_jump,
         }
     }
 }
@@ -600,7 +669,94 @@ struct Resolution {
     user: Option<String>,
     port: Option<u16>,
     identity_file: Option<String>,
+    proxy_jump: Option<String>,
     unsupported: Option<UnsupportedDirective>,
+}
+
+struct ProxyJumpSpec {
+    user: Option<String>,
+    host: String,
+    port: Option<u16>,
+}
+
+fn parse_proxy_jump_hops(alias: &str, raw: &str) -> Result<Vec<ProxyJumpSpec>, SshConfigError> {
+    let mut hops = Vec::new();
+    for segment in raw.split(',') {
+        let spec = segment.trim();
+        if spec.is_empty() {
+            return Err(SshConfigError::InvalidProxyJump {
+                alias: alias.to_string(),
+                detail: format!("empty hop in {raw:?}"),
+            });
+        }
+        let (user, host_port) = match spec.split_once('@') {
+            Some((u, rest)) => {
+                if u.is_empty() || rest.is_empty() {
+                    return Err(SshConfigError::InvalidProxyJump {
+                        alias: alias.to_string(),
+                        detail: format!("malformed user@host in {spec:?}"),
+                    });
+                }
+                (Some(u.to_string()), rest)
+            }
+            None => (None, spec),
+        };
+        let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let Some((h, rest)) = after_open.split_once(']') else {
+                return Err(SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("unclosed bracket in {spec:?}"),
+                });
+            };
+            if h.is_empty() {
+                return Err(SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("empty host in {spec:?}"),
+                });
+            }
+            let port = if rest.is_empty() {
+                None
+            } else if let Some(port_str) = rest.strip_prefix(':') {
+                let p = port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| SshConfigError::InvalidProxyJump {
+                        alias: alias.to_string(),
+                        detail: format!("invalid port in {spec:?}"),
+                    })?;
+                Some(p)
+            } else {
+                return Err(SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("unexpected trailing characters in {spec:?}"),
+                });
+            };
+            (h.to_string(), port)
+        } else if let Some((h, port_str)) = host_port.rsplit_once(':')
+            && !h.contains(':')
+        {
+            if h.is_empty() {
+                return Err(SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("empty host in {spec:?}"),
+                });
+            }
+            let p = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or_else(|| SshConfigError::InvalidProxyJump {
+                    alias: alias.to_string(),
+                    detail: format!("invalid port in {spec:?}"),
+                })?;
+            (h.to_string(), Some(p))
+        } else {
+            (host_port.to_string(), None)
+        };
+        hops.push(ProxyJumpSpec { user, host, port });
+    }
+    Ok(hops)
 }
 
 /// Mutable state carried through one sequential resolution pass.
@@ -1467,20 +1623,23 @@ mod tests {
     }
 
     #[test]
-    fn proxy_directives_fail_resolution_and_mark_hosts_but_none_resolves() {
+    fn proxy_command_fails_resolution_and_marks_host_while_proxy_jump_resolves() {
         let fixture = Fixture::new();
         fixture.write(
             "ssh/config",
-            "Host viajump\n  HostName j.example.com\n  ProxyJump bastion\n\nHost viacmd\n  HostName c.example.com\n  ProxyCommand nc -w 1 %h %p\n\nHost clean\n  ProxyJump none\n  HostName clean.example.com\n\nHost upper\n  ProxyJump NONE\n",
+            "Host bastion\n  HostName bastion.example.com\n  User jump\n  Port 2222\n\nHost viajump\n  HostName j.example.com\n  ProxyJump bastion\n\nHost viacmd\n  HostName c.example.com\n  ProxyCommand nc -w 1 %h %p\n\nHost clean\n  ProxyJump none\n  HostName clean.example.com\n\nHost upper\n  ProxyJump NONE\n",
         );
         let config = fixture.load();
-        assert_eq!(
-            config.resolve_with_local_user("viajump", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "viajump".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+
+        let viajump = config
+            .resolve_with_local_user("viajump", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(viajump.host_name, "j.example.com");
+        assert_eq!(viajump.proxy_jump.len(), 1);
+        assert_eq!(viajump.proxy_jump[0].host_name, "bastion.example.com");
+        assert_eq!(viajump.proxy_jump[0].user.as_deref(), Some("jump"));
+        assert_eq!(viajump.proxy_jump[0].port, 2222);
+
         assert_eq!(
             config.resolve_with_local_user("viacmd", "alice", &fixture.home()),
             Err(SshConfigError::UnsupportedHost {
@@ -1488,14 +1647,19 @@ mod tests {
                 directive: "ProxyCommand",
             })
         );
+
         let clean = config
             .resolve_with_local_user("clean", "alice", &fixture.home())
             .unwrap();
         assert_eq!(clean.host_name, "clean.example.com");
+        assert!(clean.proxy_jump.is_empty());
+
         let upper = config
             .resolve_with_local_user("upper", "alice", &fixture.home())
             .unwrap();
         assert_eq!(upper.host_name, "upper");
+        assert!(upper.proxy_jump.is_empty());
+
         let hosts = config.hosts(&fixture.home());
         let unsupported_of = |alias: &str| {
             hosts
@@ -1504,16 +1668,60 @@ mod tests {
                 .map(|h| h.unsupported)
                 .unwrap()
         };
-        assert_eq!(
-            unsupported_of("viajump"),
-            Some(UnsupportedDirective::ProxyJump)
-        );
+        assert_eq!(unsupported_of("viajump"), None);
         assert_eq!(
             unsupported_of("viacmd"),
             Some(UnsupportedDirective::ProxyCommand)
         );
         assert_eq!(unsupported_of("clean"), None);
         assert_eq!(unsupported_of("upper"), None);
+    }
+
+    #[test]
+    fn proxy_jump_supports_multi_hop_nested_literal_and_cycle_detection() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host j1\n  HostName j1.example.com\n  User u1\n",
+                "Host j2\n  HostName j2.example.com\n  ProxyJump j1\n",
+                "Host db\n  HostName db.internal\n  ProxyJump j2,ops@literal.example.com:2202\n",
+                "Host loop-a\n  ProxyJump loop-b\n",
+                "Host loop-b\n  ProxyJump loop-a\n",
+                "Host bad-port\n  ProxyJump jump.example.com:notaport\n",
+                "Host via-cmd-jump\n  ProxyJump cmd-bastion\n",
+                "Host cmd-bastion\n  ProxyCommand nc %h %p\n",
+            ),
+        );
+        let config = fixture.load();
+
+        let db = config
+            .resolve_with_local_user("db", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(db.host_name, "db.internal");
+        assert_eq!(db.proxy_jump.len(), 3);
+        assert_eq!(db.proxy_jump[0].host_name, "j1.example.com");
+        assert_eq!(db.proxy_jump[0].user.as_deref(), Some("u1"));
+        assert_eq!(db.proxy_jump[1].host_name, "j2.example.com");
+        assert_eq!(db.proxy_jump[2].host_name, "literal.example.com");
+        assert_eq!(db.proxy_jump[2].user.as_deref(), Some("ops"));
+        assert_eq!(db.proxy_jump[2].port, 2202);
+
+        assert!(matches!(
+            config.resolve_with_local_user("loop-a", "alice", &fixture.home()),
+            Err(SshConfigError::ProxyJumpCycle { .. })
+        ));
+        assert!(matches!(
+            config.resolve_with_local_user("bad-port", "alice", &fixture.home()),
+            Err(SshConfigError::InvalidProxyJump { .. })
+        ));
+        assert_eq!(
+            config.resolve_with_local_user("via-cmd-jump", "alice", &fixture.home()),
+            Err(SshConfigError::UnsupportedHost {
+                alias: "cmd-bastion".to_string(),
+                directive: "ProxyCommand",
+            })
+        );
     }
 
     #[test]
@@ -1643,13 +1851,12 @@ mod tests {
             ),
         );
         let config = fixture.load();
-        assert_eq!(
-            config.resolve_with_local_user("prod", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "prod".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+        let resolved = config
+            .resolve_with_local_user("prod", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.host_name, "prod.example.com");
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion");
     }
 
     #[test]
@@ -1660,14 +1867,13 @@ mod tests {
             "ssh/config",
             "Host prod\n  Include ~/.ssh/config.d/*.conf\n",
         );
+
         let config = fixture.load();
-        assert_eq!(
-            config.resolve_with_local_user("prod", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "prod".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+        let resolved = config
+            .resolve_with_local_user("prod", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion");
     }
 
     #[test]
@@ -2058,7 +2264,7 @@ mod tests {
         // (C5) — still fails closed, the deliberate over-fail direction.
         let fixture = Fixture::new();
         let include = fixture.dir.path().join("inc.conf");
-        fixture.write("inc.conf", "Host prod\n  ProxyJump bastion\n");
+        fixture.write("inc.conf", "Host prod\n  ProxyCommand nc %h %p\n");
         fixture.write(
             "ssh/config",
             &format!(
@@ -2066,12 +2272,13 @@ mod tests {
                 include.display()
             ),
         );
+
         let config = fixture.load();
         assert_eq!(
             config.resolve_with_local_user("prod", "alice", &fixture.home()),
             Err(SshConfigError::UnsupportedHost {
                 alias: "prod".to_string(),
-                directive: "ProxyJump",
+                directive: "ProxyCommand",
             })
         );
     }
@@ -2079,8 +2286,8 @@ mod tests {
     #[test]
     fn include_wildcard_in_a_directory_component_is_expanded() {
         // Oracle, with the proxy: `ssh -G -F <config> prod` reports
-        // `proxyjump bastion`, so the expanded include must fail resolution
-        // closed. Oracle without the proxy: `user incuser`, `port 2299` and
+        // `proxyjump bastion`, so the expanded include must resolve it.
+        // Oracle without the proxy: `user incuser`, `port 2299` and
         // `hostname frominclude.example.com`, so the included values apply.
         let fixture = Fixture::new();
         let base = fixture.dir.path().join("includes");
@@ -2093,14 +2300,13 @@ mod tests {
                 base.display()
             ),
         );
+
         let config = fixture.load();
-        assert_eq!(
-            config.resolve_with_local_user("prod", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "prod".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+        let resolved = config
+            .resolve_with_local_user("prod", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion");
 
         let fixture = Fixture::new();
         let base = fixture.dir.path().join("includes");
@@ -2156,14 +2362,13 @@ mod tests {
             "ssh/config",
             "Host prod\n  HostName prod.internal\nInclude ../shared/*.conf\n",
         );
+
         let config = fixture.load();
-        assert_eq!(
-            config.resolve_with_local_user("prod", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "prod".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+        let resolved = config
+            .resolve_with_local_user("prod", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion");
 
         let fixture = Fixture::new();
         fixture.write("shared/vals.conf", "User incuser\nPort 2299\n");
@@ -2208,15 +2413,13 @@ mod tests {
         );
         let config = fixture.load();
         // The include resolves through the locked directory, so the proxy
-        // inside is seen and resolution fails closed on it — not on a
-        // PermissionDenied from a listing the pattern never needed.
-        assert_eq!(
-            config.resolve_with_local_user("prod", "alice", &fixture.home()),
-            Err(SshConfigError::UnsupportedHost {
-                alias: "prod".to_string(),
-                directive: "ProxyJump",
-            })
-        );
+        // inside is seen and resolved — not dropped by a PermissionDenied
+        // from a listing the pattern never needed.
+        let resolved = config
+            .resolve_with_local_user("prod", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump.len(), 1);
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion");
 
         // Restore access so the temp directory can be cleaned up.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();

@@ -62,10 +62,46 @@ pub fn resolve_for_dial_in(
     local_user: &str,
     home: &Path,
 ) -> Result<SshTunnelConfig, DbError> {
+    resolve_dial_plan_in(config, local_user, home).map(|plan| plan.target)
+}
+
+/// Resolved SSH dial plan: zero or more `ProxyJump` bastions in dial order,
+/// followed by the final target SSH server.
+#[derive(Debug)]
+struct ResolvedDialPlan {
+    jump_hops: Vec<SshTunnelConfig>,
+    target: SshTunnelConfig,
+}
+
+fn resolve_dial_plan(config: &SshTunnelConfig) -> Result<ResolvedDialPlan, DbError> {
     let Some(alias) = config.ssh_config_host.as_deref() else {
         let mut resolved = config.clone();
         resolved.ssh_config_host = None;
-        return Ok(resolved);
+        return Ok(ResolvedDialPlan {
+            jump_hops: Vec::new(),
+            target: resolved,
+        });
+    };
+    let Some(home) = dirs::home_dir() else {
+        return Err(DbError::connection_failed(format!(
+            "No home directory available to resolve SSH config host '{alias}'"
+        )));
+    };
+    resolve_dial_plan_in(config, &ssh_config::local_user_from_env(), &home)
+}
+
+fn resolve_dial_plan_in(
+    config: &SshTunnelConfig,
+    local_user: &str,
+    home: &Path,
+) -> Result<ResolvedDialPlan, DbError> {
+    let Some(alias) = config.ssh_config_host.as_deref() else {
+        let mut resolved = config.clone();
+        resolved.ssh_config_host = None;
+        return Ok(ResolvedDialPlan {
+            jump_hops: Vec::new(),
+            target: resolved,
+        });
     };
     if alias.trim().is_empty() {
         // A hand-edited row or an imported bundle can carry an empty alias;
@@ -75,6 +111,7 @@ pub fn resolve_for_dial_in(
             "SSH config host alias is empty; pick a host from the SSH config or clear the field",
         ));
     }
+
     let config_dir = home.join(".ssh");
     let config_path = config_dir.join("config");
     let file = SshConfigFile::load_with_home(&config_dir, home).map_err(|error| match error {
@@ -87,6 +124,7 @@ pub fn resolve_for_dial_in(
             config_path.display()
         )),
     })?;
+
     let resolved = file
         .resolve_with_local_user(alias, local_user, home)
         .map_err(|error| match error {
@@ -100,17 +138,42 @@ pub fn resolve_for_dial_in(
                      SSH tunnel does not support"
                 ))
             }
+            SshConfigError::InvalidProxyJump { alias, detail } => DbError::connection_failed(
+                format!("SSH config host '{alias}' has invalid ProxyJump: {detail}"),
+            ),
+            SshConfigError::ProxyJumpCycle { cycle } => DbError::connection_failed(format!(
+                "SSH config ProxyJump cycle detected: {}",
+                cycle.join(" -> ")
+            )),
             SshConfigError::Read { path, message } => DbError::connection_failed(format!(
                 "Failed to read SSH config {}: {message}",
                 path.display()
             )),
         })?;
-    Ok(SshTunnelConfig {
-        host: resolved.host_name,
-        port: resolved.port,
-        user: resolved.user.unwrap_or_else(|| local_user.to_string()),
-        auth_method: resolve_auth_method(&config.auth_method, resolved.identity_file),
-        ssh_config_host: None,
+
+    let jump_hops = resolved
+        .proxy_jump
+        .into_iter()
+        .map(|hop| SshTunnelConfig {
+            host: hop.host_name,
+            port: hop.port,
+            user: hop.user.unwrap_or_else(|| local_user.to_string()),
+            auth_method: SshAuthMethod::PrivateKey {
+                key_path: hop.identity_file,
+            },
+            ssh_config_host: None,
+        })
+        .collect();
+
+    Ok(ResolvedDialPlan {
+        jump_hops,
+        target: SshTunnelConfig {
+            host: resolved.host_name,
+            port: resolved.port,
+            user: resolved.user.unwrap_or_else(|| local_user.to_string()),
+            auth_method: resolve_auth_method(&config.auth_method, resolved.identity_file),
+            ssh_config_host: None,
+        },
     })
 }
 
@@ -290,20 +353,19 @@ pub fn open_tunnel_with_host_key_pin(
 ) -> Result<OpenedSshTunnel, DbError> {
     // Resolve before logging, so a tunnel that references a host from the user's SSH
     // config reports the target it actually dials.
-    let config = resolve_for_dial(config)?;
-
+    let resolved = resolve_for_dial(config)?;
     log::info!(
         "[CONNECT] Starting SSH tunnel connection: {}@{}:{} -> {}:{}",
-        config.user,
-        config.host,
-        config.port,
+        resolved.user,
+        resolved.host,
+        resolved.port,
         db_host,
         db_port
     );
 
     let phase_start = std::time::Instant::now();
     let session = establish_session_for_pin(
-        &config,
+        config,
         secret,
         pinned_fingerprint,
         establish_session,
@@ -316,9 +378,7 @@ pub fn open_tunnel_with_host_key_pin(
 
     log::info!("[SSH] Setting up tunnel to {}:{}", db_host, db_port);
     let phase_start = std::time::Instant::now();
-
     let tunnel = SshTunnel::start(session, db_host.to_string(), db_port)?;
-
     log::info!(
         "[SSH] Tunnel ready on 127.0.0.1:{} in {:.2}ms",
         tunnel.local_port(),
@@ -327,7 +387,7 @@ pub fn open_tunnel_with_host_key_pin(
 
     Ok(OpenedSshTunnel {
         tunnel,
-        ssh_host: config.host,
+        ssh_host: resolved.host,
     })
 }
 
@@ -476,9 +536,14 @@ fn establish_session_with_expected_key(
     credentials: SshCredentials<'_>,
     expected_host_key: Option<&str>,
 ) -> Result<Session, EstablishError> {
-    establish_session_verified(config, credentials, |session, host, port| {
-        host_key::verify_host_key_typed(session, host, port, expected_host_key)
-    })
+    establish_session_verified(
+        config,
+        credentials,
+        |session, host, port| host_key::verify_host_key_typed(session, host, port, None),
+        |session, host, port| {
+            host_key::verify_host_key_typed(session, host, port, expected_host_key)
+        },
+    )
 }
 
 /// The host-key decision of one establishment: `Ok(Ok(()))` accepts the key
@@ -493,56 +558,45 @@ type HostKeyVerdict = Result<Result<(), SshHostKeyError>, DbError>;
 fn establish_session_verified(
     config: &SshTunnelConfig,
     credentials: SshCredentials<'_>,
-    verify: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
+    verify_hop: impl Fn(&Session, &str, u16) -> HostKeyVerdict,
+    verify_target: impl FnOnce(&Session, &str, u16) -> HostKeyVerdict,
 ) -> Result<Session, EstablishError> {
     let total_start = std::time::Instant::now();
+    let plan = resolve_dial_plan(config).map_err(EstablishError::Other)?;
 
-    let (session, resolved) = dial_and_handshake(config).map_err(EstablishError::Other)?;
-    let config = &resolved;
+    let hop_secret = if matches!(plan.target.auth_method, SshAuthMethod::PrivateKey { .. }) {
+        credentials.secret
+    } else {
+        None
+    };
 
-    verify(&session, &config.host, config.port)
+    let mut upstream: Option<Session> = None;
+    for hop in &plan.jump_hops {
+        let session =
+            dial_and_handshake_hop(upstream.take(), hop).map_err(EstablishError::Other)?;
+        verify_hop(&session, &hop.host, hop.port)
+            .map_err(EstablishError::Other)
+            .and_then(|typed| typed.map_err(EstablishError::HostKey))?;
+        authenticate_session(
+            &session,
+            hop,
+            SshCredentials {
+                secret: hop_secret,
+                private_key: None,
+            },
+        )
+        .map_err(EstablishError::Other)?;
+        upstream = Some(session);
+    }
+
+    let target = &plan.target;
+    let session = dial_and_handshake_hop(upstream, target).map_err(EstablishError::Other)?;
+
+    verify_target(&session, &target.host, target.port)
         .map_err(EstablishError::Other)
         .and_then(|typed| typed.map_err(EstablishError::HostKey))?;
 
-    log::info!("[SSH] Phase 3/3: Authenticating as {}", config.user);
-    let phase_start = std::time::Instant::now();
-
-    let secret = credentials.secret;
-    match &config.auth_method {
-        SshAuthMethod::PrivateKey { key_path } => {
-            match credentials.private_key {
-                Some(private_key) => {
-                    authenticate_with_key_content(&session, &config.user, private_key, secret)
-                }
-                None => authenticate_with_key(&session, &config.user, key_path.as_deref(), secret),
-            }
-            .map_err(EstablishError::Other)?;
-        }
-        SshAuthMethod::Password => {
-            let password = secret
-                .ok_or_else(|| {
-                    DbError::connection_failed("SSH password required but not provided".to_string())
-                })
-                .map_err(EstablishError::Other)?;
-            session
-                .userauth_password(&config.user, password)
-                .map_err(|e| {
-                    DbError::connection_failed(format!("SSH password authentication failed: {}", e))
-                })
-                .map_err(EstablishError::Other)?;
-        }
-    }
-
-    if !session.authenticated() {
-        return Err(EstablishError::Other(DbError::connection_failed(
-            "SSH authentication failed".to_string(),
-        )));
-    }
-
-    log::info!(
-        "[SSH] Phase 3/3: Authentication completed in {:.2}ms",
-        phase_start.elapsed().as_secs_f64() * 1000.0
-    );
+    authenticate_session(&session, target, credentials).map_err(EstablishError::Other)?;
 
     log::info!(
         "[SSH] Session established, total time: {:.2}ms",
@@ -552,54 +606,94 @@ fn establish_session_verified(
     Ok(session)
 }
 
-/// Resolves `config`, opens the TCP connection and runs the SSH handshake.
-/// Returns the session and the resolved target every host-key decision must
-/// be keyed on (A1). Authentication is the caller's step.
-fn dial_and_handshake(config: &SshTunnelConfig) -> Result<(Session, SshTunnelConfig), DbError> {
-    // Resolve the SSH config alias first: every dial below —
-    // TCP connect, handshake, the host-key step (keyed on the resolved
-    // host and port, A1) and authentication — uses the resolved target.
-    let resolved = resolve_for_dial(config)?;
-    let config = &resolved;
+fn authenticate_session(
+    session: &Session,
+    config: &SshTunnelConfig,
+    credentials: SshCredentials<'_>,
+) -> Result<(), DbError> {
+    log::info!("[SSH] Phase 3/3: Authenticating as {}", config.user);
+    let phase_start = std::time::Instant::now();
+
+    let secret = credentials.secret;
+    match &config.auth_method {
+        SshAuthMethod::PrivateKey { key_path } => {
+            match credentials.private_key {
+                Some(private_key) => {
+                    authenticate_with_key_content(session, &config.user, private_key, secret)
+                }
+                None => authenticate_with_key(session, &config.user, key_path.as_deref(), secret),
+            }?;
+        }
+        SshAuthMethod::Password => {
+            let password = secret.ok_or_else(|| {
+                DbError::connection_failed("SSH password required but not provided".to_string())
+            })?;
+            session
+                .userauth_password(&config.user, password)
+                .map_err(|e| {
+                    DbError::connection_failed(format!("SSH password authentication failed: {}", e))
+                })?;
+        }
+    }
+
+    if !session.authenticated() {
+        return Err(DbError::connection_failed(
+            "SSH authentication failed".to_string(),
+        ));
+    }
 
     log::info!(
-        "[SSH] Phase 1/3: TCP connect to {}:{}",
+        "[SSH] Phase 3/3: Authentication completed in {:.2}ms",
+        phase_start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+/// Opens a TCP connection (directly or through an upstream `direct-tcpip`
+/// `ProxyJump` session) and runs the SSH handshake.
+fn dial_and_handshake_hop(
+    upstream: Option<Session>,
+    config: &SshTunnelConfig,
+) -> Result<Session, DbError> {
+    log::info!(
+        "[SSH] Phase 1/3: {} connect to {}:{}",
+        if upstream.is_some() {
+            "ProxyJump"
+        } else {
+            "TCP"
+        },
         config.host,
         config.port
     );
     let phase_start = std::time::Instant::now();
-
-    let tcp = TcpStream::connect((&*config.host, config.port)).map_err(|e| {
-        DbError::connection_failed(format!(
-            "Failed to connect to SSH server {}:{}: {}",
-            config.host, config.port, e
-        ))
-    })?;
-
+    let tcp = match upstream {
+        Some(jump_session) => open_jump_bridge(jump_session, &config.host, config.port)?,
+        None => TcpStream::connect((&*config.host, config.port)).map_err(|e| {
+            DbError::connection_failed(format!(
+                "Failed to connect to SSH server {}:{}: {}",
+                config.host, config.port, e
+            ))
+        })?,
+    };
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
         .ok();
     tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)))
         .ok();
-
     log::info!(
-        "[SSH] Phase 1/3: TCP connect completed in {:.2}ms",
+        "[SSH] Phase 1/3: Connect completed in {:.2}ms",
         phase_start.elapsed().as_secs_f64() * 1000.0
     );
 
     log::info!("[SSH] Phase 2/3: Creating SSH session and handshake");
     let phase_start = std::time::Instant::now();
-
     let mut session = Session::new()
         .map_err(|e| DbError::connection_failed(format!("Failed to create SSH session: {}", e)))?;
-
     session.set_tcp_stream(tcp);
     session.set_timeout(30000);
-
     session
         .handshake()
         .map_err(|e| DbError::connection_failed(format!("SSH handshake failed: {}", e)))?;
-
     log::info!(
         "[SSH] Phase 2/3: Handshake with {}:{} completed in {:.2}ms",
         config.host,
@@ -607,13 +701,105 @@ fn dial_and_handshake(config: &SshTunnelConfig) -> Result<(Session, SshTunnelCon
         phase_start.elapsed().as_secs_f64() * 1000.0
     );
 
-    Ok((session, resolved))
+    Ok(session)
+}
+
+/// Bridges a single `direct-tcpip` channel on `jump_session` to a loopback
+/// `TcpStream` so the next `ssh2::Session` in a `ProxyJump` chain can
+/// handshake and authenticate over it.
+fn open_jump_bridge(
+    jump_session: Session,
+    next_host: &str,
+    next_port: u16,
+) -> Result<TcpStream, DbError> {
+    let channel = jump_session
+        .channel_direct_tcpip(next_host, next_port, None)
+        .map_err(|e| {
+            DbError::connection_failed(format!(
+                "Failed to open ProxyJump direct-tcpip channel to {next_host}:{next_port}: {e}"
+            ))
+        })?;
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        DbError::connection_failed(format!("Failed to bind ProxyJump local bridge: {e}"))
+    })?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| {
+            DbError::connection_failed(format!("Failed to read ProxyJump bridge address: {e}"))
+        })?
+        .port();
+
+    std::thread::Builder::new()
+        .name("dbflux-ssh-jump".to_string())
+        .spawn(move || {
+            let Ok((local_stream, _)) = listener.accept() else {
+                return;
+            };
+            // Drop the listener immediately so only our single downstream
+            // session can ever connect to this bridge.
+            drop(listener);
+
+            jump_session.set_blocking(false);
+            let Ok(mut conn) = ForwardingConnection::new(local_stream, channel) else {
+                return;
+            };
+            while !conn.closed {
+                let activity = conn.poll(
+                    |channel, data| channel.write_all(data),
+                    |client, data| client.write_all(data),
+                );
+                adaptive_sleep(activity, true);
+            }
+        })
+        .map_err(|e| {
+            DbError::connection_failed(format!("Failed to spawn ProxyJump bridge thread: {e}"))
+        })?;
+
+    TcpStream::connect(("127.0.0.1", local_port)).map_err(|e| {
+        DbError::connection_failed(format!("Failed to connect to ProxyJump bridge: {e}"))
+    })
+}
+
+/// Walks the `ProxyJump` chain to the first hop whose host key is not yet
+/// recorded (or the final target if every jump hop is already known), returning
+/// that hop's handshaked `Session` and resolved `(host, port)`.
+fn dial_first_untrusted_hop(
+    config: &SshTunnelConfig,
+) -> Result<(Session, SshTunnelConfig), DbError> {
+    let plan = resolve_dial_plan(config)?;
+    let mut upstream: Option<Session> = None;
+
+    for hop in &plan.jump_hops {
+        let session = dial_and_handshake_hop(upstream.take(), hop)?;
+        match host_key::verify_host_key_typed(&session, &hop.host, hop.port, None)? {
+            Ok(()) => {
+                authenticate_session(
+                    &session,
+                    hop,
+                    SshCredentials {
+                        secret: None,
+                        private_key: None,
+                    },
+                )?;
+                upstream = Some(session);
+            }
+            Err(SshHostKeyError::Unknown { .. }) => {
+                return Ok((session, hop.clone()));
+            }
+            Err(other) => {
+                return Err(other.into());
+            }
+        }
+    }
+
+    let session = dial_and_handshake_hop(upstream, &plan.target)?;
+    Ok((session, plan.target))
 }
 
 /// Reads the host key the server named by `config` presents, without pinning
 /// it, so a caller can show the fingerprint before deciding to trust it (C1).
 pub fn fetch_host_key_fingerprint(config: &SshTunnelConfig) -> Result<String, DbError> {
-    let (session, _) = dial_and_handshake(config)?;
+    let (session, _) = dial_first_untrusted_hop(config)?;
     host_key::session_fingerprint(&session)
 }
 
@@ -629,7 +815,7 @@ pub fn enroll_host_key(
     config: &SshTunnelConfig,
     expected_fingerprint: Option<&str>,
 ) -> Result<EnrolledHostKey, DbError> {
-    let (session, resolved) = dial_and_handshake(config)?;
+    let (session, resolved) = dial_first_untrusted_hop(config)?;
     let (key, _) = session.host_key().ok_or_else(|| {
         DbError::connection_failed("SSH server did not present a host key".to_string())
     })?;
@@ -1162,19 +1348,38 @@ mod resolve_for_dial_tests {
     }
 
     #[test]
-    fn proxy_jump_error_names_the_directive_and_never_dials() {
+    fn proxy_jump_resolves_hops_and_cycle_fails_closed_before_dialing() {
         let fixture = Fixture::new();
         fixture.write_ssh_config(
-            "Host via\n  HostName bastion.example.com\n  ProxyJump jump.example.com\n",
+            concat!(
+                "Host bastion\n  HostName 127.0.0.1\n  Port 2222\n  User jumpuser\n  IdentityFile ~/.ssh/id_bastion\n",
+                "Host via\n  HostName target.internal\n  User targetuser\n  ProxyJump bastion\n",
+                "Host loop-a\n  ProxyJump loop-b\n",
+                "Host loop-b\n  ProxyJump loop-a\n",
+            ),
         );
         let config = aliased_tunnel("via", None);
 
-        let message = resolve_for_dial_in(&config, "alice", &fixture.home())
+        let plan = resolve_dial_plan_in(&config, "alice", &fixture.home()).unwrap();
+        assert_eq!(plan.jump_hops.len(), 1);
+        assert_eq!(plan.jump_hops[0].host, "127.0.0.1");
+        assert_eq!(plan.jump_hops[0].port, 2222);
+        assert_eq!(plan.jump_hops[0].user, "jumpuser");
+        assert_eq!(
+            plan.jump_hops[0].auth_method,
+            SshAuthMethod::PrivateKey {
+                key_path: Some(fixture.home().join(".ssh/id_bastion")),
+            }
+        );
+        assert_eq!(plan.target.host, "target.internal");
+        assert_eq!(plan.target.port, 22);
+        assert_eq!(plan.target.user, "targetuser");
+
+        let loop_config = aliased_tunnel("loop-a", None);
+        let message = resolve_dial_plan_in(&loop_config, "alice", &fixture.home())
             .unwrap_err()
             .to_string();
-
-        assert!(message.contains("ProxyJump"), "got: {message}");
-        assert!(message.contains("does not support"), "got: {message}");
+        assert!(message.contains("cycle"), "got: {message}");
         assert!(!message.contains("Failed to connect"), "got: {message}");
     }
 

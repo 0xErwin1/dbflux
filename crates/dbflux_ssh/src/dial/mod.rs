@@ -107,7 +107,7 @@ impl SshStreamDialer {
     ) -> Result<Self, DbError> {
         let resolved = resolve_for_dial(config)?;
         let session = flatten_establish_error(establish_session_with_expected_key(
-            &resolved,
+            config,
             credentials,
             pinned_fingerprint,
         ))?;
@@ -143,8 +143,14 @@ impl SshStreamDialer {
     ) -> Result<Self, DbError> {
         let resolved = resolve_for_dial(config)?;
         let session = flatten_establish_error(establish_session_verified(
-            &resolved,
+            config,
             credentials,
+            |session, host, port| {
+                let (key, _) = session.host_key().ok_or_else(|| {
+                    DbError::connection_failed("SSH server did not present a host key".to_string())
+                })?;
+                host_key::verify_host_key_at_typed(known_hosts, host, port, key, None)
+            },
             |session, host, port| {
                 let (key, _) = session.host_key().ok_or_else(|| {
                     DbError::connection_failed("SSH server did not present a host key".to_string())

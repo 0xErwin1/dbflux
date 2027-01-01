@@ -310,6 +310,7 @@ fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
     let session = crate::flatten_establish_error(crate::establish_session_verified(
         &sshd.config(),
         crate::SshCredentials::default(),
+        |_, _, _| Ok(Ok(())),
         |session, host, port| {
             let (key, _) = session.host_key().unwrap();
             host_key::verify_host_key_at_typed(
