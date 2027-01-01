@@ -1163,12 +1163,15 @@ pub fn save_proxy_profile_at(
     save_proxy_profile_to(&repo, profile)
 }
 
-/// Deletes the proxy profile row `id` and, by cascade, its auth row.
+/// Deletes the proxy profile row `id` and, by cascade, its auth row, and
+/// clears the id from the connection profiles that name it, in one step.
 pub fn delete_proxy_profile(
     runtime: &StorageRuntime,
     id: uuid::Uuid,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    runtime.proxy_profiles().delete(&id.to_string())
+    runtime
+        .proxy_profiles()
+        .delete_and_clear_references(&id.to_string())
 }
 
 /// [`delete_proxy_profile`] through a connection of its own to `db_path`.
@@ -1177,7 +1180,7 @@ pub fn delete_proxy_profile_at(
     id: uuid::Uuid,
 ) -> Result<(), dbflux_storage::error::StorageError> {
     dbflux_storage::repositories::proxy_profiles::ProxyProfileRepository::open_at(db_path)?
-        .delete(&id.to_string())
+        .delete_and_clear_references(&id.to_string())
 }
 
 /// The proxy profile `id` from the database at `db_path`, read through a
@@ -1283,7 +1286,9 @@ pub fn delete_ssh_tunnel(
     runtime: &StorageRuntime,
     id: uuid::Uuid,
 ) -> Result<(), dbflux_storage::error::StorageError> {
-    runtime.ssh_tunnels().delete(&id.to_string())
+    runtime
+        .ssh_tunnels()
+        .delete_and_clear_references(&id.to_string())
 }
 
 /// [`delete_ssh_tunnel`] through a connection of its own to `db_path`.
@@ -1292,7 +1297,7 @@ pub fn delete_ssh_tunnel_at(
     id: uuid::Uuid,
 ) -> Result<(), dbflux_storage::error::StorageError> {
     dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository::open_at(db_path)?
-        .delete(&id.to_string())
+        .delete_and_clear_references(&id.to_string())
 }
 
 /// The repository upsert writes the profile row and its auth row in one

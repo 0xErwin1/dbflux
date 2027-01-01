@@ -413,8 +413,8 @@ fn deleting_a_referenced_proxy_clears_the_profile_and_removes_the_row(cx: &mut T
 }
 
 /// The other order, which the writer never produces but a slow background
-/// step could: the row delete lands first and leaves the stored reference as
-/// it is, then the profile save clears it.
+/// step could: the row delete lands first and clears the stored reference
+/// with it, then the profile save writes the same null.
 #[gpui::test]
 fn the_row_delete_landing_before_the_profile_save_ends_the_same(cx: &mut TestAppContext) {
     let fixture = fixture(cx);
@@ -436,11 +436,7 @@ fn the_row_delete_landing_before_the_profile_save_ends_the_same(cx: &mut TestApp
     });
     dbflux_app::config_loader::delete_proxy_profile_at(&path, proxy_profile.id)
         .expect("the delete lands first");
-    assert_eq!(
-        stored(&fixture, cx).profiles[0].proxy_profile_id,
-        Some(proxy_profile.id),
-        "the delete of the row rewrites no profile"
-    );
+    assert_eq!(stored(&fixture, cx).profiles[0].proxy_profile_id, None);
 
     run(&fixture, cx, |state| state.remove_proxy(0));
     cx.run_until_parked();

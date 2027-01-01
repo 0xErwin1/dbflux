@@ -218,3 +218,57 @@ fn a_reference_resolves_when_the_piece_arrives_without_a_new_edit() {
             .is_some()
     );
 }
+
+/// The delete the person asks for here clears the id from the connections in
+/// the same step, so no later write has to succeed for the reference to go.
+#[test]
+fn a_delete_asked_for_here_clears_the_references_with_it() {
+    let runtime = StorageRuntime::in_memory().expect("runtime");
+    let tunnel = SshTunnelProfileDto::new(
+        Uuid::new_v4(),
+        "tunnel".into(),
+        "ssh.example".into(),
+        22,
+        "user".into(),
+    );
+    runtime
+        .ssh_tunnels()
+        .insert(&tunnel, None)
+        .expect("insert the tunnel");
+    let mut uses_it = ConnectionProfileDto::new(Uuid::new_v4(), "uses it".into());
+    uses_it.ssh_tunnel_profile_id = Some(tunnel.id.clone());
+    uses_it.proxy_profile_id = Some("gone".into());
+    let other = profile_from_elsewhere();
+    let profiles = runtime.connection_profiles();
+    profiles.insert(&uses_it).expect("insert the profile");
+    profiles.insert(&other).expect("insert the other profile");
+
+    runtime
+        .ssh_tunnels()
+        .delete_and_clear_references(&tunnel.id)
+        .expect("delete the tunnel");
+
+    let read = |id: &str| {
+        profiles
+            .get(id)
+            .expect("read")
+            .expect("the profile is kept")
+    };
+    assert!(
+        runtime
+            .ssh_tunnels()
+            .get(&tunnel.id)
+            .expect("read")
+            .is_none()
+    );
+    assert_eq!(read(&uses_it.id).ssh_tunnel_profile_id, None);
+    assert_eq!(read(&uses_it.id).proxy_profile_id, Some("gone".into()));
+    assert_eq!(named_ids(&read(&other.id)), named_ids(&other));
+
+    runtime
+        .proxy_profiles()
+        .delete_and_clear_references("gone")
+        .expect("clear the proxy");
+    assert_eq!(read(&uses_it.id).proxy_profile_id, None);
+    assert_eq!(named_ids(&read(&other.id)), named_ids(&other));
+}
