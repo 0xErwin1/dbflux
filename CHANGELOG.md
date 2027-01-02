@@ -32,7 +32,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
-* **Large results from external drivers** — A result over 16 MiB from an RPC driver closed the connection and every session on it. It now arrives in fragments, up to 1 GiB, with driver RPC 1.14. An older client, or a larger result, gets an error that gives the size and the limit, and the connection stays open. See `docs/DRIVER_RPC_PROTOCOL.md`
+* **Large results from external drivers** — A result over 16 MiB from an RPC driver closed the connection and every session on it. It now arrives in fragments, up to 1 GiB, when DBFlux and the driver both support driver RPC 1.14. For a larger result, or an older DBFlux, the driver answers with the size and the limit and the connection stays open. A third-party driver has to send its responses with `send_driver_response` for either to apply. See `docs/DRIVER_RPC_PROTOCOL.md`
 * **Less memory for large results** — The result grid keeps each text value once instead of twice. Its cells take about 40% less memory in a result of short texts
 * **Docs site tools in Chrome** — The docs site now registers its WebMCP tools (`search_docs`, `read_docs_page`, `open_docs_page`) on `document.modelContext`, where Chrome provides WebMCP. They were looked up only on `navigator.modelContext`, so Chrome agents saw none of them
 * **Checkboxes and choice groups look like the rest of the app** — The chart list in **Add panel**, the Y-column picker, the table list of the migration wizard, the schema comparison, the metric dimensions, the SQL preview options and the choices in the secret store dialogs now use the app's cut shapes, and so do the buttons of the SQL preview and of the schema comparison. The SQL preview option labels are now clickable
