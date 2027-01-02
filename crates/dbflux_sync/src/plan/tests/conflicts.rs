@@ -562,6 +562,7 @@ fn a_first_sync_is_counted_and_a_preview_needs_no_tracking() {
             unread: &[],
             position: 4,
             choice_understood: true,
+            not_understood: &[],
         },
         &Local {
             snapshot: &snapshot,

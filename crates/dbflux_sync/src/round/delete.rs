@@ -44,6 +44,9 @@ impl<S: CopyStore> Run<'_, S> {
         }
 
         for kind in self.deleting()? {
+            if self.is_held(kind) {
+                continue;
+            }
             // Its open commits are decided: the choice took a later place.
             self.settle()?;
             let (targets, unread_later) = self.targets(kind)?;
@@ -189,7 +192,7 @@ impl<S: CopyStore> Run<'_, S> {
             if self.choice_moved() {
                 self.ask_choice()?;
             }
-            if !self.choice_understood || !self.deleting()?.contains(&kind) {
+            if !self.choice_understood || self.is_held(kind) || !self.deleting()?.contains(&kind) {
                 self.held_deletions.retain(|held| held.collection != kind);
                 return Ok(false);
             }

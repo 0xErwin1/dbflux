@@ -169,10 +169,6 @@ impl Choices {
         self.legacy.unwrap_or_default()
     }
 
-    pub(crate) fn legacy_saved(&self) -> Option<Preferences> {
-        self.legacy
-    }
-
     /// Whether both say the same choice, whether or not a record saved it.
     pub(crate) fn same_choice(&self, other: &Self) -> bool {
         self.legacy() == other.legacy() && self.own == other.own
@@ -305,6 +301,32 @@ pub fn kind_steps(
             .map(|collection| (collection, step))
     })
     .collect()
+}
+
+/// The steps of the kinds whose choice the record `record_id` holds, now that
+/// it says `body`.
+pub(crate) fn steps_of_record(
+    record_id: &str,
+    body: &Body,
+    enabled: &[EnabledCollection],
+) -> Vec<(SyncCollection, KindStep)> {
+    SyncCollection::ALL
+        .into_iter()
+        .filter_map(|collection| {
+            let record = ChoiceRecord::for_kind(collection.name());
+            if record.id() != record_id {
+                return None;
+            }
+            let mut choices = Choices::default();
+            choices.apply(record, body);
+            let here = enabled
+                .iter()
+                .find(|kind| kind.collection == collection)
+                .map(|kind| (kind.generation, kind.first_sync_done));
+
+            step_for(choices.of(collection), here).map(|step| (collection, step))
+        })
+        .collect()
 }
 
 /// The kinds this device is deleting from the server: on here with an older

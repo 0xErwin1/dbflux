@@ -103,7 +103,9 @@ pub(super) fn read(
         }
         match decode(collection, id, record, local.snapshot, kinds) {
             // A deletion may come from a kind turned off: it is asked for again.
-            Ok(None) if !choice_understood => read.unread.push(record_id),
+            Ok(None) if !choice_understood || incoming.not_understood.contains(&collection) => {
+                read.unread.push(record_id);
+            }
             Ok(body) => {
                 read.settled.push(record_id);
                 keep(&mut read, id, signed(record.version), collection, body)?;

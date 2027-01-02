@@ -8,8 +8,7 @@ use dbflux_storage::{
 use dbflux_sync_client::{ApiError, CopyStore, FlowError, Refusal};
 
 use super::{ChoiceError, Preview};
-use crate::body::Body;
-use crate::choice::Choices;
+use crate::choice::{ChoiceRecord, Choices, choice_records};
 use crate::round::{PASSES, RoundError, Run};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -36,6 +35,10 @@ impl<S: CopyStore> Run<'_, S> {
             // offered.
             if self.both_off(kind.collection) {
                 continue;
+            }
+            let record = ChoiceRecord::for_kind(kind.collection.name());
+            if let Some(error) = self.why_held(record) {
+                return Err(error);
             }
             let theirs = account.of(kind.collection);
             if !theirs.on {
@@ -66,26 +69,7 @@ impl<S: CopyStore> Run<'_, S> {
             }
             return Err(error);
         }
-        let records: Vec<PreferenceRecord> = match self.account.legacy_saved() {
-            Some(preferences) => {
-                let body = Body::Preferences(preferences);
-                vec![PreferenceRecord {
-                    record_id: crate::body::PREFERENCES_ID.to_string(),
-                    state: PreferencesState {
-                        version: i64::try_from(
-                            self.choice_versions
-                                .get(&crate::choice::ChoiceRecord::Shared)
-                                .copied()
-                                .unwrap_or(0),
-                        )
-                        .unwrap_or(i64::MAX),
-                        digest: body.digest()?,
-                        body: String::from_utf8_lossy(&body.encode()?).into_owned(),
-                    },
-                }]
-            }
-            None => Vec::new(),
-        };
+        let records = self.followed_records()?;
 
         // In the write that turns the kinds on, so that no query goes up under
         // a name that the review said it would lose.
@@ -104,9 +88,32 @@ impl<S: CopyStore> Run<'_, S> {
         Ok(turned_on)
     }
 
+    /// Every choice record the account has and this device understood, as it is
+    /// saved.
+    fn followed_records(&self) -> Result<Vec<PreferenceRecord>, ChoiceError> {
+        let mut records = Vec::new();
+        for record in choice_records(&self.choice_kinds) {
+            let version = self.choice_versions.get(&record).copied().unwrap_or(0);
+            if version == 0 || self.why_held(record).is_some() {
+                continue;
+            }
+            let body = record.body(&self.account);
+            records.push(PreferenceRecord {
+                record_id: record.id(),
+                state: PreferencesState {
+                    version: i64::try_from(version).unwrap_or(i64::MAX),
+                    digest: body.digest()?,
+                    body: String::from_utf8_lossy(&body.encode()?).into_owned(),
+                },
+            });
+        }
+
+        Ok(records)
+    }
+
     fn choice_version(&self) -> u64 {
         self.choice_versions
-            .get(&crate::choice::ChoiceRecord::Shared)
+            .get(&ChoiceRecord::Shared)
             .copied()
             .unwrap_or(0)
     }

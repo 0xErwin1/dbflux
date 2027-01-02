@@ -194,6 +194,7 @@ impl<S: CopyStore> Run<'_, S> {
             let space_id = self.space_id.to_string();
             let choice_kinds = self.choice_kinds.clone();
             let directions = self.directions.clone();
+            let not_understood: Vec<&'static str> = self.not_understood.keys().copied().collect();
             let mut planned = plan_with_kinds(
                 &Incoming {
                     space_id: &space_id,
@@ -201,6 +202,7 @@ impl<S: CopyStore> Run<'_, S> {
                     unread: &unread,
                     position,
                     choice_understood: self.choice_understood,
+                    not_understood: &not_understood,
                 },
                 &Local {
                     snapshot: &snapshot,
