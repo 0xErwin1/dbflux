@@ -60,6 +60,69 @@ fn a_profile_whose_driver_nobody_describes_says_which_and_who_did_not() {
     assert!(message.contains("this build does not have it"));
 }
 
+#[cfg(feature = "mcp")]
+#[test]
+fn ai_permissions_are_saved_for_the_listed_connection_of_its_machine() {
+    let mut state = state();
+    for id in ["m1", "m2"] {
+        state
+            .storage_runtime
+            .linked_machines()
+            .upsert(
+                &dbflux_storage::repositories::linked_machines::LinkedMachineDto {
+                    id: id.to_string(),
+                    display_name: id.to_string(),
+                    host: "vps.example.com".to_string(),
+                    port: 22,
+                    user: "operator".to_string(),
+                    identity_file: None,
+                    remote_socket_path: "/run/dbflux/operator.sock".to_string(),
+                    pinned_fingerprint: None,
+                    enrollment: "unenrolled".to_string(),
+                },
+            )
+            .expect("link a machine");
+        state.replace_remote_profiles(id, id, vec![summary("p1", "postgres")]);
+    }
+    let first = state.remote_profiles().for_machine("m1")[0].local_id;
+    let second = state.remote_profiles().for_machine("m2")[0].local_id;
+    let governance = dbflux_core::ConnectionMcpGovernance {
+        enabled: true,
+        policy_bindings: vec![dbflux_core::ConnectionMcpPolicyBinding {
+            actor_id: "claude".to_string(),
+            role_ids: vec!["reader".to_string()],
+            policy_ids: Vec::new(),
+        }],
+    };
+
+    state
+        .set_remote_mcp_governance(first, Some(&governance))
+        .expect("save the permissions");
+
+    assert_eq!(
+        state
+            .storage_runtime
+            .machine_mcp()
+            .get("m1", "p1")
+            .expect("read the stored row"),
+        Some(governance.clone()),
+        "stored under the connection's id on its machine"
+    );
+    assert_eq!(state.remote_mcp_governance(first), Ok(Some(governance)));
+    assert_eq!(state.remote_mcp_governance(second), Ok(None));
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn ai_permissions_need_a_connection_a_machine_lists() {
+    let state = state();
+    let unknown = uuid::Uuid::from_u128(7);
+    let refusal = format!("no linked machine lists the connection {unknown}");
+
+    assert_eq!(state.remote_mcp_governance(unknown), Err(refusal.clone()));
+    assert_eq!(state.set_remote_mcp_governance(unknown, None), Err(refusal));
+}
+
 fn described(id: &str, display_name: &str) -> dbflux_core::DriverMetadata {
     dbflux_core::DriverMetadataBuilder::new(
         id,

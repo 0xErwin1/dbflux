@@ -39,6 +39,7 @@ pub mod hook_definitions;
 pub mod hook_environment;
 pub mod keybinding_overrides;
 pub mod linked_machines;
+pub mod machine_mcp;
 pub mod proxy_auth;
 pub mod proxy_profiles;
 pub mod script_roots;
