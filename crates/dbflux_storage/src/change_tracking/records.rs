@@ -224,6 +224,28 @@ pub(super) fn count(conn: &Connection, collection: SyncCollection) -> Result<usi
     Ok(usize::try_from(count).unwrap_or_default())
 }
 
+/// Whether a record of `collection` with this id is stored here, tracked or
+/// not: the question a reference that may be missing asks.
+pub(super) fn has(
+    conn: &Connection,
+    collection: SyncCollection,
+    id: &str,
+) -> Result<bool, StorageError> {
+    let definition = collection.definition();
+    let here: bool = conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE {id} = ?1 AND {filter})",
+            table = definition.table,
+            id = definition.id_column,
+            filter = definition.filter(definition.table),
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+
+    Ok(here)
+}
+
 /// [`read`] with the digest of each state, for a tracked collection.
 pub(super) fn read_tracked(
     conn: &Connection,

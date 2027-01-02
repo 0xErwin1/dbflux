@@ -283,6 +283,15 @@ impl ChangeTracking {
         records::count(&self.conn, collection)
     }
 
+    /// Whether a record of `collection` with this id is stored here, tracked
+    /// or not. It is the question a reference that may be missing asks: an id
+    /// that names nothing here answers `false`, and the same question answers
+    /// `true` once the record arrives, without a new edit of the item that
+    /// names it.
+    pub fn has(&self, collection: SyncCollection, id: &str) -> Result<bool, StorageError> {
+        records::has(&self.conn, collection, id)
+    }
+
     /// How far into the feed the applied changes go, 0 while tracking is off.
     /// One position for every kind: forgetting or enabling a kind leaves it
     /// where it is, so the first sync of that kind has to read from 0 itself.

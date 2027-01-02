@@ -21,8 +21,10 @@
 //! A connection profile is one write of its own: the profile that changed with
 //! all its child rows in one transaction, or the delete of its row. Because
 //! every kind of write shares this queue, a profile is stored after the proxy
-//! or tunnel row that was requested before it, which its foreign keys need,
-//! and no write has to wait for another. A stored profile hands the connection
+//! or tunnel row that was requested before it, and no write has to wait for
+//! another. A profile is stored even when the save of the piece it names
+//! failed: it keeps the id, and connecting reports that the piece was not
+//! found until it is saved. A stored profile hands the connection
 //! tree to the tree writer again, since the tree stores a folder item only once
 //! the profile row exists, and a caller that waits for the outcome gets it
 //! from [`crate::profile_writes`].
