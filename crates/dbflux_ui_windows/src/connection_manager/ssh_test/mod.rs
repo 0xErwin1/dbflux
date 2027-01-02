@@ -341,7 +341,21 @@ impl ConnectionManagerWindow {
     /// The Trust this host action of the unknown-host banner: pins the host
     /// key, accepting only the fingerprint the banner showed (C1's
     /// show-then-pin flow), then tests again to prove the tunnel connects.
+    #[allow(clippy::result_large_err)]
     pub(super) fn trust_ssh_host_key(&mut self, cx: &mut Context<Self>) {
+        self.trust_ssh_host_key_with(cx, |target, shown, secret| {
+            dbflux_ssh::trust_presented_host_key_with_secret(&target, &shown, secret.as_deref())
+                .map(|_| ())
+        });
+    }
+
+    fn trust_ssh_host_key_with(
+        &mut self,
+        cx: &mut Context<Self>,
+        trust: impl FnOnce(SshTunnelConfig, String, Option<String>) -> Result<(), dbflux_core::DbError>
+        + Send
+        + 'static,
+    ) {
         let Some(banner) = self.visible_ssh_host_key_banner(cx).cloned() else {
             return;
         };
@@ -357,10 +371,12 @@ impl ConnectionManagerWindow {
         let this = cx.entity().clone();
         let shown = banner.refusal.presented.clone();
         let target = banner.target.clone();
-
+        let ssh_secret = self
+            .effective_ssh_test_target(cx)
+            .and_then(|(_, secret)| secret);
         let task = cx
             .background_executor()
-            .spawn(async move { dbflux_ssh::trust_presented_host_key(&target, &shown) });
+            .spawn(async move { trust(target, shown, ssh_secret) });
 
         cx.spawn(async move |_this, cx| {
             let result = task.await;

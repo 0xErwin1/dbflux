@@ -148,6 +148,40 @@ fn apply_outcome(
     });
 }
 
+/// The trust action passes the current inline SSH private-key passphrase to
+/// the trust operation, not merely to target construction.
+#[gpui::test]
+#[allow(clippy::result_large_err)]
+fn trust_ssh_host_key_passes_the_inline_private_key_passphrase(cx: &mut TestAppContext) {
+    use std::sync::{Arc, Mutex};
+
+    let (manager, window) = open_inline_ssh_form(cx, "bastion.example.com", "22");
+    show_refusal(&manager, window, unknown_refusal("bastion.example.com"));
+    let received = Arc::new(Mutex::new(None));
+    let received_by_operation = received.clone();
+
+    window.update(|window, cx| {
+        manager.update(cx, |manager, cx| {
+            manager.access.ssh_auth_method = SshAuthSelection::PrivateKey;
+            manager
+                .access
+                .input_ssh_key_passphrase
+                .update(cx, |input, cx| {
+                    input.set_value("test-only-key-passphrase", window, cx);
+                });
+            manager.trust_ssh_host_key_with(cx, move |_target, _shown, secret| {
+                *received_by_operation.lock().unwrap() = Some(secret);
+                Ok(())
+            });
+        });
+    });
+
+    window.run_until_parked();
+    assert_eq!(
+        *received.lock().unwrap(),
+        Some(Some("test-only-key-passphrase".to_string()))
+    );
+}
 /// The unknown-host outcome shows the approved banner with its presented
 /// fingerprint and the Trust this host action — never the raw error line —
 /// and offers no Open Settings.

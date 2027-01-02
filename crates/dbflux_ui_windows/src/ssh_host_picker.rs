@@ -376,20 +376,30 @@ mod tests {
     fn unsupported_host_is_marked_and_its_alias_stays_selectable() {
         let fixture = FixtureDir::new("unsupported");
         fixture.write_config(
-            "Host bastion\n  HostName bastion.example.com\n  ProxyJump jump.example.com\n",
+            "Host via-jump\n  HostName target.example.com\n  ProxyJump jump.example.com\n\nHost bastion\n  HostName bastion.example.com\n  ProxyCommand nc -w 1 %h %p\n",
         );
 
         let snapshot = load_ssh_hosts(fixture.path(), &fixture.home());
-
+        assert_eq!(snapshot.hosts[0].unsupported, None);
         assert_eq!(
-            snapshot.hosts[0].unsupported,
-            Some(UnsupportedDirective::ProxyJump)
+            snapshot.hosts[1].unsupported,
+            Some(UnsupportedDirective::ProxyCommand)
         );
+
         let items = ssh_config_host_items(&snapshot);
-        assert!(items[1].label.contains("ProxyJump"), "{}", items[1].label);
+        assert!(
+            !items[1].label.contains("unsupported"),
+            "{}",
+            items[1].label
+        );
+        assert!(
+            items[2].label.contains("ProxyCommand"),
+            "{}",
+            items[2].label
+        );
         // S5: the host stays selectable — the connect path reports the
         // directive; the picker only marks it.
-        assert_eq!(items[1].value, "bastion");
+        assert_eq!(items[2].value, "bastion");
         assert_eq!(
             snapshot
                 .host(Some("bastion"))

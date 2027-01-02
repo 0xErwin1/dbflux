@@ -187,9 +187,12 @@ el `IdentityFile` que ese host indique, o el SSH agent y las claves por defecto
 si no indica ninguna. `Include`, `Match` y los tokens `%h`, `%r` y `%d` dentro
 de un `IdentityFile` se resuelven como los resuelve OpenSSH.
 
-Un host cuya configuración necesite `ProxyJump` o `ProxyCommand` aparece en la
-lista con una marca: DBFlux no puede alcanzarlo, y la conexión falla con ese
-motivo en lugar de conectar directamente al bastión. Las claves de host se
+Los hosts cuya configuración usa `ProxyJump` se resuelven y conectan a través de
+cada salto bastión (incluidas cadenas multisalto y `ProxyJump none`),
+verificando la clave de host y las credenciales de cada salto. Un host cuya
+configuración necesite `ProxyCommand` aparece en la lista con una marca: DBFlux
+no puede alcanzarlo, y la conexión falla con ese motivo en lugar de conectar
+directamente al destino. Las claves de host se
 siguen verificando contra el almacén propio de DBFlux en su directorio de
 datos, no contra tu `~/.ssh/known_hosts`, así que un host al que llevas años
 llegando desde una terminal igual te pide confirmar su clave la primera vez.

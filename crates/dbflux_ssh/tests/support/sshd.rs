@@ -14,14 +14,14 @@ use dbflux_core::{SshAuthMethod, SshTunnelConfig};
 /// authorized key and a pinned host key. The tests that use it are ignored
 /// because they need `sshd` and `ssh-keygen` on the machine; run them with
 /// `cargo nextest run -p dbflux_ssh --run-ignored all`.
-pub(super) struct Sshd {
-    pub(super) child: Child,
-    pub(super) port: u16,
-    pub(super) directory: tempfile::TempDir,
-    pub(super) fingerprint: String,
+pub(crate) struct Sshd {
+    pub(crate) child: Child,
+    pub(crate) port: u16,
+    pub(crate) directory: tempfile::TempDir,
+    pub(crate) fingerprint: String,
 }
 
-pub(super) fn locate(program: &str) -> PathBuf {
+pub(crate) fn locate(program: &str) -> PathBuf {
     let candidates = [
         "/run/current-system/sw/bin",
         "/usr/sbin",
@@ -41,7 +41,7 @@ pub(super) fn locate(program: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("{program} is needed for this test and was not found"))
 }
 
-pub(super) fn run_keygen(path: &Path, comment: &str) {
+pub(crate) fn run_keygen(path: &Path, comment: &str) {
     let status = Command::new(locate("ssh-keygen"))
         .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
         .arg(path)
@@ -51,7 +51,7 @@ pub(super) fn run_keygen(path: &Path, comment: &str) {
     assert!(status.success(), "ssh-keygen failed");
 }
 
-pub(super) fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -60,7 +60,7 @@ pub(super) fn free_port() -> u16 {
 }
 
 impl Sshd {
-    pub(super) fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         run_keygen(&root.join("host_key"), "host");
@@ -109,7 +109,7 @@ impl Sshd {
         }
     }
 
-    pub(super) fn config(&self) -> SshTunnelConfig {
+    pub(crate) fn config(&self) -> SshTunnelConfig {
         SshTunnelConfig {
             host: "127.0.0.1".to_string(),
             port: self.port,
@@ -121,7 +121,7 @@ impl Sshd {
         }
     }
 
-    pub(super) fn known_hosts(&self) -> PathBuf {
+    pub(crate) fn known_hosts(&self) -> PathBuf {
         self.directory.path().join("known_hosts")
     }
 }
@@ -134,7 +134,7 @@ impl Drop for Sshd {
 }
 
 /// A target that echoes one connection's bytes back.
-pub(super) fn echo_target() -> (u16, thread::JoinHandle<()>) {
+pub(crate) fn echo_target() -> (u16, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {

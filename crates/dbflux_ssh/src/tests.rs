@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn proxy_jump_pending_write_retries_after_would_block_without_dropping_bytes() {
+    use std::io;
+
+    let mut pending = b"jump payload".to_vec();
+    let mut accepted = Vec::new();
+    let mut block_once = true;
+
+    let moved = super::flush_pending(&mut pending, |bytes| {
+        if block_once {
+            block_once = false;
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let count = bytes.len().min(4);
+        accepted.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    })
+    .unwrap();
+
+    assert!(!moved);
+    assert_eq!(pending, b"jump payload");
+
+    let moved = super::flush_pending(&mut pending, |bytes| {
+        let count = bytes.len().min(4);
+        accepted.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    })
+    .unwrap();
+
+    assert!(moved);
+    assert!(pending.is_empty());
+    assert_eq!(accepted, b"jump payload");
+}
+
 /// How long a test waits for the peer to have served its dial.
 const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -88,20 +122,18 @@ fn open_tunnel_with_a_pin_dials_the_server_like_the_unpinned_open() {
 /// fingerprint; an absent pin selects the unpinned one, as before.
 #[test]
 fn a_pin_selects_the_pinned_establisher_and_an_absent_pin_the_unpinned_one() {
-    let config = peer_config(22);
+    let plan = resolve_dial_plan(&peer_config(22)).unwrap();
     let pin = "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk";
-
-    let pinned = establish_session_for_pin(
-        &config,
+    let pinned = establish_session_for_plan_pin(
+        &plan,
         Some("secret"),
         Some(pin),
         |_, _| "unpinned".to_string(),
         |_, secret, fingerprint| format!("pinned:{secret:?}:{fingerprint}"),
     );
     assert_eq!(pinned, format!("pinned:Some(\"secret\"):{pin}"));
-
-    let unpinned = establish_session_for_pin(
-        &config,
+    let unpinned = establish_session_for_plan_pin(
+        &plan,
         Some("secret"),
         None,
         |_, secret| format!("unpinned:{secret:?}"),

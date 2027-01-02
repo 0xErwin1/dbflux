@@ -17,7 +17,7 @@ use crate::SshCredentials;
 use crate::host_key;
 
 #[path = "../../tests/support/sshd.rs"]
-mod sshd;
+pub(crate) mod sshd;
 use sshd::{Sshd, echo_target, free_port, run_keygen};
 
 // --- the bridge, against a stand-in for the channel --------------------------
@@ -82,6 +82,22 @@ impl Write for FakeRemote {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::JumpRemote for FakeRemote {
+    fn remote_eof(&self) -> bool {
+        self.state().inbound_ended
+    }
+
+    fn send_remote_eof(&mut self) -> io::Result<()> {
+        self.state().eof_sent = true;
+        Ok(())
+    }
+
+    fn close_remote(&mut self) -> io::Result<()> {
+        self.state().closed = true;
         Ok(())
     }
 }
@@ -177,6 +193,72 @@ fn the_end_of_the_callers_stream_is_passed_on_and_the_end_of_the_remote_is_passe
     peer.read_to_end(&mut everything).unwrap();
     assert_eq!(everything, b"last words");
     assert!(remote.state().closed, "the channel is released");
+}
+
+#[test]
+fn proxy_jump_bridge_retries_backpressured_write_and_propagates_both_half_closes() {
+    let remote = FakeRemote::with_capacity(0);
+    let (bridge_socket, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    bridge_socket.set_nonblocking(true).unwrap();
+    let mut bridge = crate::JumpBridge::new(
+        remote.clone(),
+        bridge_socket,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+
+    peer.write_all(b"request").unwrap();
+    peer.shutdown(Shutdown::Write).unwrap();
+    for _ in 0..20 {
+        bridge.step();
+    }
+    assert_eq!(bridge.to_remote, b"request");
+    assert!(!remote.state().eof_sent, "EOF waits for queued bytes");
+    assert!(!bridge.released, "backpressure does not release the bridge");
+
+    remote.state().write_capacity = usize::MAX;
+    pump_jump_until(&mut bridge, |_| remote.state().eof_sent);
+    assert_eq!(remote.state().sent, b"request");
+
+    remote.state().inbound.extend(b"reply");
+    remote.state().inbound_ended = true;
+    pump_jump_until(&mut bridge, |bridge| bridge.released);
+
+    let mut reply = Vec::new();
+    peer.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, b"reply");
+    assert!(remote.state().closed, "the remote channel is released");
+}
+
+fn pump_jump_until(
+    bridge: &mut crate::JumpBridge<FakeRemote, UnixStream>,
+    mut done: impl FnMut(&crate::JumpBridge<FakeRemote, UnixStream>) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(bridge) {
+        assert!(
+            Instant::now() < deadline,
+            "the ProxyJump bridge did not converge"
+        );
+        bridge.step();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn proxy_jump_bridge_releases_when_its_downstream_session_is_dropped() {
+    let remote = FakeRemote::with_capacity(usize::MAX);
+    let (bridge_socket, _peer) = UnixStream::pair().unwrap();
+    bridge_socket.set_nonblocking(true).unwrap();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut bridge = crate::JumpBridge::new(remote.clone(), bridge_socket, cancelled.clone());
+    let (client, _peer) = UnixStream::pair().unwrap();
+    drop(crate::CancelOnDrop::new(client, cancelled.clone()));
+
+    bridge.step();
+
+    assert!(bridge.released);
+    assert!(remote.state().closed);
 }
 
 #[test]
@@ -310,6 +392,7 @@ fn the_listener_check_sees_the_desktop_tunnel_bind_a_port() {
     let session = crate::flatten_establish_error(crate::establish_session_verified(
         &sshd.config(),
         crate::SshCredentials::default(),
+        |_, _, _| Ok(Ok(())),
         |session, host, port| {
             let (key, _) = session.host_key().unwrap();
             host_key::verify_host_key_at_typed(
