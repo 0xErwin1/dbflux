@@ -36,8 +36,8 @@ fn endpoint_url(variable: &str) -> String {
         .unwrap_or_else(|_| panic!("set {variable} to run the live Supabase suite"))
 }
 
-fn connect(uri: String) -> Result<Box<dyn Connection>, DbError> {
-    let profile = ConnectionProfile::new(
+fn profile(uri: String) -> ConnectionProfile {
+    ConnectionProfile::new(
         "live-supabase",
         DbConfig::Postgres {
             use_uri: true,
@@ -53,9 +53,11 @@ fn connect(uri: String) -> Result<Box<dyn Connection>, DbError> {
             ssh_tunnel: None,
             ssh_tunnel_profile_id: None,
         },
-    );
+    )
+}
 
-    SupabaseDriver::new().connect(&profile)
+fn connect(uri: String) -> Result<Box<dyn Connection>, DbError> {
+    SupabaseDriver::new().connect(&profile(uri))
 }
 
 fn scalar(connection: &dyn Connection, sql: &str) -> Result<Value, DbError> {
@@ -211,4 +213,26 @@ fn supabase_live_default_refuses_a_server_without_tls() {
             "{endpoint}: the refusal is about TLS: {error}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a running Supabase stack"]
+fn supabase_live_opens_another_database_of_a_uri() -> Result<(), DbError> {
+    let driver = SupabaseDriver::new();
+
+    for (endpoint, variable) in ENDPOINTS {
+        let mut profile = profile(endpoint_url(variable));
+        profile.config = driver
+            .with_database(&profile.config, "template1")
+            .expect("another database of the server");
+
+        let connection = driver.connect(&profile)?;
+        assert_eq!(
+            scalar(&*connection, "SELECT current_database()::text")?,
+            Value::Text("template1".to_string()),
+            "{endpoint}"
+        );
+    }
+
+    Ok(())
 }

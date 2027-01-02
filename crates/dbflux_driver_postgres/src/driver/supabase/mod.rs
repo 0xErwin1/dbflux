@@ -258,6 +258,10 @@ fn supabase_uri(uri: &str) -> Result<String, DbError> {
         return Err(invalid_profile(TRANSACTION_MODE_MESSAGE));
     }
 
+    if credentials_hide_the_query(uri) {
+        return Err(invalid_profile(UNREADABLE_URI_MESSAGE));
+    }
+
     let resolved = with_declared_or_verified_tls(uri)?;
     let parsed = stack_config(&resolved).ok_or_else(|| invalid_profile(UNREADABLE_URI_MESSAGE))?;
 
@@ -277,6 +281,15 @@ fn supabase_uri(uri: &str) -> Result<String, DbError> {
     }
 
     Ok(resolved)
+}
+
+/// Whether the credentials of a URI contain an unencoded `?`. The stack reads
+/// credentials up to the first `@`, so the query would start after them and
+/// not at the first `?`, where a declared `sslmode` is looked for.
+fn credentials_hide_the_query(uri: &str) -> bool {
+    uri.split_once("://")
+        .and_then(|(_, rest)| rest.split_once('@'))
+        .is_some_and(|(credentials, _)| credentials.contains('?'))
 }
 
 /// The stack's reading of a connection string, after the rewrites every
@@ -393,6 +406,14 @@ impl DbDriver for SupabaseDriver {
         let profile = supabase_profile(profile)?;
         let connection = transport::connect(&profile, password, dialer)?;
         Ok(Box::new(connection.with_metadata(&SUPABASE_METADATA)))
+    }
+
+    /// A profile the driver refuses keeps its own endpoint, so connecting still
+    /// refuses it: the tunnel's local port would hide the pooler's.
+    fn redirect_to_tunnel(&self, profile: &mut ConnectionProfile, port: u16) {
+        if supabase_profile(profile).is_ok() {
+            self.0.redirect_to_tunnel(profile, port);
+        }
     }
 
     fn test_connection(&self, profile: &ConnectionProfile) -> Result<(), DbError> {

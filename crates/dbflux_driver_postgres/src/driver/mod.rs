@@ -1131,7 +1131,9 @@ impl DbDriver for PostgresDriver {
                 ..
             } => Some(DbConfig::Postgres {
                 use_uri: *use_uri,
-                uri: uri.clone(),
+                uri: uri
+                    .as_deref()
+                    .map(|uri| connection_string_with_database(uri, database)),
                 host: host.clone(),
                 port: *port,
                 user: user.clone(),
@@ -1297,6 +1299,45 @@ fn escape_keyword_value(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// `conn_string` opening `database` instead of the database it names, with
+/// everything else as written.
+///
+/// A URI can name the database in its path and in a `dbname` parameter, which
+/// wins, so the parameter is removed. In a keyword string the last `dbname`
+/// wins.
+fn connection_string_with_database(conn_string: &str, database: &str) -> String {
+    let Some((scheme, rest)) = ["postgresql://", "postgres://"]
+        .into_iter()
+        .find_map(|scheme| Some((scheme, conn_string.strip_prefix(scheme)?)))
+    else {
+        return format!("{conn_string} dbname={}", escape_keyword_value(database));
+    };
+
+    // The connection stack reads credentials up to the first `@`.
+    let host_start = rest.find('@').map_or(0, |at| at + 1);
+    let host_end = rest[host_start..]
+        .find(['/', '?'])
+        .map_or(rest.len(), |end| host_start + end);
+    let (authority, path_and_query) = rest.split_at(host_end);
+
+    let parameters: Vec<&str> = path_and_query
+        .split_once('?')
+        .map_or("", |(_, query)| query)
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+            !pair.is_empty() && percent_decode_parameter_name(name).as_deref() != Some("dbname")
+        })
+        .collect();
+
+    let mut uri = format!("{scheme}{authority}/{}", urlencoding::encode(database));
+    if !parameters.is_empty() {
+        uri.push('?');
+        uri.push_str(&parameters.join("&"));
+    }
+    uri
 }
 
 /// Builds a libpq keyword/value connection string for a direct connection.
@@ -9154,6 +9195,57 @@ mod tests {
         let result = with_client_identity(conn_str);
 
         assert_eq!(result, conn_str);
+    }
+
+    #[test]
+    fn with_database_selects_the_database_of_a_connection_string() {
+        for (written, expected) in [
+            (
+                "postgresql://u:p%40@h:5432/app",
+                "postgresql://u:p%40@h:5432/other%20db",
+            ),
+            ("postgres://h", "postgres://h/other%20db"),
+            (
+                "postgresql://h?sslmode=require",
+                "postgresql://h/other%20db?sslmode=require",
+            ),
+            (
+                "postgresql://u@h/app?sslmode=verify-full&dbname=app&%64bname=x&sslrootcert=/ca",
+                "postgresql://u@h/other%20db?sslmode=verify-full&sslrootcert=/ca",
+            ),
+            (
+                "postgresql://u@h/app?dbname=app",
+                "postgresql://u@h/other%20db",
+            ),
+            (
+                "host=h user=u dbname=app sslmode=require",
+                "host=h user=u dbname=app sslmode=require dbname='other db'",
+            ),
+        ] {
+            let values = [("use_uri", "true"), ("uri", written)]
+                .map(|(key, value)| (key.to_string(), value.to_string()));
+            let driver = PostgresDriver::new();
+            let config = driver
+                .build_config(&values.into_iter().collect())
+                .expect("the form builds");
+
+            let Some(DbConfig::Postgres {
+                uri: Some(uri),
+                database,
+                ..
+            }) = driver.with_database(&config, "other db")
+            else {
+                panic!("a PostgreSQL config keeps its URI");
+            };
+
+            assert_eq!(uri, expected);
+            assert_eq!(database, "other db");
+            let parsed: postgres::Config = super::take_uri_tls_files(&with_protocol_sslmode(&uri))
+                .0
+                .parse()
+                .expect("the connection stack reads it");
+            assert_eq!(parsed.get_dbname(), Some("other db"), "{written}");
+        }
     }
 
     #[test]

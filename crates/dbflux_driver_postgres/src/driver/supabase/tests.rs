@@ -573,9 +573,44 @@ fn a_uri_whose_tls_mode_the_stack_reads_differently_is_refused_before_any_dial()
     assert!(!error.to_string().contains("pa?ss"), "no password in it");
     assert_eq!(peer.dials(), 0, "an unverified connection never dials");
 
+    let declared = format!("{uri}?sslmode=disable");
+    let error = connect_error(&SupabaseDriver::new(), &uri_profile(&declared, false));
+    assert!(error.to_string().contains("percent-encode"), "{error}");
+    assert_eq!(peer.dials(), 0, "a declared mode is not replaced");
+
     let encoded = uri_profile(&uri.replace("pa?ss", "pa%3Fss"), true);
     connect_error(&SupabaseDriver::new(), &encoded);
     assert_eq!(peer.dials(), 1, "the encoded password connects verified");
+}
+
+/// A tunnel replaces the port with its local one, which would hide the pooler
+/// from the check made when connecting.
+#[test]
+fn the_transaction_pooler_is_refused_behind_a_tunnel() {
+    let peer = HeldPeer::start();
+    let driver = SupabaseDriver::new();
+
+    for mut profile in [
+        form_profile(SESSION_HOST, 6543, SESSION_USER),
+        uri_profile(
+            &format!("postgresql://{SESSION_USER}:secret@{SESSION_HOST}:6543/postgres"),
+            false,
+        ),
+    ] {
+        driver.redirect_to_tunnel(&mut profile, peer.port());
+
+        assert_transaction_mode_message(&connect_error(&driver, &profile).to_string());
+    }
+    assert_eq!(peer.dials(), 0, "nothing goes through the tunnel");
+
+    let mut session = form_profile(SESSION_HOST, 5432, SESSION_USER);
+    driver.redirect_to_tunnel(&mut session, peer.port());
+    connect_error(&driver, &session);
+    assert_eq!(
+        peer.dials(),
+        1,
+        "the session pooler goes through the tunnel"
+    );
 }
 
 #[test]
