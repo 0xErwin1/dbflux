@@ -62,6 +62,9 @@ impl<S: CopyStore> Run<'_, S> {
             // What is chosen next is built on this version and on no other,
             // whatever is followed before it is sent.
             let record = ChoiceRecord::for_kind(kind);
+            if let Some(error) = self.why_held(record) {
+                return Err(error);
+            }
             let built_on = self.choice_versions.get(&record).copied().unwrap_or(0);
             let mut next_account = account.clone();
             let (record_id, body) =

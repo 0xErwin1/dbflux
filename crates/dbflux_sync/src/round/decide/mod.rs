@@ -13,9 +13,9 @@ use dbflux_storage::{
 use dbflux_sync_client::{CopyStore, Replica, Session};
 use dbflux_sync_protocol::SpaceId;
 
-use super::{Engine, Held, Round, RoundError, delete::left_to_delete};
+use super::{Engine, Held, Round, RoundError, WhyHeld, delete::left_to_delete};
 use crate::body::NotUnderstood;
-use crate::choice::{OFFERED, being_deleted, known_kinds, saved_choices};
+use crate::choice::{ChoiceRecord, OFFERED, being_deleted, known_kinds, saved_choices};
 use crate::plan::{FirstSyncCounts, Notice};
 
 mod accept;
@@ -357,10 +357,26 @@ impl<S: CopyStore> super::Run<'_, S> {
         if self.choice_rewritten {
             return ChoiceError::ChangedElsewhere;
         }
+        self.why_unreadable(ChoiceRecord::Shared)
+    }
+
+    /// Why the own choice record of a kind could not be used, `None` if it was.
+    fn why_held(&self, record: ChoiceRecord) -> Option<ChoiceError> {
+        let ChoiceRecord::Own(kind) = record else {
+            return None;
+        };
+
+        self.not_understood.get(kind).map(|why| match why {
+            WhyHeld::Rewritten => ChoiceError::ChangedElsewhere,
+            WhyHeld::Unreadable => self.why_unreadable(record),
+        })
+    }
+
+    fn why_unreadable(&self, record: ChoiceRecord) -> ChoiceError {
         // Items of the account may have a newer format too.
         let told = self
             .choice_ids
-            .get(&crate::choice::ChoiceRecord::Shared)
+            .get(&record)
             .and_then(|record_id| self.unread.get(&record_id.to_string()));
 
         if let Some(Notice::NotUnderstood {

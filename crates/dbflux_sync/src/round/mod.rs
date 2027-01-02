@@ -180,7 +180,8 @@ pub enum HeldWhy {
     /// The account's version has a newer format, which is not written over.
     /// It comes with DBFlux being updated, so it holds no first sync open.
     NewerFormat,
-    /// The account's version was not read, so it is not written over.
+    /// The account's version was not read, so it is not written over. Or the
+    /// choice of the kind was not, so nothing of it goes up.
     Unread,
     /// The upload of the kind is off on this desktop, so what was created
     /// here stays here until the person turns it on.
@@ -312,6 +313,7 @@ impl Engine {
             choice_understood: false,
             choice_rewritten: false,
             choice_withheld: false,
+            not_understood: BTreeMap::new(),
             account: Choices::default(),
             directions: Vec::new(),
             feed_read: FeedRead::default(),
@@ -351,6 +353,9 @@ struct Run<'a, S> {
     choice_rewritten: bool,
     /// The server did not give it when it was last asked.
     choice_withheld: bool,
+    /// The kinds whose own choice record could not be used when it was last
+    /// asked, which holds back only them.
+    not_understood: BTreeMap<&'static str, WhyHeld>,
     /// The account's choice of every kind, as this device last read it.
     account: Choices,
     /// The choices of each kind on this desktop, read once a call: they are
@@ -367,6 +372,15 @@ struct Run<'a, S> {
     /// Records of a kind being deleted that could not be deleted.
     held_deletions: Vec<Held>,
     round: Round,
+}
+
+/// Why the choice record of one kind could not be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhyHeld {
+    /// It was being written each time it was read.
+    Rewritten,
+    /// Not given by the server, damaged or of a newer format.
+    Unreadable,
 }
 
 /// What the last read of the feed covered.

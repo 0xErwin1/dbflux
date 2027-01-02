@@ -3,7 +3,7 @@
 use dbflux_storage::{RemoteBatch, SyncCollection};
 use dbflux_sync_client::CopyStore;
 
-use super::{HeldWhy, RoundError, Run, push::is_of_what_never_went_up};
+use super::{HeldWhy, RoundError, Run, WhyHeld, push::is_of_what_never_went_up};
 use crate::choice::{KindStep, kind_steps_of};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -22,7 +22,7 @@ impl<S: CopyStore> Run<'_, S> {
         let open: Vec<(SyncCollection, i64)> = self
             .syncing()?
             .into_iter()
-            .filter(|kind| !kind.first_sync_done)
+            .filter(|kind| !kind.first_sync_done && !self.is_held(kind.collection))
             .map(|kind| (kind.collection, kind.generation))
             .collect();
         let from_start = &self.feed_read.from_start;
@@ -67,6 +67,10 @@ impl<S: CopyStore> Run<'_, S> {
         let pending = self.tracking.snapshot(&[])?.pending;
         self.round.left = !complete
             || self.choice_rewritten
+            || self
+                .not_understood
+                .values()
+                .any(|why| *why == WhyHeld::Rewritten)
             || !deleting.is_empty()
             || !self.tracking.sent()?.is_empty()
             || pending

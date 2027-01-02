@@ -222,7 +222,7 @@ fn a_choice_record_of_a_known_test_kind_is_read_on_its_own() {
     assert_eq!(account.record_id, "sync:dream");
     assert_eq!(account.record.version, 2);
     assert_eq!(account.record.body.as_bytes(), bytes.as_slice());
-    assert!(account.steps.is_empty(), "later kinds wait for T6");
+    assert!(account.steps.is_empty(), "nothing here is of this kind");
     assert!(plan.batch.settled.contains(&record_id));
     assert!(!plan.batch.unread.contains(&record_id));
     assert!(plan.batch.operations.is_empty());

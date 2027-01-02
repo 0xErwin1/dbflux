@@ -1,15 +1,17 @@
 //! H1 and H3: the account's choice of kinds.
 
-use dbflux_storage::{KindChoice, PreferenceRecord, Snapshot};
+use dbflux_storage::{KindChoice, PreferenceRecord, Snapshot, SyncCollection};
 use dbflux_sync_client::{
     CopyStore,
     records::{Record, Unread, Why},
 };
 use dbflux_sync_protocol::RecordId;
 
-use super::{PASSES, RoundError, Run, again_for_keys};
+use super::{PASSES, RoundError, Run, WhyHeld, again_for_keys};
 use crate::body::FORMAT;
-use crate::choice::{ChoiceRecord, Choices, KindStep, Preferences, choice_records, saved_records};
+use crate::choice::{
+    ChoiceRecord, Choices, KindStep, choice_records, saved_choices, saved_records,
+};
 use crate::plan::{AccountChoice, Incoming, Local, Notice, plan_with_kinds};
 
 impl<S: CopyStore> Run<'_, S> {
@@ -17,6 +19,7 @@ impl<S: CopyStore> Run<'_, S> {
     /// and follows a newer one. The caller has pulled.
     pub(super) fn ask_choice(&mut self) -> Result<(), RoundError> {
         self.choice_withheld = false;
+        self.not_understood.clear();
         self.account = Choices::default();
         self.ask_record(ChoiceRecord::Shared)?;
         if !self.choice_understood {
@@ -56,6 +59,7 @@ impl<S: CopyStore> Run<'_, S> {
                 return Ok(());
             }
         } else if rewritten {
+            self.hold_kind_of(record, WhyHeld::Rewritten);
             self.unread.remove(&record_id.to_string());
             return Ok(());
         }
@@ -74,6 +78,7 @@ impl<S: CopyStore> Run<'_, S> {
                 unread: &unread,
                 position: 0,
                 choice_understood: true,
+                not_understood: &[],
             },
             &Local {
                 snapshot: &Snapshot::default(),
@@ -99,6 +104,7 @@ impl<S: CopyStore> Run<'_, S> {
             }
         }
         if !understood {
+            self.hold_kind_of(record, WhyHeld::Unreadable);
             return Ok(());
         }
 
@@ -113,11 +119,25 @@ impl<S: CopyStore> Run<'_, S> {
             match record.decode(FORMAT, stored.state.body.as_bytes()) {
                 Ok(body) => self.account.apply(record, &body),
                 Err(_) if shared => self.choice_understood = false,
-                Err(_) => {}
+                Err(_) => self.hold_kind_of(record, WhyHeld::Unreadable),
             }
         }
 
         Ok(())
+    }
+
+    /// A kind whose own choice record could not be used: until it can, nothing
+    /// of the kind goes up and none of its deletions is taken or made. The
+    /// shared record has its own state, which holds every kind back.
+    fn hold_kind_of(&mut self, record: ChoiceRecord, why: WhyHeld) {
+        if let ChoiceRecord::Own(kind) = record {
+            self.not_understood.insert(kind, why);
+        }
+    }
+
+    /// Whether the choice of `collection` could not be used.
+    pub(super) fn is_held(&self, collection: SyncCollection) -> bool {
+        self.not_understood.contains_key(collection.name())
     }
 
     /// Saves a newer choice with the kinds it turns off, in one write.
@@ -129,27 +149,21 @@ impl<S: CopyStore> Run<'_, S> {
         let Ok(body) = record.decode(FORMAT, account.record.body.as_bytes()) else {
             return Ok(());
         };
-        let mut choices = Vec::new();
-        if let crate::body::Body::Preferences(preferences) = &body {
-            // A deletion goes on while the account says what it said when this
-            // device started it, also when the other kind changed.
-            let saved = self.tracking.preferences()?;
-            let saved = saved
-                .as_ref()
-                .and_then(|saved| Preferences::from_saved(saved).ok());
-            let mut deleting = self.deleting()?;
-            deleting
-                .retain(|kind| saved.is_some_and(|saved| saved.of(*kind) == preferences.of(*kind)));
-            choices.extend(
-                account
-                    .steps
-                    .iter()
-                    .filter(|(kind, step)| *step == KindStep::TurnOff && !deleting.contains(kind))
-                    .map(|(collection, _)| KindChoice::Disable {
-                        collection: *collection,
-                    }),
-            );
-        }
+        // A deletion goes on while the account says what it said when this
+        // device started it, also when another kind of the record changed.
+        let saved = saved_choices(self.tracking, &self.choice_kinds)?;
+        let mut now = saved.clone();
+        now.apply(record, &body);
+        let mut deleting = self.deleting()?;
+        deleting.retain(|kind| saved.of(*kind) == now.of(*kind));
+        let choices: Vec<KindChoice> = account
+            .steps
+            .iter()
+            .filter(|(kind, step)| *step == KindStep::TurnOff && !deleting.contains(kind))
+            .map(|(collection, _)| KindChoice::Disable {
+                collection: *collection,
+            })
+            .collect();
         let record_id = account.record_id.clone();
         self.tracking.choose_records(
             &self.space_id.to_string(),

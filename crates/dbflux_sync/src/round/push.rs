@@ -114,6 +114,10 @@ impl<S: CopyStore> Run<'_, S> {
             if kept_back.contains_key(&(change.collection, change.record_id.clone())) {
                 continue;
             }
+            if self.is_held(change.collection) {
+                self.hold(change, items, HeldWhy::Unread);
+                continue;
+            }
             // The upload of the kind is off: what was created here stays
             // here, as pending as it is, and goes up once it is turned on.
             // What went up once keeps moving, so that no copy goes its own

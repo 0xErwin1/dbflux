@@ -8,8 +8,8 @@ use dbflux_sync_client::{
 use serde::{Deserialize, Serialize};
 
 use super::{RoundError, Run};
-use crate::body::PREFERENCES_ID;
-use crate::choice::{Preferences, is_shared};
+use crate::body::{FORMAT, PREFERENCES_ID};
+use crate::choice::{ChoiceRecord, Choices};
 
 /// The text of a saved commit. Read strictly: one that does not read is
 /// dropped, which loses nothing, as its changes are still pending and what it
@@ -100,14 +100,16 @@ impl<S: CopyStore> Run<'_, S> {
             .is_none_or(|held| held.version < state.version);
         let mut turned_off = Vec::new();
         if newer
-            && record_id == PREFERENCES_ID
-            && let Ok(chosen) = Preferences::from_saved(&state)
+            && let Some(record) = ChoiceRecord::of_local_id(&record_id, &self.choice_kinds)
+            && let Ok(body) = record.decode(FORMAT, state.body.as_bytes())
         {
+            let mut chosen = Choices::default();
+            chosen.apply(record, &body);
             for here in self
                 .tracking
                 .enabled()?
                 .into_iter()
-                .filter(|here| is_shared(here.collection.name()))
+                .filter(|here| ChoiceRecord::for_kind(here.collection.name()) == record)
             {
                 let theirs = chosen.of(here.collection);
                 let off = !theirs.on && theirs.generation == here.generation;

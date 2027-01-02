@@ -339,6 +339,7 @@ impl Device {
                 unread,
                 position,
                 choice_understood,
+                not_understood: &[],
             },
             &Local {
                 snapshot: &snapshot,
@@ -374,6 +375,7 @@ impl Device {
                 unread,
                 position,
                 choice_understood,
+                not_understood: &[],
             },
             &Local {
                 snapshot: &snapshot,

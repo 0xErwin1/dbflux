@@ -15,8 +15,8 @@ use dbflux_storage::{
 use dbflux_sync_client::records::{Record, Unread, Why};
 
 use crate::{
-    body::{Body, NotUnderstood},
-    choice::{KindStep, kind_steps, known_kinds},
+    body::NotUnderstood,
+    choice::{KindStep, known_kinds, steps_of_record},
 };
 use dbflux_storage::KindDirections;
 
@@ -39,6 +39,9 @@ pub struct Incoming<'a> {
     /// after this piece and understood. While it was not, every incoming
     /// deletion goes to `RemoteBatch::unread` and nothing else is done for it.
     pub choice_understood: bool,
+    /// The kinds with a choice record of their own that was not understood:
+    /// the same, for the deletions of these kinds only.
+    pub not_understood: &'a [&'static str],
 }
 
 /// What is here.
@@ -266,11 +269,8 @@ fn account_choices(
         }
         let steps = if stored.is_some_and(|stored| stored.digest == choice.digest) {
             Vec::new()
-        } else if let Body::Preferences(preferences) = &choice.body {
-            kind_steps(Some(preferences), local.enabled)
         } else {
-            // The steps of a later kind wait for a real one (T6).
-            Vec::new()
+            steps_of_record(record_id, &choice.body, local.enabled)
         };
         accounts.push(AccountChoice {
             record_id: record_id.clone(),

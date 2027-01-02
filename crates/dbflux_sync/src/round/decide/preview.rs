@@ -86,6 +86,7 @@ impl<S: CopyStore> Run<'_, S> {
                 unread: &unread,
                 position: 0,
                 choice_understood: true,
+                not_understood: &[],
             },
             &Local {
                 snapshot: &snapshot,
