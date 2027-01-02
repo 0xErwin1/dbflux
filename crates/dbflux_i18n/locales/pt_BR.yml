@@ -7382,6 +7382,7 @@ connection_diagnostics:
     request_privileges: "Peça a um administrador que conceda os privilégios ausentes."
     retry_later: "Tente novamente mais tarde ou verifique a carga do servidor."
 sync:
+  tunnels_load_failed: "Não foi possível carregar os túneis SSH"
   read_only:
     offline: "Somente leitura: sem conexão"
     stopped: "Somente leitura: a sincronização está parada"

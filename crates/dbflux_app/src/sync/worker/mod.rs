@@ -19,7 +19,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -27,6 +27,7 @@ use std::{
     time::Duration,
 };
 
+use dbflux_core::SecretStore;
 use dbflux_core::observability::EventSink;
 use dbflux_storage::SyncGate;
 use dbflux_sync_client::Keyring;
@@ -48,6 +49,9 @@ pub struct WorkerConfig {
     /// The gate of the `StorageRuntime` the interface writes through.
     pub gate: SyncGate,
     pub keyring: Arc<dyn Keyring>,
+    /// Where the application keeps the secrets of SSH tunnels. One that takes
+    /// another id in a first sync is moved there.
+    pub secrets: Arc<RwLock<Box<dyn SecretStore>>>,
     /// Names the conflict copies this device makes.
     pub device_name: String,
     pub audit: Arc<dyn EventSink>,

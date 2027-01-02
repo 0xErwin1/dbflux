@@ -13,7 +13,7 @@ mod view;
 use std::time::Duration;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
     },
     time::Instant,
@@ -31,6 +31,7 @@ use super::{
     schedule::{Schedule, StreamEnd, Wake},
     state::{Revocation, Status, StoppedReason, SyncState},
 };
+use crate::sync::tunnel_secrets::move_tunnel_secrets;
 
 pub(super) enum Message {
     Request(RequestId, Request),
@@ -252,6 +253,23 @@ impl Runner {
         self.flows_due = true;
 
         self.attempt()
+    }
+
+    /// Moves the saved secrets of the tunnels that took another id. One that
+    /// cannot be moved now waits for the next round or the next start.
+    fn move_tunnel_secrets(&self) {
+        let Some(tracking) = &self.tracking else {
+            return;
+        };
+        let secrets = self
+            .config
+            .secrets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        if let Err(error) = move_tunnel_secrets(tracking, secrets.as_ref()) {
+            log::warn!("sync: the secret of an SSH tunnel still waits to be moved: {error}");
+        }
     }
 
     fn fail(&mut self, fault: Fault) {

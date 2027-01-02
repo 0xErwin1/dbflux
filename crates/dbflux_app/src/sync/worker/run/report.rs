@@ -132,6 +132,8 @@ impl Runner {
 
     pub(super) fn tell_round(&mut self, round: Round) {
         if !round.changed.is_empty() {
+            // Before whoever hears of it connects with a new id.
+            self.move_tunnel_secrets();
             (self.config.events)(SyncEvent::ItemsChanged(round.changed));
         }
 

@@ -43,6 +43,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use uuid::Uuid;
 
+mod access_reload;
 mod bootstrap;
 mod environments;
 mod remote;
@@ -143,6 +144,7 @@ pub struct AppState {
     scripts_directory: Option<ScriptsDirectory>,
     storage_runtime: StorageRuntime,
     access_writes: AccessWriteState,
+    access_write_marks: access_reload::AccessWriteMarks,
     audit_service: dbflux_audit::AuditService,
     /// Session-scoped cache for metric catalog data (namespaces + metrics pages).
     ///
@@ -1756,6 +1758,7 @@ impl AppState {
     /// installed. Without a sink the outcome is recorded at once.
     fn submit_access_write(&mut self, write: crate::access_write::AccessWrite) {
         if let Some(sink) = self.access_writes.sink.clone() {
+            self.access_write_marks.submitted();
             sink.submit(write);
             return;
         }
@@ -1812,6 +1815,8 @@ impl AppState {
         write: &crate::access_write::AccessWrite,
         result: &Result<(), dbflux_storage::error::StorageError>,
     ) -> Option<crate::access_write::AuthWriteCompletion> {
+        self.access_write_marks
+            .finished(self.access_writes.sink.is_some());
         self.record_access_write_event(write, result);
         let completion = write
             .auth_ticket()

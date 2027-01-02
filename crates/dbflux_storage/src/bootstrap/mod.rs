@@ -345,7 +345,7 @@ impl StorageRuntime {
 
     /// Creates an SSH tunnel profile repository.
     pub fn ssh_tunnels(&self) -> SshTunnelProfileRepository {
-        SshTunnelProfileRepository::new(self.dbflux_db())
+        SshTunnelProfileRepository::gated(self.dbflux_db(), self.sync_gate())
     }
 
     /// Creates a hook definition repository.
@@ -487,10 +487,16 @@ impl StorageRuntime {
         crate::sync_state::has_tables(&self.dbflux_db)
     }
 
-    /// The gate that the repositories of saved queries and snippets of this
-    /// runtime ask before a write. The sync engine sets it.
+    /// The gate that the repositories of saved queries, snippets and SSH
+    /// tunnels of this runtime ask before a write. The sync engine sets it.
     pub fn sync_gate(&self) -> SyncGate {
         self.sync_gate.clone()
+    }
+
+    /// Makes the repositories that are opened by the path of this database ask
+    /// the gate of this runtime.
+    pub fn gate_repositories_opened_by_path(&self) {
+        self.sync_gate.answer_for(&self.dbflux_db_path);
     }
 
     /// Takes the lock under which one process runs sync on this database,

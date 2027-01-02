@@ -298,6 +298,7 @@ impl AppState {
             scripts_directory,
             storage_runtime,
             access_writes: Default::default(),
+            access_write_marks: Default::default(),
             audit_service,
             audit_degraded,
             session_passphrase_vault: Arc::new(RwLock::new(

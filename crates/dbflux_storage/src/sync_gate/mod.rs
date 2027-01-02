@@ -1,10 +1,12 @@
 //! Whether synced items may change right now.
 //!
-//! The sync engine sets the state; the repositories of saved queries and of
-//! snippets ask it in the transaction of each write, and only for a kind that
-//! the database tracks there.
+//! The sync engine sets the state; the repositories of saved queries, of
+//! snippets and of SSH tunnels ask it in the transaction of each write, and
+//! only for a kind that the database tracks there.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
 
@@ -60,6 +62,9 @@ struct Inner {
     watchers: Vec<Watcher>,
 }
 
+/// The gates that repositories opened by the path of a database ask.
+static BY_PATH: LazyLock<Mutex<HashMap<PathBuf, SyncGate>>> = LazyLock::new(Mutex::default);
+
 /// The gate of one [`crate::StorageRuntime`]; its clones are the same gate.
 #[derive(Clone)]
 pub struct SyncGate(Arc<Mutex<Inner>>);
@@ -76,6 +81,25 @@ impl SyncGate {
     /// An open gate for a repository that does not come from a runtime.
     pub(crate) fn ungated() -> Self {
         Self::in_state(GateState::Open)
+    }
+
+    /// Makes this the gate of what is opened by `path`.
+    pub(crate) fn answer_for(&self, path: &Path) {
+        BY_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), self.clone());
+    }
+
+    /// The gate given for `path`. Without one it is closed as
+    /// [`GateReason::NotStarted`].
+    pub(crate) fn for_path(path: &Path) -> Self {
+        BY_PATH
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .cloned()
+            .unwrap_or_else(Self::new)
     }
 
     fn in_state(state: GateState) -> Self {

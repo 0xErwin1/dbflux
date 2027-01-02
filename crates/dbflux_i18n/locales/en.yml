@@ -7696,6 +7696,7 @@ machines:
     done_body_one: "1 connection is available again. Refused agents resume on their next call, under their own policy and approvals."
     done_body_none: "Refused agents resume on their next call, under their own policy and approvals."
 sync:
+  tunnels_load_failed: "SSH tunnels could not be loaded"
   read_only:
     offline: "Read-only: offline"
     stopped: "Read-only: sync is stopped"

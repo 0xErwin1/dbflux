@@ -2443,6 +2443,33 @@ fn proxy_from_dto(
 // SSH Tunnel helpers
 // ---------------------------------------------------------------------------
 
+/// The stored SSH tunnels, and the tunnel of each connection that dials
+/// through one, read over connections of their own for a background thread.
+pub(crate) fn load_ssh_access_at(
+    db_path: &std::path::Path,
+) -> Result<
+    (Vec<SshTunnelProfile>, HashMap<uuid::Uuid, uuid::Uuid>),
+    dbflux_storage::error::StorageError,
+> {
+    use dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository;
+    use dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository;
+
+    let tunnels = load_ssh_tunnels(&SshTunnelProfileRepository::open_at(db_path)?)?;
+    let connections = ConnectionProfileRepository::open_at(db_path)?
+        .all()?
+        .into_iter()
+        .filter(|row| row.access_kind.as_deref() == Some("ssh"))
+        .filter_map(|row| {
+            let id = uuid::Uuid::parse_str(&row.id).ok()?;
+            let tunnel = uuid::Uuid::parse_str(row.ssh_tunnel_profile_id.as_deref()?).ok()?;
+
+            Some((id, tunnel))
+        })
+        .collect();
+
+    Ok((tunnels, connections))
+}
+
 fn load_ssh_tunnels(
     repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
 ) -> Result<Vec<SshTunnelProfile>, dbflux_storage::error::StorageError> {

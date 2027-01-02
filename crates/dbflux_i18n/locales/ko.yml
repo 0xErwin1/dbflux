@@ -7695,6 +7695,7 @@ machines:
     done_body_one: "연결 1개를 다시 사용할 수 있습니다. 거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
     done_body_none: "거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
 sync:
+  tunnels_load_failed: "SSH 터널을 불러오지 못했습니다"
   read_only:
     offline: "읽기 전용: 오프라인"
     stopped: "읽기 전용: 동기화가 중지됨"

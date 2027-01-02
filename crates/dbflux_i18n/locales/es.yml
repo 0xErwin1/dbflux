@@ -7696,6 +7696,7 @@ machines:
     done_body_one: "1 conexión vuelve a estar disponible. Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
     done_body_none: "Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
 sync:
+  tunnels_load_failed: "No se pudieron cargar los túneles SSH"
   read_only:
     offline: "Solo lectura: sin conexión"
     stopped: "Solo lectura: la sincronización está detenida"

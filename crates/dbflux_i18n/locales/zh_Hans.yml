@@ -7694,6 +7694,7 @@ machines:
     done_body_one: "1 个连接已恢复可用。被拒绝的代理会在下一次调用时恢复，遵循其自身的策略和审批。"
     done_body_none: "被拒绝的代理会在下一次调用时恢复，遵循其自身的策略和审批。"
 sync:
+  tunnels_load_failed: "无法加载 SSH 隧道"
   read_only:
     offline: "只读：离线"
     stopped: "只读：同步已停止"

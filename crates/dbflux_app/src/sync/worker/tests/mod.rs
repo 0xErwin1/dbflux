@@ -23,19 +23,21 @@ mod refusals;
 mod revoking;
 mod rounds;
 mod stop;
+mod tunnel_secrets;
 mod turning_off;
 
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
 };
 
+use dbflux_core::SecretStore;
 use dbflux_core::observability::{EventRecord, EventSink, EventSinkError};
 use dbflux_storage::{
     GateState, StorageRuntime, SyncCollection, repositories::state::saved_queries::SavedQueryDto,
@@ -57,6 +59,7 @@ use super::{
     Answer, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent, SyncState, Worker,
     WorkerConfig,
 };
+use crate::sync::tunnel_secrets::tests::TestStore;
 
 pub(super) const INVITE: &str = "DBF-7Q2M-XKLD";
 pub(super) const EMAIL: &str = "bo@example.com";
@@ -223,6 +226,7 @@ pub(super) struct Rig {
     pub(super) ui: StorageRuntime,
     pub(super) database: PathBuf,
     pub(super) keyring: Arc<TestKeyring>,
+    pub(super) secrets: TestStore,
     pub(super) audit: Arc<Recorder>,
     pub(super) gates: Arc<Mutex<Vec<GateState>>>,
     events: Option<Receiver<SyncEvent>>,
@@ -246,6 +250,7 @@ impl Rig {
             ui,
             database,
             keyring: Arc::default(),
+            secrets: TestStore::default(),
             audit: Arc::default(),
             gates,
             events: None,
@@ -275,6 +280,7 @@ impl Rig {
             database: self.database.clone(),
             gate: self.ui.sync_gate(),
             keyring: self.keyring.clone(),
+            secrets: secrets_of(&self.secrets),
             device_name: "desk".to_owned(),
             audit: self.audit.clone(),
             events: Box::new(move |event| {
@@ -379,6 +385,10 @@ impl Rig {
         .map(|value| format!("{value:?}"))
         .collect()
     }
+}
+
+pub(super) fn secrets_of(store: &TestStore) -> Arc<RwLock<Box<dyn SecretStore>>> {
+    Arc::new(RwLock::new(Box::new(store.clone())))
 }
 
 pub(super) fn save_query(runtime: &StorageRuntime, name: &str, sql: &str) -> String {

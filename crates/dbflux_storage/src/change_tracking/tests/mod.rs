@@ -10,6 +10,7 @@ mod needs;
 mod raise;
 mod references;
 mod rename;
+mod renames;
 mod ssh_tunnels;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
@@ -17,7 +18,7 @@ use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};
 use crate::repositories::state::saved_queries::{
     SavedQueriesRepository, SavedQueryDto, SavedQueryFolderDto,
 };
-use crate::sync_gate::GateState;
+use crate::sync_gate::{GateReason, GateState};
 use crate::test_support;
 
 const SNIPPET: SyncCollection = SyncCollection::Snippet;

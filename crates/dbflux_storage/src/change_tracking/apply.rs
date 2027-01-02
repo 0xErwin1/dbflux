@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SshTunnelContent,
-    SyncCollection, unread,
+    SyncCollection, renames, unread,
 };
 use crate::error::StorageError;
 use crate::repositories::snp_snippets::{SnippetDraft, now_millis};
@@ -606,6 +606,9 @@ fn rename(
         )));
     }
 
+    if collection == SyncCollection::SshTunnel {
+        renames::record(conn, from, to)?;
+    }
     move_references(conn, collection, from, to)?;
 
     // Each statement names the whole key: without the space it reads every state.

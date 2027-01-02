@@ -676,8 +676,15 @@ impl SyncHandle {
                         );
                     });
                 }
-                // Not offered yet, so no round changes one here.
-                SyncCollection::SshTunnel => {}
+                SyncCollection::SshTunnel => {
+                    crate::saved_items::reload_ssh_access(&self.app_state, cx, |error, cx| {
+                        report_load_failed(
+                            dbflux_i18n::t!("sync.tunnels_load_failed").to_string(),
+                            error.to_string(),
+                            cx,
+                        );
+                    });
+                }
             }
         }
     }
@@ -748,7 +755,12 @@ pub fn is_wanted(asked: Option<&OsStr>, app_state: &Entity<AppStateEntity>, cx: 
         return true;
     }
 
-    match app_state.read(cx).storage_runtime().has_sync_state() {
+    let runtime = app_state.read(cx).storage_runtime();
+    // A secret that waits to be moved outlives an account that was left.
+    let saved = runtime
+        .has_sync_state()
+        .and_then(|saved| Ok(saved || !runtime.change_tracking()?.secret_moves()?.is_empty()));
+    match saved {
         Ok(saved) => saved,
         // The worker finds the same error and tells it to the person.
         Err(error) => {
@@ -788,11 +800,14 @@ fn worker(
 ) -> std::io::Result<Worker> {
     let state = app_state.read(cx);
     let runtime = state.storage_runtime();
+    // The tunnels are written over connections opened by path.
+    runtime.gate_repositories_opened_by_path();
 
     Worker::start(WorkerConfig {
         database: runtime.dbflux_db_path().to_path_buf(),
         gate: runtime.sync_gate(),
         keyring,
+        secrets: state.secret_store(),
         device_name,
         audit: Arc::new(state.audit_service().clone()),
         events,

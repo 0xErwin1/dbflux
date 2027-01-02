@@ -109,6 +109,7 @@ impl Runner {
             Ok(turned_on) => {
                 // Accepting renames queries, which no round tells.
                 if !turned_on.is_empty() {
+                    self.move_tunnel_secrets();
                     let kinds = turned_on.into_iter().collect();
                     (self.config.events)(SyncEvent::ItemsChanged(kinds));
                 }

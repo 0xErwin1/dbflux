@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use super::changed_rows::{self, Row, Stamp, Table};
 use crate::bootstrap::OwnedConnection;
+use crate::change_tracking::{SyncCollection, renames};
 use crate::error::StorageError;
+use crate::sync_gate::SyncGate;
 
 const AUTH_ROWS: Table = Table {
     name: "cfg_ssh_tunnel_auth",
@@ -36,18 +38,26 @@ use super::ssh_tunnel_auth::{SshTunnelAuthDto, SshTunnelAuthRepository};
 /// Repository for managing SSH tunnel profiles.
 pub struct SshTunnelProfileRepository {
     conn: OwnedConnection,
+    gate: SyncGate,
 }
 
 impl SshTunnelProfileRepository {
     /// Creates a new repository instance.
+    #[cfg(test)]
     pub(crate) fn new(conn: OwnedConnection) -> Self {
-        Self { conn }
+        Self::gated(conn, SyncGate::ungated())
+    }
+
+    pub(crate) fn gated(conn: OwnedConnection, gate: SyncGate) -> Self {
+        Self { conn, gate }
     }
 
     /// Opens a repository over its own connection to the database at `path`,
     /// for a caller that has no [`crate::StorageRuntime`] on its thread. The
     /// auth rows are reached through [`Self::auth_repo`] over the same
-    /// connection, so a profile and its auth row are written together.
+    /// connection, so a profile and its auth row are written together. Writes
+    /// ask the gate given for `path`
+    /// (`StorageRuntime::gate_repositories_opened_by_path`).
     pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
         let connection = crate::sqlite::open_database(path)?;
 
@@ -55,12 +65,43 @@ impl SshTunnelProfileRepository {
         #[allow(clippy::arc_with_non_send_sync)]
         let connection = std::sync::Arc::new(connection);
 
-        Ok(Self::new(connection))
+        Ok(Self::gated(connection, SyncGate::for_path(path)))
     }
 
     /// Borrows the underlying connection.
     fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Runs `write` in one transaction. It is refused when `saved` is a former
+    /// id of a tunnel, and when it changed a synced tunnel while the gate is
+    /// closed.
+    fn write<T>(
+        &self,
+        saved: Option<&str>,
+        write: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+
+        if let Some(id) = saved
+            && renames::is_former_tunnel_id(&tx, id)?
+        {
+            return Err(StorageError::Data(format!(
+                "SSH tunnel {id} took another id in sync, open it again"
+            )));
+        }
+
+        let changes = |conn: &Connection| {
+            conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+        };
+        let before = changes(&tx)?;
+        let value = write()?;
+        if changes(&tx)? != before {
+            self.gate.check(&tx, SyncCollection::SshTunnel)?;
+        }
+
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Returns a SshTunnelAuthRepository for managing auth credentials.
@@ -156,15 +197,18 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        // Start transaction for atomic write
-        let tx = self
-            .conn()
-            .unchecked_transaction()
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+        self.write(Some(&profile.id), || self.insert_rows(profile, auth))?;
 
+        info!("Inserted SSH tunnel profile: {}", profile.name);
+        Ok(())
+    }
+
+    fn insert_rows(
+        &self,
+        profile: &SshTunnelProfileDto,
+        auth: Option<&SshTunnelAuthDto>,
+    ) -> Result<(), StorageError> {
+        let tx = self.conn();
         tx.execute(
             r#"
             INSERT INTO cfg_ssh_tunnel_profiles (
@@ -218,17 +262,19 @@ impl SshTunnelProfileRepository {
             })?;
         }
 
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: "dbflux.db".into(),
-            source,
-        })?;
-
-        info!("Inserted SSH tunnel profile: {}", profile.name);
         Ok(())
     }
 
     /// Updates an existing SSH tunnel profile and its auth credentials.
     pub fn update(
+        &self,
+        profile: &SshTunnelProfileDto,
+        auth: Option<&SshTunnelAuthDto>,
+    ) -> Result<(), StorageError> {
+        self.write(Some(&profile.id), || self.update_rows(profile, auth))
+    }
+
+    fn update_rows(
         &self,
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
@@ -331,13 +377,17 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        let sqlite_error = |source| StorageError::Sqlite {
-            path: "dbflux.db".into(),
-            source,
-        };
-        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)
-            .map_err(sqlite_error)?;
+        self.write(Some(&profile.id), || self.upsert_rows(profile, auth))?;
 
+        info!("Saved SSH tunnel profile: {}", profile.name);
+        Ok(())
+    }
+
+    fn upsert_rows(
+        &self,
+        profile: &SshTunnelProfileDto,
+        auth: Option<&SshTunnelAuthDto>,
+    ) -> Result<(), StorageError> {
         let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
         let profile = &self.keeping_the_target(profile)?;
         changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()])?;
@@ -360,20 +410,16 @@ impl SshTunnelProfileRepository {
             })?;
         }
 
-        tx.commit().map_err(sqlite_error)?;
-
-        info!("Saved SSH tunnel profile: {}", profile.name);
         Ok(())
     }
 
     /// Deletes an SSH tunnel profile by ID (cascade deletes cfg_ssh_tunnel_auth).
     pub fn delete(&self, id: &str) -> Result<(), StorageError> {
-        self.conn()
-            .execute("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", [id])
-            .map_err(|source| StorageError::Sqlite {
-                path: "dbflux.db".into(),
-                source,
-            })?;
+        self.write(None, || {
+            self.conn()
+                .execute("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", [id])
+                .map_err(StorageError::from)
+        })?;
 
         info!("Deleted SSH tunnel profile: {}", id);
         Ok(())
@@ -384,22 +430,15 @@ impl SshTunnelProfileRepository {
     /// [`Self::delete`] leaves the ids as they are, for a reference that may
     /// be missing.
     pub fn delete_and_clear_references(&self, id: &str) -> Result<(), StorageError> {
-        let map_err = |source| StorageError::Sqlite {
-            path: "dbflux.db".into(),
-            source,
-        };
-
-        let tx = self.conn().unchecked_transaction().map_err(map_err)?;
-
-        tx.execute(
-            "UPDATE cfg_connection_profiles SET ssh_tunnel_profile_id = NULL WHERE ssh_tunnel_profile_id = ?1",
-            [id],
-        )
-        .map_err(map_err)?;
-        tx.execute("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", [id])
-            .map_err(map_err)?;
-
-        tx.commit().map_err(map_err)?;
+        self.write(None, || {
+            self.conn().execute(
+                "UPDATE cfg_connection_profiles SET ssh_tunnel_profile_id = NULL WHERE ssh_tunnel_profile_id = ?1",
+                [id],
+            )?;
+            self.conn()
+                .execute("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", [id])?;
+            Ok(())
+        })?;
 
         info!("Deleted SSH tunnel profile and its references: {}", id);
         Ok(())

@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
     ChangeTracking, Digest, FORMAT_2, FORMAT_3, SCHEMA, SyncCollection, immediate, is_on,
-    record_existing_rows, restore_triggers_in, stored_format, upgrade_to,
+    record_existing_rows, renames, restore_triggers_in, stored_format, upgrade_to,
 };
 use crate::error::StorageError;
 
@@ -354,6 +354,7 @@ fn drop_if_unused(conn: &Connection) -> Result<(), StorageError> {
              DROP TABLE syn_records; DROP TABLE syn_kinds; DROP TABLE IF EXISTS syn_preferences;
              DROP TABLE syn_meta",
         )?;
+        renames::drop_if_done(conn)?;
     }
 
     Ok(())
