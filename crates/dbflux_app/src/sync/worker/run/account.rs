@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::SystemTime};
 
-use dbflux_storage::{GateReason, StorageRuntime, SyncCollection};
+use dbflux_storage::{GateReason, StorageRuntime};
 use dbflux_sync::{Engine, Stopped, SyncStore};
 use dbflux_sync_client::{
     ApiError, Client, FlowError, FlowStore, Host, Member, Notice, Replica, Session, StoreError,
@@ -239,7 +239,7 @@ impl Runner {
     /// turned sync off.
     fn tell_what_another_process_wrote(&mut self) {
         if std::mem::take(&mut self.locked_out) {
-            let kinds = SyncCollection::ALL.into_iter().collect();
+            let kinds = dbflux_sync::OFFERED.into_iter().collect();
             (self.config.events)(SyncEvent::ItemsChanged(kinds));
         }
     }

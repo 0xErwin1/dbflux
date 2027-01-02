@@ -119,6 +119,7 @@ impl FlowDialog {
     pub(in super::super) fn still_on_server(&self) -> String {
         dbflux_i18n::t!(match self.kind {
             DialogKind::KindOff(SyncCollection::SavedSqlQuery) => "sync.dialog.still_queries",
+            DialogKind::KindOff(SyncCollection::SshTunnel) => "sync.dialog.still_tunnels",
             _ => "sync.dialog.still_snippets",
         })
     }
@@ -157,6 +158,10 @@ impl FlowDialog {
             (SyncCollection::Snippet, 1) => dbflux_i18n::t!("sync.dialog.delete_snippets_one"),
             (SyncCollection::Snippet, _) => {
                 dbflux_i18n::t!("sync.dialog.delete_snippets", count = count)
+            }
+            (SyncCollection::SshTunnel, 1) => dbflux_i18n::t!("sync.dialog.delete_tunnels_one"),
+            (SyncCollection::SshTunnel, _) => {
+                dbflux_i18n::t!("sync.dialog.delete_tunnels", count = count)
             }
         };
         let checkbox = Checkbox::new("sync-delete-kind")

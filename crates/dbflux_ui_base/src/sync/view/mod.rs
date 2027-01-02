@@ -221,6 +221,7 @@ fn deleting_banner(state: &SyncState) -> Option<SyncBanner> {
         let title = match kind.kind {
             SyncCollection::SavedSqlQuery => dbflux_i18n::t!("sync.state.deleting_queries"),
             SyncCollection::Snippet => dbflux_i18n::t!("sync.state.deleting_snippets"),
+            SyncCollection::SshTunnel => dbflux_i18n::t!("sync.state.deleting_tunnels"),
         };
 
         Some(
@@ -422,6 +423,12 @@ fn deleted_line(revocation: &Revocation) -> Option<String> {
         }
         (SyncCollection::Snippet, _) => {
             dbflux_i18n::t!("sync.revoked.snippets_many", count = count)
+        }
+        (SyncCollection::SshTunnel, 1) => {
+            dbflux_i18n::t!("sync.revoked.tunnels_one", count = count)
+        }
+        (SyncCollection::SshTunnel, _) => {
+            dbflux_i18n::t!("sync.revoked.tunnels_many", count = count)
         }
     };
 
@@ -688,6 +695,7 @@ pub fn kind_label(kind: SyncCollection) -> String {
     match kind {
         SyncCollection::SavedSqlQuery => dbflux_i18n::t!("sync.kinds.queries"),
         SyncCollection::Snippet => dbflux_i18n::t!("sync.kinds.snippets"),
+        SyncCollection::SshTunnel => dbflux_i18n::t!("sync.kinds.tunnels"),
     }
 }
 

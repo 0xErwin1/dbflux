@@ -118,7 +118,7 @@ impl Watch {
 
     /// A decision or a round that nothing interrupts.
     fn call(&mut self, world: &World, peer: &mut Peer, dice: &mut Dice, cut: bool) {
-        let kind = SyncCollection::ALL[dice.below(2)];
+        let kind = SyncCollection::FIRST[dice.below(2)];
         let backup = self.backup(peer);
         let failed = match dice.below(8) {
             0..=3 => {
@@ -219,7 +219,7 @@ impl Sim {
         let mut pauses = Dice(dice.below(1 << 30) as u64 | 1);
         let often = [10, 25, 50][dice.below(3)];
         let call = dice.below(9);
-        let kind = SyncCollection::ALL[dice.below(2)];
+        let kind = SyncCollection::FIRST[dice.below(2)];
         let choice = CHOICES[dice.below(5)];
         let backup = self.watch.backup(&self.peers[at]);
 
@@ -367,7 +367,7 @@ impl Sim {
     /// Without faults: both kinds on for the account and accepted everywhere.
     fn everything_on(&mut self) {
         let before = self.rows();
-        for kind in SyncCollection::ALL {
+        for kind in SyncCollection::FIRST {
             self.peers[0].sync(&self.world);
             self.peers[0]
                 .set(&self.world, kind, Choice::On)

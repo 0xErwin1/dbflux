@@ -6,14 +6,18 @@ use super::*;
 
 impl Dice {
     fn content(&mut self, collection: SyncCollection) -> RecordContent {
-        if collection == QUERY {
-            query_content(self.one(&["n", "m"]), self.one(&["a", "b", "c"]))
-        } else {
-            snippet_content(
+        match collection {
+            SyncCollection::SavedSqlQuery => {
+                query_content(self.one(&["n", "m"]), self.one(&["a", "b", "c"]))
+            }
+            SyncCollection::Snippet => snippet_content(
                 "s",
                 self.one(&["p", "q", "p-2"]),
                 self.one(&["a", "b", "c"]),
-            )
+            ),
+            SyncCollection::SshTunnel => {
+                tunnel_content(self.one(&["n", "m"]), self.one(&["a", "b", "c"]))
+            }
         }
     }
 }
@@ -23,6 +27,7 @@ fn essence(content: &RecordContent) -> (String, String) {
     let (name, rest) = match content {
         RecordContent::SavedSqlQuery(query) => (&query.name, &query.sql),
         RecordContent::Snippet(snippet) => (&snippet.name, &snippet.body),
+        RecordContent::SshTunnel(tunnel) => (&tunnel.name, &tunnel.host),
     };
     (name.replace(" (laptop)", ""), rest.clone())
 }
@@ -71,14 +76,28 @@ fn write(device: &Device, id: &str, content: &RecordContent) {
                 device.snippet(id, &snippet.name, &snippet.prefix, &snippet.body);
             }
         }
+        RecordContent::SshTunnel(tunnel) => {
+            if contents(device).contains_key(&(SyncCollection::SshTunnel, id.to_string())) {
+                device.sql(
+                    "UPDATE cfg_ssh_tunnel_profiles SET name = ?2, host = ?3 WHERE id = ?1",
+                    &[id, &tunnel.name, &tunnel.host],
+                );
+            } else {
+                device.tunnel(id, &tunnel.name, &tunnel.host);
+            }
+        }
     }
 }
 
 fn remove(device: &Device, collection: SyncCollection, id: &str) {
-    if collection == QUERY {
-        device.delete_query(id);
-    } else {
-        device.sql("DELETE FROM snp_snippets WHERE id = ?1", &[id]);
+    match collection {
+        SyncCollection::SavedSqlQuery => device.delete_query(id),
+        SyncCollection::Snippet => {
+            device.sql("DELETE FROM snp_snippets WHERE id = ?1", &[id]);
+        }
+        SyncCollection::SshTunnel => {
+            device.sql("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", &[id]);
+        }
     }
 }
 
@@ -94,7 +113,7 @@ fn history(
         RecordContent::Snippet(snippet) => {
             !device.prefixes().values().any(|p| *p == snippet.prefix)
         }
-        RecordContent::SavedSqlQuery(_) => true,
+        RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => true,
     };
     let state = dice.below(7);
     let synced = matches!(state, 1..=5) && fits(&base);
@@ -137,6 +156,7 @@ fn history(
 fn check_case(seed: u64, dice: &mut Dice, device: &mut Device) {
     reset(device);
     device.enable();
+    device.enable_tunnels();
     if dice.below(2) == 0 {
         device.finish_first_sync();
     }

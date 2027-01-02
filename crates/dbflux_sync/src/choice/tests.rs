@@ -32,7 +32,7 @@ fn without_a_record_both_kinds_are_on_at_counter_zero() {
             (SyncCollection::Snippet, first),
         ]
     );
-    let on = SyncCollection::ALL.map(|collection| here(collection, 0, true));
+    let on = SyncCollection::FIRST.map(|collection| here(collection, 0, true));
     assert!(kind_steps(None, &on).is_empty());
 }
 

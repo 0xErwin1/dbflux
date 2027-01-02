@@ -20,7 +20,7 @@ pub use change_tracking::{
     BuiltInPrefix, ChangeTracking, DeleteMark, Digest, EnabledCollection, KindChoice,
     KindDirections, PendingChange, PreferenceRecord, PreferencesState, Record, RecordContent,
     RecordState, RemoteBatch, RemoteOp, SavedQueryContent, SentChange, SentCommit, Snapshot,
-    SyncCollection, TrackedItem,
+    SshTunnelAuth, SshTunnelContent, SyncCollection, TrackedItem,
 };
 pub use repositories::app_meta::AppMetaRepository;
 pub use repositories::audit::{

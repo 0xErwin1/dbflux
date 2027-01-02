@@ -12,7 +12,10 @@
 
 use std::borrow::Cow;
 
-use dbflux_storage::{RecordContent, SavedQueryContent, Snapshot, SnippetDraft, SyncCollection};
+use dbflux_storage::{
+    RecordContent, SavedQueryContent, Snapshot, SnippetDraft, SshTunnelAuth, SshTunnelContent,
+    SyncCollection,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::body::strict;
@@ -38,7 +41,7 @@ pub(crate) trait Kind {
     fn kept_out(id: &str, snapshot: &Snapshot) -> bool;
 
     /// The fields two items of this kind with other ids are equal by.
-    fn equal_by(&self) -> [String; 4];
+    fn equal_by(&self) -> Vec<String>;
 
     /// What an item of this kind is called on screen.
     fn called(&self) -> &str;
@@ -88,13 +91,8 @@ impl Kind for SavedQueryContent {
 
     /// Two saved queries with other ids are equal by their name and their
     /// text; their connection, folder, favorite mark and date are not them.
-    fn equal_by(&self) -> [String; 4] {
-        [
-            self.name.clone(),
-            self.sql.clone(),
-            String::new(),
-            String::new(),
-        ]
+    fn equal_by(&self) -> Vec<String> {
+        vec![self.name.clone(), self.sql.clone()]
     }
 
     fn called(&self) -> &str {
@@ -151,8 +149,8 @@ impl Kind for SnippetDraft {
 
     /// Two snippets with other ids are equal by their name, prefix, language
     /// and body.
-    fn equal_by(&self) -> [String; 4] {
-        [
+    fn equal_by(&self) -> Vec<String> {
+        vec![
             self.name.clone(),
             self.prefix.clone(),
             self.language.clone(),
@@ -175,6 +173,69 @@ impl Kind for SnippetDraft {
     }
 }
 
+impl Kind for SshTunnelContent {
+    #[cfg(test)]
+    const COLLECTION: SyncCollection = SyncCollection::SshTunnel;
+
+    /// A method of a newer build is not a body of this kind: read as another
+    /// one, this desktop would send it back changed.
+    fn read(bytes: &[u8]) -> Option<RecordContent> {
+        strict(bytes).and_then(|tunnel: SshTunnelBody<'static>| {
+            Some(RecordContent::SshTunnel(Self {
+                name: tunnel.name.into_owned(),
+                host: tunnel.host.into_owned(),
+                port: tunnel.port,
+                user: tunnel.user.into_owned(),
+                auth: SshTunnelAuth::from_name(&tunnel.auth_method)?,
+                save_secret: tunnel.save_secret,
+            }))
+        })
+    }
+
+    fn encoded(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&SshTunnelBody {
+            name: Cow::Borrowed(&self.name),
+            host: Cow::Borrowed(&self.host),
+            port: self.port,
+            user: Cow::Borrowed(&self.user),
+            auth_method: Cow::Borrowed(self.auth.as_str()),
+            save_secret: self.save_secret,
+        })
+    }
+
+    /// No record of a tunnel is kept out of the sync.
+    fn kept_out(_id: &str, _snapshot: &Snapshot) -> bool {
+        false
+    }
+
+    /// Two tunnels with other ids are equal when they have the same name and
+    /// go to the same place as the same user with the same method. Whether the
+    /// secret is kept is a preference and not part of it.
+    fn equal_by(&self) -> Vec<String> {
+        vec![
+            self.name.clone(),
+            self.host.clone(),
+            self.port.to_string(),
+            self.user.clone(),
+            self.auth.as_str().to_string(),
+        ]
+    }
+
+    fn called(&self) -> &str {
+        &self.name
+    }
+
+    fn conflicting_name(&mut self, device: &str) -> String {
+        self.name = format!("{} ({device})", self.name);
+        self.name.clone()
+    }
+
+    /// A tunnel names no record of another kind.
+    fn names(&self) -> Vec<Ref> {
+        Vec::new()
+    }
+}
+
 /// The kind a collection names, `None` when none does.
 pub(crate) fn of(collection: &str) -> Option<SyncCollection> {
     SyncCollection::ALL
@@ -188,6 +249,7 @@ pub(crate) fn read(collection: &str, bytes: &[u8]) -> Option<RecordContent> {
     match of(collection)? {
         SyncCollection::SavedSqlQuery => SavedQueryContent::read(bytes),
         SyncCollection::Snippet => SnippetDraft::read(bytes),
+        SyncCollection::SshTunnel => SshTunnelContent::read(bytes),
     }
 }
 
@@ -197,16 +259,18 @@ pub(crate) fn kept_out(collection: &str, id: &str, snapshot: &Snapshot) -> bool 
     match of(collection) {
         Some(SyncCollection::SavedSqlQuery) => SavedQueryContent::kept_out(id, snapshot),
         Some(SyncCollection::Snippet) => SnippetDraft::kept_out(id, snapshot),
+        Some(SyncCollection::SshTunnel) => SshTunnelContent::kept_out(id, snapshot),
         None => true,
     }
 }
 
 /// The fields two items with other ids are equal by, of the kind of the
 /// content.
-pub(crate) fn equal_by(content: &RecordContent) -> [String; 4] {
+pub(crate) fn equal_by(content: &RecordContent) -> Vec<String> {
     match content {
         RecordContent::SavedSqlQuery(query) => query.equal_by(),
         RecordContent::Snippet(snippet) => snippet.equal_by(),
+        RecordContent::SshTunnel(tunnel) => tunnel.equal_by(),
     }
 }
 
@@ -215,6 +279,7 @@ pub(crate) fn called(content: &RecordContent) -> &str {
     match content {
         RecordContent::SavedSqlQuery(query) => query.called(),
         RecordContent::Snippet(snippet) => snippet.called(),
+        RecordContent::SshTunnel(tunnel) => tunnel.called(),
     }
 }
 
@@ -223,6 +288,7 @@ pub(crate) fn encoded(content: &RecordContent) -> Result<Vec<u8>, serde_json::Er
     match content {
         RecordContent::SavedSqlQuery(query) => query.encoded(),
         RecordContent::Snippet(snippet) => snippet.encoded(),
+        RecordContent::SshTunnel(tunnel) => tunnel.encoded(),
     }
 }
 
@@ -232,6 +298,7 @@ pub(crate) fn conflicting_name(content: &mut RecordContent, device: &str) -> Str
     match content {
         RecordContent::SavedSqlQuery(query) => query.conflicting_name(device),
         RecordContent::Snippet(snippet) => snippet.conflicting_name(device),
+        RecordContent::SshTunnel(tunnel) => tunnel.conflicting_name(device),
     }
 }
 
@@ -241,6 +308,7 @@ pub(crate) fn names(content: &RecordContent) -> Vec<Ref> {
     match content {
         RecordContent::SavedSqlQuery(query) => query.names(),
         RecordContent::Snippet(snippet) => snippet.names(),
+        RecordContent::SshTunnel(tunnel) => tunnel.names(),
     }
 }
 
@@ -262,6 +330,18 @@ struct SnippetBody<'a> {
     prefix: Cow<'a, str>,
     language: Cow<'a, str>,
     body: Cow<'a, str>,
+}
+
+/// The body of a record of an SSH tunnel.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshTunnelBody<'a> {
+    name: Cow<'a, str>,
+    host: Cow<'a, str>,
+    port: u16,
+    user: Cow<'a, str>,
+    auth_method: Cow<'a, str>,
+    save_secret: bool,
 }
 
 #[cfg(test)]

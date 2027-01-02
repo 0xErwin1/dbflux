@@ -61,15 +61,17 @@ impl Preferences {
     }
 
     pub(crate) fn has_valid_counters(&self) -> bool {
-        SyncCollection::ALL
+        SyncCollection::FIRST
             .into_iter()
             .all(|kind| (0..=MAX_COUNTER).contains(&self.of(kind).generation))
     }
 
+    /// Off for a kind whose choice is in a record of its own.
     pub fn of(&self, collection: SyncCollection) -> KindPreference {
         match collection {
             SyncCollection::SavedSqlQuery => self.saved_sql_query,
             SyncCollection::Snippet => self.snippet,
+            SyncCollection::SshTunnel => KindPreference::OFF,
         }
     }
 }
@@ -226,7 +228,9 @@ const MAX_COUNTER: i64 = (1 << 53) - 1;
 
 /// Whether a kind keeps its choice in the shared record `preferences/sync`.
 pub(crate) fn is_shared(kind: &str) -> bool {
-    kind == SyncCollection::SavedSqlQuery.name() || kind == SyncCollection::Snippet.name()
+    SyncCollection::FIRST
+        .iter()
+        .any(|collection| collection.name() == kind)
 }
 
 /// The kind whose choice a record holds, `None` for the shared record.
@@ -285,11 +289,7 @@ pub fn kind_steps(
     if let Some(account) = account {
         choices.set_legacy(*account);
     }
-    let kinds: Vec<&'static str> = SyncCollection::ALL
-        .iter()
-        .filter(|collection| is_shared(collection.name()))
-        .map(|collection| collection.name())
-        .collect();
+    let kinds = SyncCollection::FIRST.map(SyncCollection::name);
 
     kind_steps_of(&choices, &kinds, |name| {
         enabled
@@ -322,10 +322,15 @@ pub(crate) fn being_deleted(enabled: &[EnabledCollection], saved: &Choices) -> V
         .collect()
 }
 
-/// The kinds this build knows: the collections, and in tests those of a kind
-/// that does not exist yet.
+/// The kinds the application offers. SSH tunnels are not one yet, as they have
+/// no screen: a choice of the account that has them on is left alone, like one
+/// of a kind this build does not know, and nothing of them goes up or down.
+pub const OFFERED: [SyncCollection; 2] = SyncCollection::FIRST;
+
+/// The kinds whose choice this build follows: the ones it offers, and in tests
+/// those of a kind that is not offered or does not exist yet.
 pub(crate) fn known_kinds(extra: &[&'static str]) -> Vec<&'static str> {
-    SyncCollection::ALL
+    OFFERED
         .iter()
         .map(|collection| collection.name())
         .chain(extra.iter().copied())

@@ -176,10 +176,11 @@ fn the_choice_stays_while_no_kind_is_synced() {
     assert_eq!(fixture.tracking_objects(), 0);
     assert_eq!(
         fixture.tracking.directions().expect("directions"),
-        SyncCollection::ALL
-            .into_iter()
-            .map(|kind| (kind, BOTH_OFF))
-            .collect::<Vec<_>>()
+        [
+            (QUERY, BOTH_OFF),
+            (SNIPPET, BOTH_OFF),
+            (SyncCollection::SshTunnel, KindDirections::default())
+        ]
     );
     // A build that does not know the table would leave the rows alone.
     assert_eq!(fixture.count("SELECT COUNT(*) FROM cfg_sync_directions"), 2);
@@ -205,7 +206,7 @@ fn the_choice_of_a_kind_this_build_does_not_know_is_not_read() {
 #[test]
 fn a_newer_tracking_format_refuses_the_change_and_keeps_the_choice_readable() {
     let fixture = Fixture::enabled();
-    fixture.sql("UPDATE syn_meta SET format = 4");
+    fixture.sql("UPDATE syn_meta SET format = 5");
 
     assert_eq!(
         fixture.tracking.direction(QUERY).expect("readable"),
@@ -218,7 +219,7 @@ fn a_newer_tracking_format_refuses_the_change_and_keeps_the_choice_readable() {
         .expect_err("a newer format");
 
     assert!(
-        matches!(error, StorageError::TrackingNewerFormat { found: 4 }),
+        matches!(error, StorageError::TrackingNewerFormat { found: 5 }),
         "{error:?}"
     );
     // Neither the choice nor the kind changed.

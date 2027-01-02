@@ -72,7 +72,7 @@ pub(super) fn known_here(snapshot: &Snapshot) -> HashSet<(SyncCollection, String
 }
 
 /// What two items with other ids are one by.
-type Sameness = (SyncCollection, [String; 4]);
+type Sameness = (SyncCollection, Vec<String>);
 
 /// An item to store as the feed has it.
 pub(super) struct Put {

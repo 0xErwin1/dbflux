@@ -17,11 +17,49 @@ pub struct SavedQueryContent {
     pub created_at: String,
 }
 
+/// The synced fields of an SSH tunnel. The path of its key, its alias in the
+/// SSH configuration and its secrets belong to each desktop and are not synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTunnelContent {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: SshTunnelAuth,
+    /// Whether the secret is kept in the keyring, not the secret.
+    pub save_secret: bool,
+}
+
+/// How a tunnel proves who connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshTunnelAuth {
+    Password,
+    Key,
+}
+
+impl SshTunnelAuth {
+    /// As the column and the record hold it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Key => "key",
+        }
+    }
+
+    /// `None` for a method this build does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Password, Self::Key]
+            .into_iter()
+            .find(|auth| auth.as_str() == name)
+    }
+}
+
 /// The synced fields of one item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordContent {
     SavedSqlQuery(SavedQueryContent),
     Snippet(SnippetDraft),
+    SshTunnel(SshTunnelContent),
 }
 
 impl RecordContent {
@@ -29,6 +67,7 @@ impl RecordContent {
         match self {
             Self::SavedSqlQuery(_) => SyncCollection::SavedSqlQuery,
             Self::Snippet(_) => SyncCollection::Snippet,
+            Self::SshTunnel(_) => SyncCollection::SshTunnel,
         }
     }
 }
@@ -134,7 +173,8 @@ pub enum RemoteOp {
         to: String,
     },
     /// Stores a new item that has to go up. A saved query takes the connection
-    /// and folder of `local_values_of`, which has to be stored under that id
+    /// and folder of `local_values_of`, and an SSH tunnel its key path and SSH
+    /// configuration alias. `local_values_of` has to be stored under that id
     /// once the renames of the batch are done.
     Add {
         id: String,
@@ -268,8 +308,10 @@ pub(super) fn read_tracked(
         |row, record| {
             Ok(TrackedItem {
                 record,
-                digest: row.get(5)?,
-                version: row.get::<_, Option<i64>>(6)?.unwrap_or_default(),
+                digest: row.get("digest")?,
+                version: row
+                    .get::<_, Option<i64>>("synced_version")?
+                    .unwrap_or_default(),
             })
         },
     )
@@ -315,7 +357,7 @@ pub(super) fn read_delete_marks(
 }
 
 /// The items of `collection`, each mapped from its record and its row, which
-/// has `more` after the five columns of the record.
+/// has `more` after the columns of the record.
 fn select<T>(
     conn: &Connection,
     collection: SyncCollection,
@@ -328,6 +370,10 @@ fn select<T>(
     {
         SyncCollection::SavedSqlQuery => ("name, sql, is_favorite, created_at", saved_query),
         SyncCollection::Snippet => ("name, prefix, language, body", snippet),
+        SyncCollection::SshTunnel => (
+            "name, host, port, user, auth_method, save_secret",
+            ssh_tunnel,
+        ),
     };
 
     let mut statement = conn.prepare(&format!(
@@ -383,5 +429,21 @@ fn snippet(row: &Row<'_>) -> rusqlite::Result<RecordContent> {
         prefix: row.get(2)?,
         language: row.get(3)?,
         body: row.get(4)?,
+    }))
+}
+
+/// The port and the method as the application reads them, which takes what it
+/// does not know for a password.
+fn ssh_tunnel(row: &Row<'_>) -> rusqlite::Result<RecordContent> {
+    let port: i64 = row.get(3)?;
+    let auth: String = row.get(5)?;
+
+    Ok(RecordContent::SshTunnel(SshTunnelContent {
+        name: row.get(1)?,
+        host: row.get(2)?,
+        port: port as u16,
+        user: row.get(4)?,
+        auth: SshTunnelAuth::from_name(&auth).unwrap_or(SshTunnelAuth::Password),
+        save_secret: row.get::<_, Option<bool>>(6)?.unwrap_or_default(),
     }))
 }

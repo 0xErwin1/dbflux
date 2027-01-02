@@ -397,6 +397,7 @@ pub(super) fn queries(runtime: &StorageRuntime) -> Vec<String> {
         .map(|record| match record.content {
             dbflux_storage::RecordContent::SavedSqlQuery(query) => query.sql,
             dbflux_storage::RecordContent::Snippet(snippet) => snippet.body,
+            dbflux_storage::RecordContent::SshTunnel(tunnel) => tunnel.name,
         })
         .collect();
     sql.sort();

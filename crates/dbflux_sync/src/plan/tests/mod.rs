@@ -4,7 +4,7 @@ use dbflux_storage::bootstrap::StorageRuntime;
 use dbflux_storage::test_support::{self, SqlValue};
 use dbflux_storage::{
     ChangeTracking, PreferenceRecord, PreferencesState, RecordContent, RemoteBatch, RemoteOp,
-    SavedQueryContent, Snapshot, SnippetDraft, SyncCollection,
+    SavedQueryContent, Snapshot, SnippetDraft, SshTunnelAuth, SshTunnelContent, SyncCollection,
 };
 use dbflux_sync_client::records::{Record, Unread, Why};
 use dbflux_sync_protocol::{CollectionName, DeviceId, LocalId, RecordHeader, RecordId};
@@ -46,6 +46,17 @@ pub(crate) fn snippet_content(name: &str, prefix: &str, body: &str) -> RecordCon
         prefix: prefix.into(),
         language: "sql".into(),
         body: body.into(),
+    })
+}
+
+pub(crate) fn tunnel_content(name: &str, host: &str) -> RecordContent {
+    RecordContent::SshTunnel(SshTunnelContent {
+        name: name.into(),
+        host: host.into(),
+        port: 22,
+        user: "me".into(),
+        auth: SshTunnelAuth::Key,
+        save_secret: true,
     })
 }
 
@@ -131,6 +142,7 @@ pub(crate) fn reset(device: &Device) {
     }
     device.sql("DELETE FROM st_saved_queries", &[]);
     device.sql("DELETE FROM snp_snippets", &[]);
+    device.sql("DELETE FROM cfg_ssh_tunnel_profiles", &[]);
 }
 
 /// Every item of a device, tracked or not.
@@ -194,7 +206,7 @@ impl Device {
     }
 
     pub(crate) fn enable(&self) {
-        for collection in SyncCollection::ALL {
+        for collection in SyncCollection::FIRST {
             self.tracking.enable(SPACE, collection, 0).expect("enable");
         }
     }
@@ -246,6 +258,22 @@ impl Device {
              VALUES (?1, ?2, ?3, 'sql', ?4, 0, 0)",
             &[id, name, prefix, body],
         );
+    }
+
+    /// A tunnel with a key, as its path is here only.
+    pub(crate) fn tunnel(&self, id: &str, name: &str, host: &str) {
+        self.sql(
+            "INSERT INTO cfg_ssh_tunnel_profiles (id, name, host, user, auth_method)
+             VALUES (?1, ?2, ?3, 'me', 'key')",
+            &[id, name, host],
+        );
+    }
+
+    /// Turns tunnels on too, which [`Self::enable`] leaves off.
+    pub(crate) fn enable_tunnels(&self) {
+        self.tracking
+            .enable(SPACE, SyncCollection::SshTunnel, 0)
+            .expect("enable");
     }
 
     pub(crate) fn built_in(&self, id: &str, prefix: &str) {
@@ -378,7 +406,7 @@ impl Device {
             .into_iter()
             .filter_map(|record| match record.content {
                 RecordContent::SavedSqlQuery(query) => Some((record.id, (query.name, query.sql))),
-                RecordContent::Snippet(_) => None,
+                RecordContent::Snippet(_) | RecordContent::SshTunnel(_) => None,
             })
             .collect()
     }

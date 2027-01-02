@@ -30,6 +30,7 @@ mod names;
 mod push;
 mod refs;
 pub(super) mod simulation;
+mod ssh_tunnels;
 mod waiting;
 
 /// One installation: the items of its database and what sync keeps of it.
@@ -55,7 +56,7 @@ impl Peer {
 
     /// Turns both kinds on, as accepting their first sync does.
     pub(super) fn enable(&self, world: &World) {
-        for kind in SyncCollection::ALL {
+        for kind in SyncCollection::FIRST {
             self.enable_kind(world, kind, 0);
         }
     }
@@ -150,6 +151,7 @@ pub(super) fn text(content: &RecordContent) -> String {
     match content {
         RecordContent::SavedSqlQuery(query) => query.sql.clone(),
         RecordContent::Snippet(snippet) => snippet.body.clone(),
+        RecordContent::SshTunnel(tunnel) => tunnel.host.clone(),
     }
 }
 

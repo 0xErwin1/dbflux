@@ -482,7 +482,7 @@ fn a_commit_is_not_saved_while_tracking_is_off_and_is_gone_with_it() {
     three_sent(&fixture);
     let batch = unread_batch(3, &["a"], &[]);
     fixture.tracking.apply(&batch).expect("apply");
-    for collection in SyncCollection::ALL {
+    for collection in SyncCollection::FIRST {
         fixture.tracking.disable(collection).expect("disable");
     }
     assert_eq!(fixture.tracking_objects(), 0);
@@ -617,7 +617,7 @@ fn a_choice_that_swaps_the_only_kind_keeps_what_is_known() {
 fn a_choice_that_turns_everything_off_leaves_nothing() {
     let fixture = Fixture::enabled();
 
-    let choices = SyncCollection::ALL.map(|collection| KindChoice::Disable { collection });
+    let choices = SyncCollection::FIRST.map(|collection| KindChoice::Disable { collection });
     fixture
         .tracking
         .choose("space-a", &choices, Some(account_preferences()))
@@ -791,7 +791,7 @@ fn choice_records_are_saved_together_with_the_choices_and_go_with_the_last_kind(
     );
 
     fixture.sql("DROP TRIGGER refuse");
-    let choices = SyncCollection::ALL.map(|collection| KindChoice::Disable { collection });
+    let choices = SyncCollection::FIRST.map(|collection| KindChoice::Disable { collection });
     fixture
         .tracking
         .choose("space-a", &choices, None)
@@ -825,7 +825,7 @@ fn a_late_settlement_or_drop_never_reaches_a_later_commit() {
     fixture.tracking.drop_sent(settled).expect("late drop");
     later_is_untouched(later, "after a drop");
 
-    for collection in SyncCollection::ALL {
+    for collection in SyncCollection::FIRST {
         fixture.tracking.disable(collection).expect("disable");
     }
     fixture.enable("space-a").expect("enable");
@@ -1100,7 +1100,7 @@ fn query_names(fixture: &Fixture) -> Vec<String> {
         .into_iter()
         .filter_map(|record| match record.content {
             RecordContent::SavedSqlQuery(query) => Some(query.name),
-            RecordContent::Snippet(_) => None,
+            RecordContent::Snippet(_) | RecordContent::SshTunnel(_) => None,
         })
         .collect()
 }

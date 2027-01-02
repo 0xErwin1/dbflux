@@ -239,7 +239,7 @@ fn the_backup_is_of_the_database_that_is_turned_on() {
 
     let copy = dbflux_storage::bootstrap::StorageRuntime::for_path(backup).expect("backup");
     let tracking = copy.change_tracking().expect("tracking");
-    let held: BTreeMap<_, _> = SyncCollection::ALL
+    let held: BTreeMap<_, _> = SyncCollection::FIRST
         .into_iter()
         .flat_map(|kind| tracking.rows(kind).expect("rows"))
         .map(|row| ((row.content.collection(), row.id), row.content))
