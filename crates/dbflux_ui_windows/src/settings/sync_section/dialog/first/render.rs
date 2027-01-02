@@ -61,6 +61,7 @@ fn difference_cells(difference: &Difference, cx: &App) -> Vec<AnyElement> {
             let kind = match collection {
                 SyncCollection::SavedSqlQuery => dbflux_i18n::t!("sync.dialog.saved_query"),
                 SyncCollection::Snippet => dbflux_i18n::t!("sync.dialog.your_snippet"),
+                SyncCollection::SshTunnel => dbflux_i18n::t!("sync.dialog.ssh_tunnel"),
             };
             (
                 subject(kind, here.clone(), false),

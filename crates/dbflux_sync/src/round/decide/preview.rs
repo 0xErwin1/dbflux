@@ -41,6 +41,7 @@ impl<S: CopyStore> Run<'_, S> {
         let enabled = self.tracking.enabled()?;
         let off: Vec<SyncCollection> = SyncCollection::ALL
             .into_iter()
+            .filter(|kind| self.choice_kinds.contains(&kind.name()))
             .filter(|kind| !enabled.iter().any(|on| on.collection == *kind))
             .collect();
         if off.is_empty() {
@@ -130,7 +131,7 @@ impl<S: CopyStore> Run<'_, S> {
             .iter()
             .filter_map(|item| match &item.record.content {
                 RecordContent::SavedSqlQuery(query) => Some((item.record.id.as_str(), query)),
-                RecordContent::Snippet(_) => None,
+                RecordContent::Snippet(_) | RecordContent::SshTunnel(_) => None,
             })
             .filter(|(id, _)| {
                 !in_account.contains_key(&(collection.name(), *id))
@@ -581,7 +582,7 @@ fn snippets_after<'a>(
         .iter()
         .filter_map(|item| match &item.record.content {
             RecordContent::Snippet(snippet) => Some((item.record.id.as_str(), snippet)),
-            RecordContent::SavedSqlQuery(_) => None,
+            RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => None,
         })
         .collect();
 

@@ -6,7 +6,7 @@ use super::apply::{put, query_content, snippet_content};
 use super::*;
 use crate::repositories::snp_snippets::SnippetError;
 
-const BOTH: [SyncCollection; 2] = SyncCollection::ALL;
+const BOTH: [SyncCollection; 2] = SyncCollection::FIRST;
 
 fn versions(snapshot: &Snapshot) -> Vec<(String, i64)> {
     snapshot

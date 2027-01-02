@@ -2470,10 +2470,17 @@ fn load_ssh_tunnels(
             },
             _ => dbflux_core::SshAuthMethod::Password,
         };
+        // The row of an aliased tunnel keeps the last target it was given,
+        // for sync. This desktop reads the target from `~/.ssh/config`, so it
+        // must not show or export the kept one.
+        let (host, port, user) = match dto.ssh_config_host {
+            Some(_) => (String::new(), 22, String::new()),
+            None => (dto.host, dto.port as u16, dto.user),
+        };
         let config = dbflux_core::SshTunnelConfig {
-            host: dto.host,
-            port: dto.port as u16,
-            user: dto.user,
+            host,
+            port,
+            user,
             auth_method,
             ssh_config_host: dto.ssh_config_host,
         };
@@ -4758,18 +4765,49 @@ mod tests {
             ssh_config_host: Option<&str>,
             name: &str,
         ) -> SshTunnelProfile {
+            // The forms save a tunnel behind an alias with no target.
+            let (host, port, user) = match ssh_config_host {
+                Some(_) => ("", 22, ""),
+                None => ("bastion.example.com", 2222, "deploy"),
+            };
             SshTunnelProfile {
                 id: Uuid::new_v4(),
                 name: name.to_string(),
                 config: SshTunnelConfig {
-                    host: "bastion.example.com".to_string(),
-                    port: 2222,
-                    user: "deploy".to_string(),
+                    host: host.to_string(),
+                    port,
+                    user: user.to_string(),
                     auth_method,
                     ssh_config_host: ssh_config_host.map(str::to_string),
                 },
                 save_secret: true,
             }
+        }
+
+        #[test]
+        fn a_tunnel_moved_to_an_alias_loads_no_target_and_its_row_keeps_it() {
+            let writer = StorageRuntime::in_memory().expect("runtime");
+            let mut moved = tunnel(SshAuthMethod::Password, None, "moved");
+            save_ssh_tunnels(&writer, std::slice::from_ref(&moved)).expect("save manual");
+
+            moved.config.ssh_config_host = Some("prod-bastion".to_string());
+            moved.config.host = String::new();
+            moved.config.port = 22;
+            moved.config.user = String::new();
+            save_ssh_tunnels(&writer, std::slice::from_ref(&moved)).expect("save alias");
+
+            let loaded = load_config(&fresh_reader(&writer))
+                .expect("load configuration")
+                .ssh_tunnels;
+            assert_eq!(loaded, vec![moved]);
+
+            save_ssh_tunnels(&writer, &loaded).expect("save what was loaded");
+            let rows = writer.ssh_tunnels().all().expect("rows");
+            let targets: Vec<_> = rows
+                .iter()
+                .map(|row| (row.host.as_str(), row.port, row.user.as_str()))
+                .collect();
+            assert_eq!(targets, vec![("bastion.example.com", 2222, "deploy")]);
         }
 
         #[test]

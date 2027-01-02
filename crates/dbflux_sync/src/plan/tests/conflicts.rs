@@ -44,7 +44,19 @@ fn kept(device: &Device, collection: SyncCollection, id: &str) {
     match collection {
         SyncCollection::SavedSqlQuery => device.query(id, "n", "a"),
         SyncCollection::Snippet => device.snippet(id, "s", "p", "body"),
+        SyncCollection::SshTunnel => {
+            device.enable_tunnels();
+            device.tunnel(id, "t", "h");
+        }
     }
+}
+
+/// The same tunnel on a desktop that does not keep its secret.
+fn unsaved_secret(mut content: RecordContent) -> RecordContent {
+    if let RecordContent::SshTunnel(tunnel) = &mut content {
+        tunnel.save_secret = false;
+    }
+    content
 }
 
 /// How two items are equal is what the kind of their content says, and the
@@ -69,6 +81,12 @@ fn items_equal_as_their_kind_says_become_one_and_nothing_else() {
             snippet_content("s", "p", "body"),
             snippet_content("s", "p", "body"),
             snippet_content("s", "p", "other"),
+        ),
+        (
+            SyncCollection::SshTunnel,
+            tunnel_content("t", "h"),
+            unsaved_secret(tunnel_content("t", "h")),
+            tunnel_content("t", "other"),
         ),
     ];
 

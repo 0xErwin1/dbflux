@@ -3,15 +3,54 @@
 use std::collections::BTreeSet;
 
 use dbflux_storage::{
-    BuiltInPrefix, RecordContent, SavedQueryContent, Snapshot, SnippetDraft, SyncCollection,
+    BuiltInPrefix, RecordContent, SavedQueryContent, Snapshot, SnippetDraft, SshTunnelAuth,
+    SshTunnelContent, SyncCollection,
 };
 
 use super::*;
 use crate::body::{Body, FORMAT, NotUnderstood, check_header};
 use crate::kind;
 
+fn tunnel() -> RecordContent {
+    RecordContent::SshTunnel(SshTunnelContent {
+        name: "n".into(),
+        host: "bastion.example".into(),
+        port: 2222,
+        user: "me".into(),
+        auth: SshTunnelAuth::Key,
+        save_secret: true,
+    })
+}
+
+/// The whole body of a tunnel. What belongs to one desktop is not in it, and
+/// a body that brings it is refused: the path of the key, the alias of the
+/// SSH configuration and any secret.
+#[test]
+fn the_body_of_a_tunnel_holds_only_what_every_desktop_shares() {
+    let bytes = kind::encoded(&tunnel()).expect("encode");
+    assert_eq!(
+        String::from_utf8(bytes).expect("text"),
+        r#"{"name":"n","host":"bastion.example","port":2222,"user":"me","auth_method":"key","save_secret":true}"#
+    );
+
+    let name = SyncCollection::SshTunnel.name();
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&kind::encoded(&tunnel()).expect("encode")).expect("json");
+        change(&mut body);
+        kind::read(name, body.to_string().as_bytes())
+    };
+    assert_eq!(with(&|_| {}), Some(tunnel()));
+    for local in ["key_path", "ssh_config_host", "password_secret_ref"] {
+        assert_eq!(with(&|body| body[local] = "x".into()), None, "{local}");
+    }
+    // A method or a port this build cannot keep as it is.
+    assert_eq!(with(&|body| body["auth_method"] = "agent".into()), None);
+    assert_eq!(with(&|body| body["port"] = 70000.into()), None);
+}
+
 /// A content of each kind of today.
-fn each_kind() -> [(SyncCollection, RecordContent); 2] {
+fn each_kind() -> [(SyncCollection, RecordContent); 3] {
     [
         (
             SyncCollection::SavedSqlQuery,
@@ -31,15 +70,19 @@ fn each_kind() -> [(SyncCollection, RecordContent); 2] {
                 body: "SELECT 1".into(),
             }),
         ),
+        (SyncCollection::SshTunnel, tunnel()),
     ]
 }
 
 #[test]
 fn every_collection_of_storage_has_one_descriptor() {
-    let described: BTreeSet<SyncCollection> =
-        [SavedQueryContent::COLLECTION, SnippetDraft::COLLECTION]
-            .into_iter()
-            .collect();
+    let described: BTreeSet<SyncCollection> = [
+        SavedQueryContent::COLLECTION,
+        SnippetDraft::COLLECTION,
+        SshTunnelContent::COLLECTION,
+    ]
+    .into_iter()
+    .collect();
     let of_storage: BTreeSet<SyncCollection> = SyncCollection::ALL.into_iter().collect();
 
     assert_eq!(described, of_storage, "one descriptor per kind");

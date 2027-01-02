@@ -186,7 +186,7 @@ fn a_stored_commit_that_carried_the_choice_saves_it_before_it_is_followed() {
 fn what_is_tracked_for_another_space_is_never_sent_to_this_one() {
     let (world, mut peers) = devices(&["laptop"]);
     let laptop = &mut peers[0];
-    for kind in SyncCollection::ALL {
+    for kind in SyncCollection::FIRST {
         laptop
             .device
             .tracking

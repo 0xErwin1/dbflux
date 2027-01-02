@@ -6,8 +6,8 @@ use std::fmt;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    ChangeTracking, Digest, FORMAT_2, SCHEMA, SyncCollection, immediate, is_on,
-    record_existing_rows, restore_triggers_in, stored_format, upgrade_to_3,
+    ChangeTracking, Digest, FORMAT_2, FORMAT_3, SCHEMA, SyncCollection, immediate, is_on,
+    record_existing_rows, restore_triggers_in, stored_format, upgrade_to,
 };
 use crate::error::StorageError;
 
@@ -260,9 +260,7 @@ fn enable(
             params![space_id, FORMAT_2],
         )?;
     }
-    if !collection.is_shared_choice() {
-        upgrade_to_3(conn)?;
-    }
+    upgrade_to(conn, collection.definition().format)?;
 
     let enabled: Option<i64> = conn
         .query_row(
@@ -394,7 +392,7 @@ fn require_current(conn: &Connection, preferences: &PreferenceRecord) -> Result<
 
 fn save_preference(conn: &Connection, preferences: &PreferenceRecord) -> Result<(), StorageError> {
     if preferences.record_id != SHARED_RECORD_ID {
-        upgrade_to_3(conn)?;
+        upgrade_to(conn, FORMAT_3)?;
     }
 
     if stored_format(conn)? == Some(FORMAT_2) {

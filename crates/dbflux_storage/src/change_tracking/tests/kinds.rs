@@ -2,7 +2,7 @@
 
 use super::*;
 
-const FUTURE: i64 = 4;
+const FUTURE: i64 = 5;
 
 fn schema(fixture: &Fixture) -> Vec<String> {
     test_support::query_column(
@@ -109,7 +109,7 @@ fn opening_upgrades_an_older_format_and_keeps_every_state() {
     assert_eq!(fixture.marked(), vec![change(SNIPPET, "gone", true)]);
     assert_eq!(
         fixture.tracking.enabled().expect("enabled"),
-        SyncCollection::ALL.map(|collection| EnabledCollection {
+        SyncCollection::FIRST.map(|collection| EnabledCollection {
             collection,
             generation: 0,
             first_sync_done: false,
@@ -153,7 +153,7 @@ fn a_format_2_database_opens_uses_and_opens_again_by_format_2_rules() {
         let tracking = reopened.change_tracking().expect("tracking");
         assert_eq!(
             tracking.enabled().expect("enabled").len(),
-            SyncCollection::ALL.len()
+            SyncCollection::FIRST.len()
         );
         assert_eq!(
             tracking.preferences().expect("preferences"),
@@ -435,7 +435,7 @@ fn every_tracked_column_exists_after_all_migrations() {
 fn a_new_kind_raises_the_format() {
     assert_eq!(
         (FORMAT, SyncCollection::ALL.map(SyncCollection::name)),
-        (3, ["saved_sql_query", "snippet"]),
+        (4, ["saved_sql_query", "snippet", "ssh_tunnel_profile"]),
         "raise FORMAT together with the collections or tables, and give the upgrade from the old one"
     );
 }
@@ -500,7 +500,7 @@ fn the_count_of_a_kind_is_that_of_its_rows_without_the_built_ins() {
         if enabled {
             fixture.enable("space-a").expect("enable");
         }
-        for collection in SyncCollection::ALL {
+        for collection in SyncCollection::FIRST {
             let rows = fixture.tracking.rows(collection).expect("rows").len();
             assert_eq!(fixture.tracking.count(collection).expect("count"), rows);
         }

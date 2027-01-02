@@ -2,22 +2,22 @@
 
 /// A collection of synced items.
 ///
-/// A new one raises the `FORMAT` of the tracking tables: an older build fails on
-/// a collection it does not know, and leaves a newer format alone.
+/// A new one raises the `FORMAT` of the tracking tables and names it in its
+/// definition: an older build fails on a collection it does not know, and
+/// leaves a newer format alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SyncCollection {
     SavedSqlQuery,
     Snippet,
+    SshTunnel,
 }
 
 impl SyncCollection {
-    pub const ALL: [Self; 2] = [Self::SavedSqlQuery, Self::Snippet];
+    pub const ALL: [Self; 3] = [Self::SavedSqlQuery, Self::Snippet, Self::SshTunnel];
 
-    /// Whether this kind keeps its choice in the shared record
-    /// `preferences/sync`.
-    pub(crate) fn is_shared_choice(self) -> bool {
-        matches!(self, Self::SavedSqlQuery | Self::Snippet)
-    }
+    /// The kinds of the first format, which share the choice record
+    /// `preferences/sync`. Every later kind has a record of its own.
+    pub const FIRST: [Self; 2] = [Self::SavedSqlQuery, Self::Snippet];
 
     /// The collection's name in the protocol and in the state table.
     pub fn name(self) -> &'static str {
@@ -29,10 +29,11 @@ impl SyncCollection {
     }
 
     pub(super) fn definition(self) -> &'static Collection {
-        let [snippet, saved_query] = &COLLECTIONS;
+        let [snippet, saved_query, ssh_tunnel] = &COLLECTIONS;
         match self {
             Self::Snippet => snippet,
             Self::SavedSqlQuery => saved_query,
+            Self::SshTunnel => ssh_tunnel,
         }
     }
 }
@@ -46,15 +47,18 @@ pub(super) struct Collection {
     tracked: &'static [&'static str],
     /// Only rows where this column is NULL belong to the collection.
     only_where_null: Option<&'static str>,
+    /// The first tracking format whose builds know the collection.
+    pub(super) format: i64,
 }
 
-pub(super) const COLLECTIONS: [Collection; 2] = [
+pub(super) const COLLECTIONS: [Collection; 3] = [
     Collection {
         name: "snippet",
         table: "snp_snippets",
         id_column: "id",
         tracked: &["name", "prefix", "language", "body"],
         only_where_null: Some("builtin_key"),
+        format: 2,
     },
     Collection {
         name: "saved_sql_query",
@@ -62,6 +66,17 @@ pub(super) const COLLECTIONS: [Collection; 2] = [
         id_column: "id",
         tracked: &["name", "sql", "is_favorite"],
         only_where_null: None,
+        format: 2,
+    },
+    // The path of the key, the alias of the SSH configuration and the secret
+    // references belong to this desktop, so a change of them is not one.
+    Collection {
+        name: "ssh_tunnel_profile",
+        table: "cfg_ssh_tunnel_profiles",
+        id_column: "id",
+        tracked: &["name", "host", "port", "user", "auth_method", "save_secret"],
+        only_where_null: None,
+        format: 4,
     },
 ];
 

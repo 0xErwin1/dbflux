@@ -165,7 +165,7 @@ impl Kind for ConnectionStandIn {
         SavedQueryContent::kept_out(id, snapshot)
     }
 
-    fn equal_by(&self) -> [String; 4] {
+    fn equal_by(&self) -> Vec<String> {
         self.inner.equal_by()
     }
 

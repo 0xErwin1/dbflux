@@ -10,6 +10,7 @@ mod needs;
 mod raise;
 mod references;
 mod rename;
+mod ssh_tunnels;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};
 use crate::repositories::snp_snippets::{SnippetDraft, SnippetRepo};
@@ -56,7 +57,7 @@ impl Fixture {
     }
 
     fn enable(&self, space: &str) -> Result<(), StorageError> {
-        for collection in SyncCollection::ALL {
+        for collection in SyncCollection::FIRST {
             self.tracking.enable(space, collection, 0)?;
         }
         Ok(())

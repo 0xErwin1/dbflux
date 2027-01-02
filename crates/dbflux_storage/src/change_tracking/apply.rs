@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SyncCollection, unread,
+    Digest, EnabledCollection, RecordContent, RemoteBatch, RemoteOp, SshTunnelContent,
+    SyncCollection, unread,
 };
 use crate::error::StorageError;
 use crate::repositories::snp_snippets::{SnippetDraft, now_millis};
@@ -406,8 +407,36 @@ fn store(conn: &Connection, id: &str, content: &RecordContent) -> Result<(), Sto
             )?;
         }
         RecordContent::Snippet(draft) => store_snippet(conn, id, draft)?,
+        RecordContent::SshTunnel(tunnel) => store_ssh_tunnel(conn, id, tunnel)?,
     }
 
+    Ok(())
+}
+
+/// The key path, the SSH configuration alias and the secret references of a
+/// tunnel that is here are not written.
+fn store_ssh_tunnel(
+    conn: &Connection,
+    id: &str,
+    tunnel: &SshTunnelContent,
+) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT INTO cfg_ssh_tunnel_profiles
+             (id, name, host, port, user, auth_method, save_secret)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, host = excluded.host,
+             port = excluded.port, user = excluded.user, auth_method = excluded.auth_method,
+             save_secret = excluded.save_secret, updated_at = datetime('now')",
+        params![
+            id,
+            tunnel.name,
+            tunnel.host,
+            tunnel.port,
+            tunnel.user,
+            tunnel.auth.as_str(),
+            tunnel.save_secret
+        ],
+    )?;
     Ok(())
 }
 
@@ -489,13 +518,8 @@ fn add(
 
     store(conn, id, content)?;
 
-    if let (SyncCollection::SavedSqlQuery, Some(source)) = (collection, local_values_of) {
-        conn.execute(
-            "UPDATE st_saved_queries SET (folder_id, connection_id) =
-                 (SELECT folder_id, connection_id FROM st_saved_queries WHERE id = ?2)
-             WHERE id = ?1",
-            [id, source],
-        )?;
+    if let Some(source) = local_values_of {
+        copy_local_values(conn, collection, source, id)?;
     }
 
     let state = NewState {
@@ -505,6 +529,44 @@ fn add(
         deleted: false,
     };
     set_state(conn, collection, id, state)
+}
+
+/// What an item keeps only on this desktop, from `source` to its new copy
+/// `id`. The secret of a tunnel is in the keyring under its id and is not
+/// copied, so the copy asks for it.
+fn copy_local_values(
+    conn: &Connection,
+    collection: SyncCollection,
+    source: &str,
+    id: &str,
+) -> Result<(), StorageError> {
+    match collection {
+        SyncCollection::SavedSqlQuery => {
+            conn.execute(
+                "UPDATE st_saved_queries SET (folder_id, connection_id) =
+                     (SELECT folder_id, connection_id FROM st_saved_queries WHERE id = ?2)
+                 WHERE id = ?1",
+                [id, source],
+            )?;
+        }
+        SyncCollection::SshTunnel => {
+            conn.execute(
+                "UPDATE cfg_ssh_tunnel_profiles SET (key_path, ssh_config_host) =
+                     (SELECT key_path, ssh_config_host FROM cfg_ssh_tunnel_profiles
+                      WHERE id = ?2)
+                 WHERE id = ?1",
+                [id, source],
+            )?;
+            conn.execute(
+                "INSERT INTO cfg_ssh_tunnel_auth (ssh_tunnel_profile_id, key_path)
+                 SELECT ?1, key_path FROM cfg_ssh_tunnel_auth WHERE ssh_tunnel_profile_id = ?2",
+                [id, source],
+            )?;
+        }
+        SyncCollection::Snippet => {}
+    }
+
+    Ok(())
 }
 
 fn delete(conn: &Connection, collection: SyncCollection, id: &str) -> Result<(), StorageError> {
@@ -525,6 +587,9 @@ fn rename(
     from: &str,
     to: &str,
 ) -> Result<(), StorageError> {
+    // The auth row of a tunnel follows its id after it, in `move_references`.
+    conn.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+
     let definition = collection.definition();
     let renamed = conn.execute(
         &format!(
@@ -540,6 +605,8 @@ fn rename(
             collection.name()
         )));
     }
+
+    move_references(conn, collection, from, to)?;
 
     // Each statement names the whole key: without the space it reads every state.
     conn.execute(
@@ -560,6 +627,30 @@ fn rename(
         "UPDATE syn_kinds SET life = random() WHERE collection = ?1",
         [collection.name()],
     )?;
+    Ok(())
+}
+
+/// The rows that name an item by its id name it by the new one.
+fn move_references(
+    conn: &Connection,
+    collection: SyncCollection,
+    from: &str,
+    to: &str,
+) -> Result<(), StorageError> {
+    let references: &[&str] = match collection {
+        SyncCollection::SshTunnel => &["cfg_ssh_tunnel_auth", "cfg_connection_profiles"],
+        SyncCollection::SavedSqlQuery | SyncCollection::Snippet => &[],
+    };
+
+    for table in references {
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET ssh_tunnel_profile_id = ?2 WHERE ssh_tunnel_profile_id = ?1"
+            ),
+            [from, to],
+        )?;
+    }
+
     Ok(())
 }
 

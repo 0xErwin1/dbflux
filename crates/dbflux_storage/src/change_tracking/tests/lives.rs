@@ -163,7 +163,7 @@ fn play(
     both_kinds: bool,
     case: &str,
 ) {
-    for collection in SyncCollection::ALL {
+    for collection in SyncCollection::FIRST {
         fixture.tracking.disable(collection).expect("reset");
     }
     fixture.sql("DELETE FROM st_saved_queries");
@@ -394,7 +394,7 @@ fn turn_off_when_due(_: TraceEvent<'_>) {
         STATEMENTS_BEFORE.set(left);
     } else if let Some(other) = TURN_OFF.take() {
         TURNED_OFF.set(Some(
-            SyncCollection::ALL
+            SyncCollection::FIRST
                 .into_iter()
                 .try_for_each(|collection| other.disable(collection)),
         ));
@@ -482,7 +482,7 @@ fn the_feed_position_is_read_at_one_moment() {
 #[test]
 fn a_snapshot_and_the_rows_are_read_at_one_moment() {
     turn_off_during(|tracking| tracking.snapshot(&[]));
-    turn_off_during(|tracking| tracking.snapshot(&SyncCollection::ALL));
+    turn_off_during(|tracking| tracking.snapshot(&SyncCollection::FIRST));
     turn_off_during(|tracking| tracking.rows(QUERY));
 }
 
