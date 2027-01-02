@@ -311,6 +311,7 @@ fn while_the_choice_of_tunnels_cannot_be_read_only_they_wait() {
         assert_eq!(names(&laptop), ["home", "new", "work"]);
         assert_eq!(every_live(&world, &phone, TUNNEL), ["t2"]);
         assert_eq!(every_live(&world, &phone, QUERY), ["q", "q2"]);
+        let before = head(&world, &laptop);
         for choice in [Choice::Off, Choice::OffAndDelete, Choice::On] {
             let error = laptop.set(&world, TUNNEL, choice).expect_err("unreadable");
             let told = if newer {
@@ -319,6 +320,7 @@ fn while_the_choice_of_tunnels_cannot_be_read_only_they_wait() {
                 matches!(error, ChoiceError::Unreadable)
             };
             assert!(told, "{choice:?}: {error:?}");
+            assert_eq!(head(&world, &laptop), before, "{choice:?}");
         }
 
         // No device of this format writes over a newer one.
