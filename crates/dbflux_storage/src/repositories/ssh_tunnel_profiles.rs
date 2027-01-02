@@ -41,6 +41,15 @@ pub struct SshTunnelProfileRepository {
     gate: SyncGate,
 }
 
+fn refuse_former_id(conn: &Connection, id: &str) -> Result<(), StorageError> {
+    if renames::is_former_tunnel_id(conn, id)? {
+        return Err(StorageError::Data(format!(
+            "SSH tunnel {id} took another id in sync, open it again"
+        )));
+    }
+    Ok(())
+}
+
 impl SshTunnelProfileRepository {
     /// Creates a new repository instance.
     #[cfg(test)]
@@ -83,11 +92,7 @@ impl SshTunnelProfileRepository {
     ) -> Result<T, StorageError> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
 
-        if renames::is_former_tunnel_id(&tx, id)? {
-            return Err(StorageError::Data(format!(
-                "SSH tunnel {id} took another id in sync, open it again"
-            )));
-        }
+        refuse_former_id(&tx, id)?;
 
         let changes = |conn: &Connection| {
             conn.query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
@@ -100,6 +105,14 @@ impl SshTunnelProfileRepository {
 
         tx.commit()?;
         Ok(value)
+    }
+
+    /// Refuses what a delete of `id` would be refused for now, so that nothing
+    /// kept outside the database is removed for a tunnel that stays.
+    pub fn check_delete(&self, id: &str) -> Result<(), StorageError> {
+        let tx = self.conn().unchecked_transaction()?;
+        refuse_former_id(&tx, id)?;
+        self.gate.check(&tx, SyncCollection::SshTunnel)
     }
 
     /// Returns a SshTunnelAuthRepository for managing auth credentials.

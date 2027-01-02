@@ -228,6 +228,7 @@ fn assert_refused(result: Result<(), StorageError>, write: &str) {
 fn a_closed_gate_refuses_every_write_of_a_synced_tunnel() {
     let fixture = Fixture::with_a_tunnel();
     let tunnels = fixture.runtime.ssh_tunnels();
+    fixture.connection_through_tunnel("here");
     fixture.runtime.sync_gate().set(closed());
     let mut edited = tunnel("here");
     edited.host = "other".into();
@@ -240,7 +241,9 @@ fn a_closed_gate_refuses_every_write_of_a_synced_tunnel() {
         tunnels.delete_and_clear_references("here"),
         "delete and clear",
     );
+    assert_refused(tunnels.check_delete("here"), "check a delete");
     assert_eq!(fixture.tunnel_ids(), ["here"]);
+    assert_eq!(fixture.tunnel_of_the_connection(), "here");
 
     // Saving what is already there changes nothing, so it is not refused.
     tunnels

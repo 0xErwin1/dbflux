@@ -6200,6 +6200,7 @@ settings:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
       delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
+      secret_save_failed: "SSH 터널의 비밀번호 또는 암호 구문을 저장하지 못했습니다: %{error}"
       test_failed: "SSH 터널 테스트 실패: %{error}"
     host_key:
       unknown_title: "알 수 없는 호스트 키"

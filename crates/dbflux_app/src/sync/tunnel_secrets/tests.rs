@@ -351,6 +351,58 @@ fn a_password_that_was_not_saved_leaves_the_move_waiting() {
 }
 
 #[test]
+fn a_password_that_cannot_be_recorded_as_the_newer_one_is_not_saved() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    device.sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE ON syn_renames
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    let locked: RwLock<Box<dyn SecretStore>> = RwLock::new(Box::new(store.clone()));
+    save_tunnel_secret(&device.runtime, &locked, &id(2), &"typed".to_owned().into())
+        .expect_err("the database refuses");
+
+    assert_eq!(store.held(), [entry(1, SECRET)]);
+    device.sql("DROP TRIGGER refuse");
+    device.moves(&store);
+    assert_eq!(store.held(), [entry(2, SECRET)]);
+}
+
+#[test]
+fn a_password_of_another_tunnel_under_the_former_id_stays_there() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    device.sql(&format!(
+        "INSERT INTO cfg_ssh_tunnel_profiles (id, name, host, port, user, auth_method, save_secret)
+         VALUES ('{}', 'other', 'c', 22, 'me', 'password', 1)",
+        id(1)
+    ));
+    device.save_secret(&store, 1, "typed");
+
+    device.moves(&store);
+
+    assert_eq!(store.held(), [entry(1, "typed")]);
+    assert_eq!(device.waiting(), 0);
+}
+
+#[test]
+fn a_password_saved_under_a_former_id_that_nobody_has_follows_the_tunnel() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    device.save_secret(&store, 1, "typed");
+
+    device.moves(&store);
+
+    assert_eq!(store.held(), [entry(2, "typed")]);
+}
+
+#[test]
 fn no_secret_reaches_the_database() {
     let device = Device::new();
     let store = TestStore::default();

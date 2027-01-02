@@ -3,6 +3,7 @@ use dbflux_app::keymap::Modifiers;
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{LogErr, SshAuthMethod, SshTunnelProfile};
 use dbflux_ssh::RecordedHostKey;
+use dbflux_storage::error::StorageError;
 use dbflux_ui_base::AppStateChanged;
 use dbflux_ui_base::keymap::key_chord_from_gpui;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -422,10 +423,12 @@ impl SshTunnelsSection {
 
         let is_edit = self.editing_tunnel_id.is_some();
 
-        self.app_state.update(cx, |state, cx| {
-            if tunnel.save_secret && !secret.is_empty() {
-                state.save_ssh_tunnel_secret(&tunnel, &SecretString::from(secret.clone()));
-            }
+        let secret_saved = self.app_state.update(cx, |state, cx| {
+            let secret_saved = if tunnel.save_secret && !secret.is_empty() {
+                state.save_ssh_tunnel_secret(&tunnel, &SecretString::from(secret.clone()))
+            } else {
+                Ok(())
+            };
 
             if is_edit {
                 state.update_ssh_tunnel(tunnel.clone());
@@ -434,7 +437,11 @@ impl SshTunnelsSection {
             }
 
             cx.emit(AppStateChanged);
+            secret_saved
         });
+        if let Err(error) = secret_saved {
+            ssh_shared::report_tunnel_secret_failure(&error, cx);
+        }
 
         self.ssh_selected_idx = self
             .app_state
@@ -456,14 +463,27 @@ impl SshTunnelsSection {
             return;
         };
 
-        let deleted_idx = self.app_state.update(cx, |state, cx| {
+        let deleted = self.app_state.update(cx, |state, cx| {
             let idx = state.ssh_tunnels().iter().position(|t| t.id == tunnel_id);
             if let Some(index) = idx {
-                state.remove_ssh_tunnel(index);
+                state.remove_ssh_tunnel(index)?;
             }
             cx.emit(AppStateChanged);
-            idx
+            Ok::<_, StorageError>(idx)
         });
+        let deleted_idx = match deleted {
+            Ok(deleted_idx) => deleted_idx,
+            Err(error) => {
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::Storage,
+                        dbflux_i18n::t!("settings.ssh_tunnels.error.delete_failed", error = error),
+                    ),
+                    cx,
+                );
+                return;
+            }
+        };
 
         if self.editing_tunnel_id == Some(tunnel_id) {
             self.editing_tunnel_id = None;

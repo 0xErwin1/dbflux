@@ -59,7 +59,7 @@ use crate::config_loader::EditableGlobalHook;
 use crate::history_manager_sqlite::{SavedQueriesRead, SavedQueriesReload};
 use crate::machine_links::{MachineUsage, SeenServers};
 use crate::rpc_services::ExternalDriverDiagnostic;
-use crate::sync::tunnel_secrets::save_tunnel_secret;
+use crate::sync::tunnel_secrets::{MoveError, save_tunnel_secret};
 
 pub use dbflux_core::{
     ApplyFetchOutcome, ConnectProfileParams, ConnectedProfile, DangerousQuerySuppressions,
@@ -1520,11 +1520,14 @@ impl AppState {
         self.facade.secrets.get_ssh_tunnel_secret(tunnel)
     }
 
-    pub fn save_ssh_tunnel_secret(&self, tunnel: &SshTunnelProfile, secret: &SecretString) {
+    /// Saves the secret of `tunnel`. A failure is for the caller to report.
+    pub fn save_ssh_tunnel_secret(
+        &self,
+        tunnel: &SshTunnelProfile,
+        secret: &SecretString,
+    ) -> Result<(), MoveError> {
         let store = self.facade.secrets.secret_store_arc();
-        if let Err(error) = save_tunnel_secret(&self.storage_runtime, &store, &tunnel.id, secret) {
-            log::error!("Failed to save SSH tunnel secret: {error}");
-        }
+        save_tunnel_secret(&self.storage_runtime, &store, &tunnel.id, secret)
     }
 
     fn record_config_event(
@@ -1577,9 +1580,10 @@ impl AppState {
     /// unless a writer is installed (see [`ProfileSave`]).
     pub fn add_profile_in_folder(
         &mut self,
-        profile: ConnectionProfile,
+        mut profile: ConnectionProfile,
         folder_id: Option<Uuid>,
     ) -> ProfileSave {
+        self.follow_renamed_tunnel(&mut profile);
         let profile_id = profile.id;
         self.facade.add_profile_in_folder(profile, folder_id);
 
@@ -1614,7 +1618,8 @@ impl AppState {
 
     /// Replaces the profile with the id of `profile` and requests the write of
     /// its row. See [`Self::add_profile_in_folder`].
-    pub fn update_profile(&mut self, profile: ConnectionProfile) -> ProfileSave {
+    pub fn update_profile(&mut self, mut profile: ConnectionProfile) -> ProfileSave {
+        self.follow_renamed_tunnel(&mut profile);
         let profile_id = profile.id;
         self.facade.connections.clear_connect_failure(profile.id);
         self.remembered_connection_passwords.remove(&profile.id);
@@ -1984,9 +1989,21 @@ impl AppState {
         self.save_profiles();
     }
 
-    #[allow(dead_code)]
-    pub fn remove_ssh_tunnel(&mut self, idx: usize) -> Option<SshTunnelProfile> {
-        let removed = self.facade.remove_ssh_tunnel(idx)?;
+    /// Removes the tunnel at `idx`, its secret, and its id from the
+    /// connections. A delete that the storage refuses now removes nothing.
+    pub fn remove_ssh_tunnel(
+        &mut self,
+        idx: usize,
+    ) -> Result<Option<SshTunnelProfile>, dbflux_storage::error::StorageError> {
+        let Some(tunnel) = self.facade.ssh_tunnels.items.get(idx) else {
+            return Ok(None);
+        };
+        self.storage_runtime
+            .ssh_tunnels()
+            .check_delete(&tunnel.id.to_string())?;
+        let Some(removed) = self.facade.remove_ssh_tunnel(idx) else {
+            return Ok(None);
+        };
 
         // Saving only upserts a profile, so the removed row has to be deleted
         // explicitly or it reappears on restart.
@@ -2012,7 +2029,7 @@ impl AppState {
             }
             references
         });
-        Some(removed)
+        Ok(Some(removed))
     }
 
     #[allow(dead_code)]
@@ -6229,7 +6246,10 @@ mod tests {
         assert_eq!(loaded.ssh_tunnels.len(), 1, "tunnel must be persisted");
 
         state.remove_proxy(0).expect("remove proxy");
-        state.remove_ssh_tunnel(0).expect("remove tunnel");
+        state
+            .remove_ssh_tunnel(0)
+            .expect("remove tunnel")
+            .expect("a tunnel");
 
         let loaded =
             crate::config_loader::load_config(state.storage_runtime()).expect("load configuration");

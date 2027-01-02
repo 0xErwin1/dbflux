@@ -26,7 +26,7 @@ pub use self::records::{
     BuiltInPrefix, DeleteMark, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch,
     RemoteOp, SavedQueryContent, Snapshot, SshTunnelAuth, SshTunnelContent, TrackedItem,
 };
-pub use self::renames::SecretMove;
+pub use self::renames::{ReplacedMoves, SecretMove};
 use self::sent::{Pushed, acknowledge};
 pub use self::sent::{SentChange, SentCommit};
 use crate::error::StorageError;

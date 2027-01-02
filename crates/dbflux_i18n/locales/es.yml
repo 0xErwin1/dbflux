@@ -6201,6 +6201,7 @@ settings:
       host_and_user_required: El host y el usuario son obligatorios
       save_failed: "No se pudieron guardar los perfiles de túnel SSH: %{error}"
       delete_failed: "No se pudo eliminar el perfil de túnel SSH: %{error}"
+      secret_save_failed: "No se pudo guardar la contraseña o frase de contraseña del túnel SSH: %{error}"
       test_failed: "Falló la prueba del túnel SSH: %{error}"
     host_key:
       unknown_title: "Clave de host desconocida"

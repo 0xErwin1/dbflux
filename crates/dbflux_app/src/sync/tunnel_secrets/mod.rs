@@ -56,7 +56,9 @@ pub fn move_tunnel_secrets(
 }
 
 /// Saves the secret of a tunnel. One that still waits to be moved to this id is
-/// older, and does not replace it later.
+/// older, and does not replace it later. That is recorded first, and undone if
+/// the keyring refuses: recorded after, a failure would leave the older one to
+/// overwrite this.
 pub fn save_tunnel_secret(
     runtime: &StorageRuntime,
     store: &RwLock<Box<dyn SecretStore>>,
@@ -70,12 +72,16 @@ pub fn save_tunnel_secret(
         return Ok(());
     }
 
-    store
-        .set(&ssh_tunnel_secret_ref(id), secret)
-        .map_err(|error| MoveError::Keyring(Box::new(error)))?;
-    runtime
-        .change_tracking()?
-        .replace_secret_moves_to(&id.to_string())?;
+    let tracking = runtime.change_tracking()?;
+    let older = tracking.replace_secret_moves_to(&id.to_string())?;
+
+    if let Err(error) = store.set(&ssh_tunnel_secret_ref(id), secret) {
+        if let Err(error) = tracking.keep_secret_moves(&older) {
+            log::error!("An SSH tunnel secret that waited to be moved was dropped: {error}");
+        }
+        return Err(MoveError::Keyring(Box::new(error)));
+    }
+
     Ok(())
 }
 

@@ -75,7 +75,7 @@ pub fn reload_ssh_access(
 
     cx.spawn(async move |cx| {
         loop {
-            let reload = cx.update(|cx| app_state.read(cx).ssh_access_reload());
+            let reload = cx.update(|cx| app_state.update(cx, |state, _| state.ssh_access_reload()));
             let read = cx
                 .background_executor()
                 .spawn(async move { reload.read() })

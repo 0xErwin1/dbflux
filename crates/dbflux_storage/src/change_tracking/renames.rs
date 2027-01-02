@@ -2,7 +2,7 @@
 //! secret kept under it in the keyring, and what is saved from a copy read
 //! before.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{ChangeTracking, immediate, is_on};
 use crate::error::StorageError;
@@ -42,6 +42,13 @@ pub struct SecretMove {
     pub replaced: bool,
 }
 
+/// What a secret that is about to be saved changed among the moves that wait.
+#[derive(Debug)]
+pub struct ReplacedMoves {
+    replaced: Vec<i64>,
+    dropped: Vec<i64>,
+}
+
 impl ChangeTracking {
     /// The secrets that wait to be moved, in the order the renames happened,
     /// whether or not anything is still tracked.
@@ -71,27 +78,81 @@ impl ChangeTracking {
         Ok(moves)
     }
 
-    /// Records that a secret was saved under `to`: the ones that wait to be
-    /// moved there are older, and must not replace it.
-    pub fn replace_secret_moves_to(&self, to: &str) -> Result<(), StorageError> {
+    /// Records that a secret is about to be saved under `to`: the ones that
+    /// wait to be moved there are older, and must not replace it. When it could
+    /// not be saved, [`Self::keep_secret_moves`] undoes this.
+    pub fn replace_secret_moves_to(&self, to: &str) -> Result<ReplacedMoves, StorageError> {
         let tx = immediate(&self.conn)?;
         is_on(&tx)?;
 
-        if exists(&tx)? {
+        if !exists(&tx)? {
+            return Ok(ReplacedMoves {
+                replaced: Vec::new(),
+                dropped: Vec::new(),
+            });
+        }
+
+        let changed = |sql: &str| -> Result<Vec<i64>, StorageError> {
+            Ok(tx
+                .prepare(sql)?
+                .query_map([to], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        };
+        let moves = ReplacedMoves {
+            replaced: changed(
+                "UPDATE syn_renames SET replaced = 1
+                 WHERE to_id = ?1 AND moved = 0 AND replaced = 0 RETURNING place",
+            )?,
+            // A tunnel is under `to` again, the one that left or another, so
+            // the new secret is of that one and must not leave. Without a
+            // tunnel it is saved from an old copy, and follows the rename.
+            dropped: changed(
+                "UPDATE syn_renames SET moved = 1
+                 WHERE from_id = ?1 AND moved = 0
+                     AND (now_id IS NULL
+                          OR EXISTS (SELECT 1 FROM cfg_ssh_tunnel_profiles WHERE id = ?1))
+                 RETURNING place",
+            )?,
+        };
+
+        tx.commit()?;
+        Ok(moves)
+    }
+
+    /// Lets the moves wait as they did before `moves` was recorded.
+    pub fn keep_secret_moves(&self, moves: &ReplacedMoves) -> Result<(), StorageError> {
+        let tx = immediate(&self.conn)?;
+
+        for place in &moves.replaced {
             tx.execute(
-                "UPDATE syn_renames SET replaced = 1 WHERE to_id = ?1 AND moved = 0",
-                [to],
+                "UPDATE syn_renames SET replaced = 0 WHERE place = ?1",
+                [place],
             )?;
-            // The tunnel is under `to` again, so what it held there when it
-            // left is gone, and the new secret must not leave with it.
-            tx.execute(
-                "UPDATE syn_renames SET moved = 1 WHERE from_id = ?1 AND now_id IS NULL",
-                [to],
-            )?;
+        }
+        for place in &moves.dropped {
+            tx.execute("UPDATE syn_renames SET moved = 0 WHERE place = ?1", [place])?;
         }
 
         tx.commit()?;
         Ok(())
+    }
+
+    /// The id under which the tunnel that had `id` is now. `None` when `id`
+    /// is no former id, or a tunnel has it.
+    pub fn renamed_tunnel(&self, id: &str) -> Result<Option<String>, StorageError> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !is_former_tunnel_id(&tx, id)? {
+            return Ok(None);
+        }
+
+        Ok(tx
+            .query_row(
+                "SELECT now_id FROM syn_renames WHERE from_id = ?1 AND now_id IS NOT NULL
+                 ORDER BY place DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Records that the secret of `done` is under the new id.

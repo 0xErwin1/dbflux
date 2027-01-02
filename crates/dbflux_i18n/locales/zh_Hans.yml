@@ -6201,6 +6201,7 @@ settings:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
       delete_failed: "删除 SSH 隧道配置失败：%{error}"
+      secret_save_failed: "无法保存 SSH 隧道的密码或密码短语：%{error}"
       test_failed: "测试 SSH 隧道失败：%{error}"
     host_key:
       unknown_title: "主机密钥未知"
