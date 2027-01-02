@@ -436,7 +436,7 @@ fn build_client(
     }
 
     if let Some(endpoint) = &config.endpoint {
-        builder = builder.endpoint_url(endpoint);
+        builder = builder.endpoint_url(endpoint_base_url(endpoint));
     }
 
     if config.path_style {
@@ -444,6 +444,22 @@ fn build_client(
     }
 
     Ok(Client::from_conf(builder.build()))
+}
+
+/// Ends an endpoint that has a path with `/`.
+///
+/// The SDK appends a path-style bucket name straight after the endpoint path,
+/// so `/storage/v1/s3` would otherwise become `/storage/v1/s3my-bucket`.
+fn endpoint_base_url(endpoint: &str) -> String {
+    let has_path = endpoint
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.contains('/'));
+
+    if has_path && !endpoint.ends_with('/') {
+        format!("{endpoint}/")
+    } else {
+        endpoint.to_string()
+    }
 }
 
 fn probe_connection(client: &Client, config: &S3ProfileConfig) -> Result<(), DbError> {
@@ -2677,5 +2693,97 @@ mod tests {
             .expect("nothing was refused");
 
         assert_eq!(outcome.deleted_count, 1);
+    }
+
+    /// Answers every request with an empty listing and sends its request line.
+    fn recording_endpoint() -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                let request_line = lines.next().unwrap_or_default();
+                lines.take_while(|line| !line.is_empty()).for_each(drop);
+
+                let body = if request_line.contains("list-type=2") {
+                    "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                } else {
+                    "<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"
+                };
+                // Recorded before the answer, so no request the client saw
+                // answered is missing.
+                if sender.send(request_line).is_err() {
+                    return;
+                }
+
+                let written = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+
+                if written.is_err() {
+                    return;
+                }
+            }
+        });
+
+        (port, receiver)
+    }
+
+    #[test]
+    fn requests_keep_the_path_of_the_endpoint() {
+        for (path, buckets_path, objects_path) in [
+            ("", "/", "/reports/"),
+            ("/", "/", "/reports/"),
+            (
+                "/storage/v1/s3",
+                "/storage/v1/s3/",
+                "/storage/v1/s3/reports/",
+            ),
+            (
+                "/storage/v1/s3/",
+                "/storage/v1/s3/",
+                "/storage/v1/s3/reports/",
+            ),
+        ] {
+            let (port, requests) = recording_endpoint();
+            let profile = ConnectionProfile::new(
+                "fake",
+                DbConfig::S3 {
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    access_key_id: Some("AKIATEST".to_string()),
+                    endpoint: Some(format!("http://127.0.0.1:{port}{path}")),
+                    path_style: true,
+                },
+            );
+
+            S3Driver::new()
+                .connect_object_store(&profile, Some(&SecretString::from("secret".to_string())))
+                .expect("connect to the fake endpoint")
+                .delete_prefix("reports", "p/")
+                .expect("list the prefix");
+
+            let paths: Vec<String> = requests
+                .try_iter()
+                .filter_map(|line| {
+                    let target = line.split(' ').nth(1)?;
+                    Some(target.split('?').next()?.to_string())
+                })
+                .collect();
+
+            assert_eq!(
+                paths,
+                [buckets_path, objects_path],
+                "endpoint path {path:?}"
+            );
+        }
     }
 }
