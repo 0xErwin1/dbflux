@@ -109,3 +109,39 @@ fn what_a_kind_keeps_out_of_the_sync_is_of_the_kind() {
     // No saved query is.
     assert!(!kind::kept_out(query, "bi", &snapshot));
 }
+
+/// The stand-in of a kind whose items name records of other kinds by id: what
+/// the connection kind will be. Every rule of a kind is asked of its
+/// descriptor, so what its items name is asked there too.
+#[test]
+fn what_a_kind_names_is_asked_of_its_descriptor() {
+    let connection = crate::refs::ConnectionStandIn::naming(&[
+        (SyncCollection::Snippet, "s1"),
+        (SyncCollection::SavedSqlQuery, "q1"),
+    ]);
+
+    assert_eq!(
+        Kind::names(&connection),
+        vec![
+            crate::refs::Ref {
+                kind: SyncCollection::Snippet,
+                id: "s1".into(),
+            },
+            crate::refs::Ref {
+                kind: SyncCollection::SavedSqlQuery,
+                id: "q1".into(),
+            },
+        ]
+    );
+}
+
+/// No kind of today names another record, so none of its items can lack one.
+#[test]
+fn the_kinds_of_today_name_nothing() {
+    for (collection, content) in each_kind() {
+        assert!(
+            kind::names(&content).is_empty(),
+            "{collection:?} names no record"
+        );
+    }
+}

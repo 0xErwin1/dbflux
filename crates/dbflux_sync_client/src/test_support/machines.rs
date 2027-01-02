@@ -5,7 +5,9 @@ use std::{sync::Arc, time::Instant};
 use dbflux_sync_crypto::DeviceKeys;
 use dbflux_sync_protocol::{CommitPush, DeviceName, DeviceSystem, Origin, SpaceId};
 
-use super::{INVITE, MemoryFlows, MemoryKeyring, MemoryStore, Reply, Request, State, World};
+use super::{
+    INVITE, MemoryFlows, MemoryKeyring, MemoryStore, Reply, Request, State, World, events,
+};
 use crate::{
     Replica, Session,
     flow::{
@@ -190,9 +192,10 @@ impl World {
         *self.honest.before.lock().unwrap() = Some(Arc::new(hook));
     }
 
-    /// The path of every request the server has got.
+    /// The path of every request the server has got, but for event streams.
     pub fn request_paths(&self) -> Vec<String> {
-        self.server.seen().into_iter().map(|r| r.path).collect()
+        let paths = self.server.seen().into_iter().map(|r| r.path);
+        paths.filter(|path| path != events::PATH).collect()
     }
 
     /// The commits the server was asked to store, oldest first.
@@ -230,14 +233,19 @@ impl World {
         true
     }
 
+    /// Ends every session, as an hour passing would.
+    pub fn end_sessions(&self) {
+        self.state().expire_sessions();
+    }
+
     /// Takes no further commit of a space past `most`, but deletions.
     pub fn limit_commits(&self, most: Option<usize>) {
         self.state().limits.space_commits = most;
     }
 
-    /// The requests the server has got.
+    /// The requests the server has got, but for event streams.
     pub fn requests(&self) -> usize {
-        self.server.seen().len()
+        self.request_paths().len()
     }
 
     pub fn space_of(&self) -> SpaceId {

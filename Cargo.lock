@@ -3707,6 +3707,7 @@ dependencies = [
  "dbflux_driver_redis",
  "dbflux_driver_sqlite",
  "dbflux_ipc",
+ "dbflux_test_support",
  "interprocess",
  "log",
  "serde_json",

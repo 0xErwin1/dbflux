@@ -1,5 +1,6 @@
 mod contract;
 mod double;
+mod events;
 mod limits;
 
 use std::{

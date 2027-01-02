@@ -84,12 +84,13 @@ impl Worker {
         let clock = Clock::default();
         let shared = Arc::clone(&state);
         let time = clock.clone();
+        let own_queue = queue.clone();
 
         thread::Builder::new()
             .name("dbflux-sync".to_owned())
             .spawn(move || {
                 let _ending = ending;
-                let mut runner = Runner::new(config, shared, time);
+                let mut runner = Runner::new(config, shared, time, own_queue);
                 let ran = panic::catch_unwind(AssertUnwindSafe(|| runner.run(&inbox)));
                 // Closed first, so that no request is taken and then lost.
                 drop(inbox);
@@ -158,5 +159,14 @@ impl Worker {
             let ended = self.ended.recv_timeout(bound);
             assert_ne!(ended, Err(RecvTimeoutError::Timeout), "never ended");
         }
+    }
+}
+
+impl Drop for Worker {
+    /// The thread holds a sender of its own queue, so it does not notice that
+    /// nobody else does.
+    fn drop(&mut self) {
+        // It fails only if the thread is gone already.
+        self.queue.send(Message::Stop).ok();
     }
 }

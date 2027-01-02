@@ -315,6 +315,7 @@ impl Runner {
     /// Sync is not on here: no account, or a flow that waits.
     pub(super) fn off(&mut self, unfinished: Vec<FlowKind>) {
         self.account = None;
+        self.schedule.account_gone(self.clock.now());
         // The lock is kept only for what only its holder can go on with.
         if self
             .store

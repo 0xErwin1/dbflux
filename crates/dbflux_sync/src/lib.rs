@@ -12,6 +12,10 @@
 //! [`Engine::set_directions`] for whether each kind uploads and downloads on
 //! this desktop, and [`Engine::kinds`].
 //!
+//! What a view asks of an item that is not whole is here too:
+//! [`Engine::lacking`] tells the references it names that are not here, and
+//! [`Engine::editable`] whether the person can edit it here.
+//!
 //! [`Engine::name_device`] and [`Engine::device_names`] are the names of the
 //! devices, which are no kind of items.
 
@@ -20,6 +24,7 @@ mod choice;
 mod kind;
 mod plan;
 mod push;
+mod refs;
 mod round;
 mod stores;
 
@@ -28,6 +33,7 @@ pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
 pub use dbflux_storage::KindDirections;
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};
+pub use refs::{Lacking, Ref};
 pub use round::{
     Choice, ChoiceError, Difference, Engine, Held, HeldWhy, KindPreview, KindState, NotSet,
     Preview, Round, RoundError, Stopped, kind_states,

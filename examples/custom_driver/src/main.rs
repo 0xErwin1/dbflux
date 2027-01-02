@@ -401,7 +401,7 @@ fn handle_connection(
         };
 
         // Send response
-        if let Err(e) = framing::send_msg(&mut stream, &response) {
+        if let Err(e) = dbflux_ipc::send_driver_response(&mut stream, &response) {
             log::warn!("Failed to send response: {}", e);
             break;
         }

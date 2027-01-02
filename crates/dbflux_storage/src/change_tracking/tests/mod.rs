@@ -8,6 +8,7 @@ mod kinds;
 mod lives;
 mod needs;
 mod raise;
+mod references;
 mod rename;
 use crate::bootstrap::StorageRuntime;
 use crate::migrations::{Migration, MigrationError, MigrationRegistry};

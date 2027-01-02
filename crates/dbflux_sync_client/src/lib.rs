@@ -35,4 +35,4 @@ pub use keyring::{KeyRef, Keyring, KeyringError};
 pub use replica::{
     Anchor, AnchorError, Bound, Envelopes, OpenError, PullError, Pulled, Replica, Unusable,
 };
-pub use session::{Session, SignerKeys};
+pub use session::{Listener, Listening, Session, SignerKeys};
