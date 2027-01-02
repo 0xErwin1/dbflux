@@ -43,6 +43,7 @@ mod daemon_socket;
 mod default_method_contracts;
 mod not_found_hints;
 mod root_sections;
+mod saved_charts;
 mod select_data_column_check;
 mod select_data_joins;
 mod select_data_pseudo_columns;
@@ -183,16 +184,20 @@ fn expect_queued(result: Result<CallToolResult, rmcp::ServiceError>) -> String {
 
 /// Serves the server over an in-memory transport and completes the MCP
 /// handshake with a real client.
+async fn start_agent(
+    role: &str,
+    connection: Option<(Arc<dyn DbDriver>, ConnectionProfile)>,
+) -> Agent {
+    serve_agent(build_state(role, connection)).await
+}
+
+/// Serves `state` to a real MCP client and completes the handshake.
 #[expect(
     clippy::expect_used,
     reason = "handshake failure means the harness cannot run any test, so aborting is \
         the intended signal"
 )]
-async fn start_agent(
-    role: &str,
-    connection: Option<(Arc<dyn DbDriver>, ConnectionProfile)>,
-) -> Agent {
-    let state = build_state(role, connection);
+async fn serve_agent(state: ServerState) -> Agent {
     let runtime = state.runtime.clone();
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
 

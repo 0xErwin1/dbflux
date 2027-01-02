@@ -35,6 +35,11 @@ use crate::repositories::viz_saved_chart_series::SeriesDto;
 use crate::repositories::viz_saved_chart_source_metric_dimensions::MetricDimensionDto;
 use crate::repositories::viz_saved_chart_source_metric_series::MetricSeriesDto;
 
+mod rows;
+mod versioned;
+
+pub use versioned::VersionedWrite;
+
 const DB_PATH: &str = "dbflux.db";
 
 /// Data transfer object for a saved chart plus its associated child rows.
@@ -290,225 +295,27 @@ impl SavedChartsRepository {
 
     /// Inserts or replaces a chart and its children in a single atomic transaction.
     ///
-    /// All three tables (`viz_saved_charts`, `viz_saved_chart_series`,
-    /// `viz_saved_chart_binding_y`) are written within one transaction. On any
-    /// failure the entire operation is rolled back and the previous state is
-    /// preserved.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
+    /// All tables are written within one transaction. On any failure the entire
+    /// operation is rolled back and the previous state is preserved. The stored
+    /// `updated_at` always grows, because versioned writers compare it.
     pub fn upsert(&self, chart: &SavedChartDto) -> Result<(), StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
-        let now_ms = now_millis();
+        let tx = versioned::immediate(&conn)?;
 
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
+        let updated_at = match versioned::stored_version(&tx, &chart.id, &chart.profile_id)? {
+            Some(stored) => stored.next(),
+            None => now_millis(),
+        };
+        rows::write_parent(
+            &tx,
+            rows::INSERT_OR_REPLACE,
+            chart,
+            chart.created_at,
+            updated_at,
+        )?;
+        rows::replace_children(&tx, chart)?;
 
-        // 1. Write / replace the parent row.
-        tx.execute(
-            "INSERT OR REPLACE INTO viz_saved_charts
-                 (id, name, profile_id, created_at, updated_at,
-                  chart_kind, legend_visible, decimation_threshold,
-                  track_source_indices, y_scale,
-                  x_axis_column_index, x_axis_label, x_axis_kind, x_axis_unit,
-                  binding_x, binding_group_by, binding_filter, binding_aggregation,
-                  source_kind, source_query,
-                  source_collection_database, source_collection_name,
-                  source_time_window_start_ms, source_time_window_end_ms,
-                  source_time_window_language,
-                  time_range_preset, refresh_policy_kind, refresh_policy_interval_secs)
-             VALUES
-                 (?1, ?2, ?3, ?4, ?5,
-                  ?6, ?7, ?8, ?9, ?10,
-                  ?11, ?12, ?13, ?14,
-                  ?15, ?16, ?17, ?18,
-                  ?19, ?20,
-                  ?21, ?22, ?23, ?24, ?25,
-                  ?26, ?27, ?28)",
-            rusqlite::params![
-                chart.id,
-                chart.name,
-                chart.profile_id,
-                chart.created_at,
-                now_ms,
-                chart.chart_kind,
-                chart.legend_visible,
-                chart.decimation_threshold,
-                chart.track_source_indices,
-                chart.y_scale,
-                chart.x_axis_column_index,
-                chart.x_axis_label,
-                chart.x_axis_kind,
-                chart.x_axis_unit,
-                chart.binding_x,
-                chart.binding_group_by,
-                chart.binding_filter,
-                chart.binding_aggregation,
-                chart.source_kind,
-                chart.source_query,
-                chart.source_collection_database,
-                chart.source_collection_name,
-                chart.source_time_window_start_ms,
-                chart.source_time_window_end_ms,
-                chart.source_time_window_language,
-                chart.time_range_preset,
-                chart.refresh_policy_kind,
-                chart.refresh_policy_interval_secs,
-            ],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        // 2. Atomically replace series child rows within the same transaction.
-        tx.execute(
-            "DELETE FROM viz_saved_chart_series WHERE chart_id = ?1",
-            [&chart.id],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        for s in &chart.series {
-            tx.execute(
-                "INSERT INTO viz_saved_chart_series
-                     (chart_id, series_index, column_index, label, color_slot)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    s.chart_id,
-                    s.series_index,
-                    s.column_index,
-                    s.label,
-                    s.color_slot,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
-
-        // 3. Atomically replace binding_y child rows within the same transaction.
-        tx.execute(
-            "DELETE FROM viz_saved_chart_binding_y WHERE chart_id = ?1",
-            [&chart.id],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        for b in &chart.binding_y {
-            tx.execute(
-                "INSERT INTO viz_saved_chart_binding_y
-                     (chart_id, slot_index, column_index)
-                 VALUES (?1, ?2, ?3)",
-                rusqlite::params![b.chart_id, b.slot_index, b.column_index],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
-
-        // 4. Atomically replace metric series + dimension child rows in this transaction.
-        //    The dimension FK references (chart_id, series_index) so dimensions must be
-        //    deleted first to avoid FK violations when the series rows go away.
-        tx.execute(
-            "DELETE FROM viz_saved_chart_source_metric_dimensions WHERE chart_id = ?1",
-            [&chart.id],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        tx.execute(
-            "DELETE FROM viz_saved_chart_source_metric_series WHERE chart_id = ?1",
-            [&chart.id],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        for s in &chart.metric_series {
-            tx.execute(
-                "INSERT INTO viz_saved_chart_source_metric_series
-                     (chart_id, series_index, namespace, metric_name,
-                      period_seconds, statistic, region, label)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![
-                    s.chart_id,
-                    s.series_index,
-                    s.namespace,
-                    s.metric_name,
-                    s.period_seconds,
-                    s.statistic,
-                    s.region,
-                    s.label,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
-
-        for d in &chart.metric_dimensions {
-            tx.execute(
-                "INSERT INTO viz_saved_chart_source_metric_dimensions
-                     (chart_id, series_index, dim_index, dim_key, dim_value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    d.chart_id,
-                    d.series_index,
-                    d.dim_index,
-                    d.dim_key,
-                    d.dim_value,
-                ],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
-
-        // 5. Atomically replace instance metric source child row in this transaction.
-        tx.execute(
-            "DELETE FROM viz_saved_chart_source_instance_metric WHERE chart_id = ?1",
-            [&chart.id],
-        )
-        .map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        if let Some(metric_id) = &chart.instance_metric_id {
-            tx.execute(
-                "INSERT INTO viz_saved_chart_source_instance_metric (chart_id, metric_id)
-                 VALUES (?1, ?2)",
-                rusqlite::params![chart.id, metric_id],
-            )
-            .map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
-        }
-
-        tx.commit().map_err(|source| StorageError::Sqlite {
-            path: DB_PATH.into(),
-            source,
-        })?;
-
-        Ok(())
+        tx.commit().map_err(sqlite_err)
     }
 
     /// Deletes a chart by UUID. FK CASCADE removes series and binding_y rows.
@@ -862,6 +669,13 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+fn sqlite_err(source: rusqlite::Error) -> StorageError {
+    StorageError::Sqlite {
+        path: DB_PATH.into(),
+        source,
+    }
 }
 
 fn lock_err<T>(e: std::sync::PoisonError<T>) -> StorageError {

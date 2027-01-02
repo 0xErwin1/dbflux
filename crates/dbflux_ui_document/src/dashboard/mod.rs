@@ -30,6 +30,7 @@ use dbflux_components::modals::ModalFocus;
 use dbflux_components::saved_chart::{SavedChartRefreshPolicy, TimeRangePreset};
 use dbflux_core::RefreshPolicy;
 use dbflux_ui_base::dashboard_manager::writes as dashboard_writes;
+use dbflux_ui_base::saved_chart_manager::watch::SavedChartsChanged;
 use dbflux_ui_base::toast::Toast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity, DashboardPanel, DashboardPanelDraft};
@@ -632,6 +633,15 @@ impl DashboardDocument {
                 cx.notify();
             });
         subscriptions.push(app_state_sub);
+
+        let saved_charts_sub = cx.subscribe(
+            &app_state,
+            |this: &mut Self, _, event: &SavedChartsChanged, cx| {
+                this.drop_panels_of_deleted_charts(&event.ids, cx);
+                this.follow_changed_charts(&event.ids, cx);
+            },
+        );
+        subscriptions.push(saved_charts_sub);
 
         // Build the toolbar refresh-policy dropdown. Items mirror
         // `REFRESH_POLICY_OPTIONS` exactly; the selected index reflects the
@@ -2195,6 +2205,63 @@ impl DashboardDocument {
         }
     }
 
+    /// Brings the panels of `changed` charts up to their stored definition and
+    /// queues a run of those with a new query.
+    fn follow_changed_charts(&mut self, changed: &[Uuid], cx: &mut Context<Self>) {
+        for slot_idx in 0..self.panel_slots.len() {
+            let Some(DashboardPanelSlot::Loaded { panel, .. }) = self.panel_slots.get(slot_idx)
+            else {
+                continue;
+            };
+
+            let needs_run = panel
+                .clone()
+                .update(cx, |panel, cx| panel.follow_saved_chart(changed, cx));
+            if needs_run {
+                self.request_reexec_for_slot(slot_idx, cx);
+            }
+        }
+    }
+
+    /// Turns the panels whose chart is among `changed` and no longer stored
+    /// into placeholders.
+    fn drop_panels_of_deleted_charts(&mut self, changed: &[Uuid], cx: &mut Context<Self>) {
+        for slot_idx in 0..self.panel_slots.len() {
+            let Some(DashboardPanelSlot::Loaded {
+                panel, grid_pos, ..
+            }) = self.panel_slots.get(slot_idx)
+            else {
+                continue;
+            };
+            let document = panel.read(cx);
+            let Some(saved_chart_id) = document.saved_chart_id().filter(|id| {
+                changed.contains(id)
+                    && self
+                        .app_state
+                        .read(cx)
+                        .saved_charts
+                        .chart_by_id(*id)
+                        .is_none()
+            }) else {
+                continue;
+            };
+
+            let executing = document.state() == DocumentState::Executing;
+            let grid_pos = *grid_pos;
+            if let Some(slot) = self.panel_slots.get_mut(slot_idx) {
+                *slot = DashboardPanelSlot::Orphan {
+                    saved_chart_id,
+                    grid_pos,
+                };
+            }
+            self.pending_reexec.retain(|queued| *queued != slot_idx);
+            if executing {
+                self.on_panel_execution_finished(slot_idx, cx);
+            }
+            cx.notify();
+        }
+    }
+
     /// Reconcile `panel_slots` with the manager's authoritative panel list.
     ///
     /// Called from the render loop when `pending_panels_sync` is set (triggered
@@ -2515,6 +2582,7 @@ fn shifted_index(index: Option<u32>, removed_at: u32) -> Option<u32> {
 mod tests {
     use super::*;
 
+    mod saved_chart_changes;
     mod writes;
 
     /// F.2 — `PANEL_REEXEC_CAP` must equal 4.

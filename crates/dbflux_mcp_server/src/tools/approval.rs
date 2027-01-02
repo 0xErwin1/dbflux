@@ -423,19 +423,24 @@ impl DbFluxServer {
             | "list_collections"
             | "describe_object"
             | "get_connection_info"
-            | "list_scripts" => Some(ExecutionClassification::Metadata),
+            | "list_scripts"
+            | "list_saved_charts" => Some(ExecutionClassification::Metadata),
 
             // Read operations
             "select_data" | "count_records" | "aggregate_data" | "explain_query"
             | "preview_mutation" | "get_script" | "query_audit_logs" | "get_audit_entry"
-            | "export_audit_logs" => Some(ExecutionClassification::Read),
+            | "export_audit_logs" | "get_saved_chart" => Some(ExecutionClassification::Read),
 
             // Write operations
             "insert_record" | "update_records" | "upsert_record" | "create_script"
-            | "update_script" => Some(ExecutionClassification::Write),
+            | "update_script" | "create_saved_chart" | "update_saved_chart" => {
+                Some(ExecutionClassification::Write)
+            }
 
             // Destructive operations
-            "delete_records" | "truncate_table" => Some(ExecutionClassification::Destructive),
+            "delete_records" | "truncate_table" | "delete_saved_chart" => {
+                Some(ExecutionClassification::Destructive)
+            }
 
             // Admin operations
             "create_table" | "create_index" | "create_type" | "delete_script" => {

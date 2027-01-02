@@ -1104,7 +1104,7 @@ impl DbFluxServer {
         Ok((content, language))
     }
 
-    fn detect_execution_classification(
+    pub(crate) fn detect_execution_classification(
         content: &str,
         language: &QueryLanguage,
         service: Option<&dyn LanguageService>,

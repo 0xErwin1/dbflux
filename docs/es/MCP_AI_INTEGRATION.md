@@ -139,6 +139,11 @@ Las seis capas se ejecutan dentro del proceso del servidor en cada solicitud
 | Root Sections   | `list_root_sections`      | metadata                               | Lista las secciones raíz que declara la conexión (hoy, los buckets de un almacenamiento de objetos), con las acciones que ofrece cada una y su clasificación |
 | Root Sections   | `list_root_section_items` | metadata                               | Devuelve una página de los elementos de una sección. Pasa `page_token` con el `next_page_token` anterior; `null` significa la última página |
 | Root Sections   | `run_root_section_action` | la que declara la acción               | Ejecuta una acción declarada sobre un elemento, por ejemplo borrar un bucket. La clasificación que el driver declaró para esa acción es la que evalúa el motor de políticas |
+| Gráficos guardados | `list_saved_charts` | metadata | Lista los gráficos guardados de una conexión |
+| Gráficos guardados | `get_saved_chart` | read | Lee la definición de un gráfico, con su versión `updated_at` |
+| Gráficos guardados | `create_saved_chart` | write | Guarda un gráfico nuevo sobre una consulta de solo lectura |
+| Gráficos guardados | `update_saved_chart` | write | Cambia un gráfico, a partir de la versión que se leyó |
+| Gráficos guardados | `delete_saved_chart` | destructive | Elimina un gráfico, a partir de la versión que se leyó |
 | Read            | `select_data`             | read                                   | Ejecuta un SELECT estructurado contra una tabla o colección. Los `joins` con otras tablas se ejecutan en drivers que declaran soporte de joins; los documentales, clave-valor y demás drivers que no lo declaran devuelven un error explícito. La condición `on` solo acepta comparaciones entre columnas unidas por `AND`. Con joins se rechazan una tabla calificada con esquema en conexiones que descartan el esquema (SQLite, Turso), `$ilike` en drivers que no lo declaran y una dirección de `order_by` distinta de `asc` o `desc`. SQL Server también ejecuta los joins, con su límite de filas generado como `OFFSET … FETCH`; las pruebas de joins se ejecutan en SQLite |
 | Read            | `count_records`           | read                                   | Devuelve un conteo de filas/documentos para un target                                                                |
 | Read            | `aggregate_data`          | read                                   | Ejecuta un pipeline de agregación de solo lectura                                                                    |
@@ -186,6 +191,16 @@ Tools diferidas (rechazadas explícitamente en tiempo de solicitud en v1):
 
 - `estimate_query_cost`
 - `get_execution_status`
+
+### Gráficos guardados
+
+Un gráfico guardado pertenece a una conexión. Todas las tools de gráficos reciben `connection_id`, así que se aplica la policy de esa conexión, y un gráfico de otra conexión se responde igual que uno inexistente.
+
+- **Solo consultas de lectura.** Un gráfico vuelve a ejecutar su consulta en cada actualización, así que `create_saved_chart` y `update_saved_chart` rechazan una consulta que no se clasifique como `metadata` o `read` en el lenguaje de consultas de la conexión. No se guarda nada.
+- **Las columnas son índices.** `x_column` e `y_columns` son posiciones, desde cero, en el resultado de la consulta. `y_columns` nombra cada columna una sola vez y no incluye `x_column`.
+- **Versiones.** `update_saved_chart` y `delete_saved_chart` reciben `base_version`, el `updated_at` que tenía el gráfico cuando se leyó. Si el gráfico cambió desde entonces, por ejemplo en la app, la llamada se rechaza. Vuelve a leerlo y reintenta.
+- **Otros orígenes.** Los gráficos sobre una colección o una métrica se pueden listar, leer, eliminar y renombrar. Solo los gráficos de consulta se pueden crear o redefinir.
+- **Servidor headless.** No tiene interfaz para mostrar gráficos, así que no lista ni ejecuta estas tools.
 
 ## 5. Clases de ejecución
 
@@ -391,8 +406,8 @@ built-in pide aprobación.
 
 | ID                  | Allow          | Ask                                                      | Scope                                                                                                                              |
 | ------------------- | -------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `builtin/read-only` | metadata, read | —                                                        | Todas las tools de discovery + schema; tools de query y preview de solo lectura; listado/get de scripts; tools de lectura de audit |
-| `builtin/write`     | metadata, read | write                                                    | Todas las tools de solo lectura más los flujos de scripts con capacidad de write y de request/approval-submission                  |
+| `builtin/read-only` | metadata, read | —                                                        | Todas las tools de discovery + schema; tools de query y preview de solo lectura; listado/get de scripts; listado/get de gráficos guardados; tools de lectura de audit |
+| `builtin/write`     | metadata, read | write                                                    | Todas las tools de solo lectura más los flujos de scripts con capacidad de write y de request/approval-submission; crear/actualizar gráficos guardados |
 | `builtin/admin`     | metadata, read | write, destructive, admin_safe, admin, admin_destructive | Todas las tools canónicas excepto `approve_execution` y `reject_execution`                                                         |
 
 Las clases que un built-in no lista se deniegan.

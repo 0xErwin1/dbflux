@@ -164,6 +164,13 @@ is never stored.
 - `Collection` sources do not open a `ChartDocument`; they re-open the
   underlying `DataDocument` in chart mode via `open_collection_document`.
 
+A chart document opens with the stored chart type and columns. The app checks the
+database every two seconds for saved charts created, changed or deleted by another
+process, such as `dbflux mcp`, so lists, open chart documents and dashboard panels
+show them without reopening. An open document keeps its unsaved chart type, column
+selection and data source. When its chart is deleted, the document stays open and
+a dashboard panel of it shows as a placeholder.
+
 ### Deduplication
 
 Open chart documents are deduplicated through the `DocumentKey::Chart {

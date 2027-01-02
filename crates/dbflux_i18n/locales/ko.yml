@@ -5895,6 +5895,21 @@ settings:
       preview_mutation:
         name: 변경 미리 보기
         description: 쓰기/삭제 쿼리를 시험 실행하고 영향받은 행을 보고합니다
+      list_saved_charts:
+        name: 저장된 차트 목록
+        description: 연결의 저장된 차트를 나열합니다
+      get_saved_chart:
+        name: 저장된 차트 조회
+        description: 저장된 차트의 정의를 읽습니다
+      create_saved_chart:
+        name: 저장된 차트 생성
+        description: 읽기 전용 쿼리로 새 차트를 저장합니다
+      update_saved_chart:
+        name: 저장된 차트 수정
+        description: 읽은 이후 바뀌지 않은 저장된 차트를 변경합니다
+      delete_saved_chart:
+        name: 저장된 차트 삭제
+        description: 읽은 이후 바뀌지 않은 저장된 차트를 삭제합니다
       list_scripts:
         name: 스크립트 목록
         description: 스크립트 디렉터리에 저장된 스크립트를 나열합니다
@@ -5963,6 +5978,7 @@ settings:
       discovery: 탐색
       schema: 스키마
       query: 쿼리
+      charts: 저장된 차트
       scripts: 스크립트
       approval: 승인
       audit: 감사

@@ -97,7 +97,9 @@ dbflux_test_support.workspace = true
 # Process-level MCP end-to-end tests spawn the binary against an isolated
 # settings database, which they seed through the storage layer.
 dbflux_storage.workspace = true
+dbflux_components.workspace = true
 tempfile = "3.10"
+uuid.workspace = true
 serde_json.workspace = true
 
 [package.metadata.cargo-machete]

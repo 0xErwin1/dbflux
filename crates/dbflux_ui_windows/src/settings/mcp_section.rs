@@ -44,6 +44,11 @@ const TOOL_IDS: &[&str] = &[
     "read_query",
     "explain_query",
     "preview_mutation",
+    "list_saved_charts",
+    "get_saved_chart",
+    "create_saved_chart",
+    "update_saved_chart",
+    "delete_saved_chart",
     "list_scripts",
     "get_script",
     "create_script",
@@ -252,6 +257,16 @@ const TOOL_GROUPS: &[(&str, &[&str])] = &[
     (
         "query",
         &["read_query", "explain_query", "preview_mutation"],
+    ),
+    (
+        "charts",
+        &[
+            "list_saved_charts",
+            "get_saved_chart",
+            "create_saved_chart",
+            "update_saved_chart",
+            "delete_saved_chart",
+        ],
     ),
     (
         "scripts",
@@ -2547,7 +2562,7 @@ mod form_row_tests {
         );
 
         let tools = mcp_policy_tool_ids();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 29);
         assert!(tools.contains(&"wait_for_approval"));
         assert!(!tools.contains(&"approve_execution"));
         assert!(!tools.contains(&"reject_execution"));
@@ -2809,6 +2824,11 @@ mod tests {
         "read_query",
         "explain_query",
         "preview_mutation",
+        "list_saved_charts",
+        "get_saved_chart",
+        "create_saved_chart",
+        "update_saved_chart",
+        "delete_saved_chart",
         "list_scripts",
         "get_script",
         "create_script",

@@ -6,6 +6,7 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Added
 
+* **Saved charts over MCP** — AI agents can list, read, create, update and delete the saved charts of a connection. A chart is saved only over a query that reads, and an agent cannot overwrite a chart that changed since it read it
 * **Connections of a linked machine** — A linked machine now offers **New Connection**, and its connections offer **Edit** and **Rename**. They use the same window as a local connection, including **Test connection**, which runs on the machine. Stored passwords and keys are never sent back: leave a field empty to keep it. What a machine does not support is left out of the window. See `docs/HEADLESS_SERVER.md`
 * **Headless server: editing connections** — The server can now return the settings of one of its connections and update or rename it, without ever sending a stored credential back. It can also test a connection's settings before they are saved, writing nothing, and list the drivers it serves. See `docs/HEADLESS_SERVER.md`.
 * **S3 on a linked machine** — A machine's S3 connection now shows its buckets and objects in the same windows as a local one: list, details, copy, rename, delete, versions, presigned links and creating or deleting a bucket. Both the server and the desktop need this version. See `docs/HEADLESS_SERVER.md`.
@@ -32,6 +33,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
+* **Saved chart type and columns** — Opening a saved chart uses the type and columns it was saved with, instead of detecting them again
+* **Read-only connections over MCP** — A script that writes is refused on a read-only connection before the connection is opened, so its PreConnect hooks no longer run
 * **Large results from external drivers** — A result over 16 MiB from an RPC driver closed the connection and every session on it. It now arrives in fragments, up to 1 GiB, when DBFlux and the driver both support driver RPC 1.14. For a larger result, or an older DBFlux, the driver answers with the size and the limit and the connection stays open. A third-party driver has to send its responses with `send_driver_response` for either to apply. See `docs/DRIVER_RPC_PROTOCOL.md`
 * **Less memory for large results** — The result grid keeps each text value once instead of twice. Its cells take about 40% less memory in a result of short texts
 * **Docs site tools in Chrome** — The docs site now registers its WebMCP tools (`search_docs`, `read_docs_page`, `open_docs_page`) on `document.modelContext`, where Chrome provides WebMCP. They were looked up only on `navigator.modelContext`, so Chrome agents saw none of them

@@ -52,6 +52,7 @@ use uuid::Uuid;
 
 use crate::write_turn::{WriteQueue, WriteTurn};
 
+pub mod watch;
 pub mod writes;
 
 #[cfg(test)]
@@ -590,6 +591,38 @@ fn chart_to_binding_y_dtos(chart: &SavedChart) -> Vec<BindingYDto> {
         .collect()
 }
 
+/// Reads every stored chart, skipping with a warning the rows that fail
+/// domain conversion.
+fn read_charts(repo: &SavedChartsRepository) -> Result<Vec<SavedChart>, StorageError> {
+    Ok(repo
+        .list()?
+        .into_iter()
+        .filter_map(|dto| match dto_to_chart(dto) {
+            Ok(chart) => Some(chart),
+            Err(e) => {
+                log::warn!("SavedChartManager: skipping chart with conversion error: {e}");
+                None
+            }
+        })
+        .collect())
+}
+
+/// Whether two charts would be stored the same, ignoring their timestamps.
+fn same_definition(left: &SavedChart, right: &SavedChart) -> bool {
+    let dto = |chart: &SavedChart| {
+        let mut dto = chart_to_dto(
+            chart,
+            chart_to_series_dtos(chart),
+            chart_to_binding_y_dtos(chart),
+        );
+        dto.created_at = 0;
+        dto.updated_at = 0;
+        dto
+    };
+
+    dto(left) == dto(right)
+}
+
 // ---------------------------------------------------------------------------
 // SavedChartManager
 // ---------------------------------------------------------------------------
@@ -632,17 +665,8 @@ impl SavedChartManager {
     /// DTOs that fail domain conversion are logged as warnings and skipped;
     /// the manager starts with whatever valid rows exist.
     pub fn new(repo: Arc<SavedChartsRepository>) -> Self {
-        let items = match repo.list() {
-            Ok(dtos) => dtos
-                .into_iter()
-                .filter_map(|dto| match dto_to_chart(dto) {
-                    Ok(chart) => Some(chart),
-                    Err(e) => {
-                        log::warn!("SavedChartManager: skipping chart with conversion error: {e}");
-                        None
-                    }
-                })
-                .collect(),
+        let items = match read_charts(&repo) {
+            Ok(items) => items,
             Err(e) => {
                 log::warn!("SavedChartManager: failed to load charts: {e}; starting empty");
                 Vec::new()
@@ -670,6 +694,41 @@ impl SavedChartManager {
     /// `false`/`true` as appropriate but do NOT persist.
     pub fn empty_with_repo(repo: Arc<SavedChartsRepository>) -> Self {
         Self::with_items(Vec::new(), repo)
+    }
+
+    /// Marks where the cache stands before the repository is read off the
+    /// foreground; `None` while a write is in flight. See
+    /// [`Self::adopt_stored`].
+    fn read_mark(&self) -> Option<u64> {
+        self.pending.is_empty().then_some(self.next_sequence)
+    }
+
+    /// Replaces the cache with `stored`, read since `mark` was taken, and
+    /// returns the ids of the charts that were created, changed or deleted.
+    ///
+    /// `None` leaves the cache as it is: a write was requested since the mark,
+    /// so the read may predate it.
+    fn adopt_stored(&mut self, mark: u64, stored: Vec<SavedChart>) -> Option<Vec<Uuid>> {
+        if self.read_mark() != Some(mark) {
+            return None;
+        }
+
+        let mut previous: HashMap<Uuid, &SavedChart> =
+            self.items.iter().map(|chart| (chart.id, chart)).collect();
+        let mut changed: Vec<Uuid> = stored
+            .iter()
+            .filter(|chart| {
+                previous
+                    .remove(&chart.id)
+                    .is_none_or(|old| !same_definition(old, chart))
+            })
+            .map(|chart| chart.id)
+            .collect();
+        changed.extend(previous.into_keys());
+
+        self.items = stored;
+
+        Some(changed)
     }
 
     /// A clone of the repository handle, for a step that runs off the

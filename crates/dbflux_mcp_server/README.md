@@ -205,6 +205,18 @@ The call stays a `Read`: the server builds the query from quoted identifiers and
 
 See [DDL Safety Guide](./docs/DDL_SAFETY.md) for detailed classification rules.
 
+### Saved Charts
+
+| Tool | Description | Classification |
+|------|-------------|----------------|
+| `list_saved_charts` | List the saved charts of a connection | Metadata |
+| `get_saved_chart` | Read one chart and its `updated_at` version | Read |
+| `create_saved_chart` | Save a new chart over a read-only query. `x_column` and `y_columns` are zero-based column indexes | Write |
+| `update_saved_chart` | Change a chart. `base_version` is the `updated_at` it was read at | Write |
+| `delete_saved_chart` | Delete a chart. `base_version` is the `updated_at` it was read at | Destructive |
+
+A chart runs its query on every refresh, so a query that does not classify as a read is refused. A chart of another connection is reported as not found, and an update or delete based on an old version is refused. Only query charts can be created or redefined; charts over a collection or a metric can be renamed and deleted. A headless server neither lists nor runs these tools.
+
 ### Scripts
 
 | Tool | Description | Classification |

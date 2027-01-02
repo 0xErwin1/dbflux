@@ -105,6 +105,11 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 | 루트 섹션 | `list_root_sections` | metadata | 연결이 선언한 루트 섹션(현재는 객체 스토리지의 버킷)과 각 섹션이 제공하는 항목 동작 및 그 분류를 나열합니다 |
 | 루트 섹션 | `list_root_section_items` | metadata | 섹션 항목의 한 페이지를 반환합니다. 이전 `next_page_token`을 `page_token`으로 전달하며, `null`은 마지막 페이지를 뜻합니다 |
 | 루트 섹션 | `run_root_section_action` | 동작이 선언한 분류 | 항목에 대해 선언된 동작을 실행합니다(예: 버킷 삭제). 정책 엔진은 해당 동작에 대해 드라이버가 선언한 분류를 평가합니다 |
+| 저장된 차트 | `list_saved_charts` | metadata | 연결의 저장된 차트를 나열합니다 |
+| 저장된 차트 | `get_saved_chart` | read | 차트 하나의 정의를 `updated_at` 버전과 함께 읽습니다 |
+| 저장된 차트 | `create_saved_chart` | write | 읽기 전용 쿼리로 새 차트를 저장합니다 |
+| 저장된 차트 | `update_saved_chart` | write | 읽었을 때의 버전을 기준으로 차트를 변경합니다 |
+| 저장된 차트 | `delete_saved_chart` | destructive | 읽었을 때의 버전을 기준으로 차트를 삭제합니다 |
 | 읽기 | `select_data` | read | 테이블이나 컬렉션에 대해 구조화된 `SELECT`를 실행합니다. 다른 테이블과의 `joins`는 조인 지원을 선언한 드라이버에서 실행되며, 문서형, 키-값형 및 지원을 선언하지 않은 그 밖의 드라이버는 명시적인 오류를 반환합니다. `on` 조건은 `AND`로 연결된 컬럼 비교만 허용합니다. 조인을 사용할 때, 생성된 쿼리에서 스키마를 버리는 연결(SQLite, Turso)에서의 스키마 한정 테이블, `$ilike`를 선언하지 않은 드라이버에서의 `$ilike`, `asc`나 `desc`가 아닌 `order_by` 방향은 거부됩니다. SQL Server도 행 제한을 `OFFSET … FETCH`로 생성하여 조인을 실행합니다. 조인 테스트는 SQLite에서 실행됩니다 |
 | 읽기 | `count_records` | read | 대상의 행/문서 개수를 반환합니다 |
 | 읽기 | `aggregate_data` | read | 읽기 전용 집계 파이프라인을 실행합니다 |
@@ -152,6 +157,16 @@ macOS의 `~/Library/Application Support/Claude/claude_desktop_config.json`에 �
 
 - `estimate_query_cost`
 - `get_execution_status`
+
+### 저장된 차트
+
+저장된 차트는 하나의 연결에 속합니다. 모든 차트 도구는 `connection_id`를 받으므로 해당 연결의 정책이 적용되며, 다른 연결의 차트는 존재하지 않는 차트와 똑같이 응답합니다.
+
+- **읽기 쿼리만 허용합니다.** 차트는 새로 고칠 때마다 쿼리를 다시 실행하므로, `create_saved_chart`와 `update_saved_chart`는 연결의 쿼리 언어에서 `metadata`나 `read`로 분류되지 않는 쿼리를 거부합니다. 아무것도 저장되지 않습니다.
+- **열은 인덱스입니다.** `x_column`과 `y_columns`는 쿼리 결과에서 0부터 시작하는 위치입니다. `y_columns`에는 각 열을 한 번만 지정하고 `x_column`은 넣지 않습니다.
+- **버전.** `update_saved_chart`와 `delete_saved_chart`는 차트를 읽었을 때의 `updated_at`인 `base_version`을 받습니다. 그 이후에 차트가 바뀌었으면(예: 앱에서) 호출이 거부됩니다. 다시 읽고 재시도합니다.
+- **다른 소스.** 컬렉션이나 메트릭 기반 차트는 나열, 읽기, 삭제, 이름 변경이 가능합니다. 생성하거나 다시 정의할 수 있는 것은 쿼리 차트뿐입니다.
+- **헤드리스 서버.** 차트를 표시할 인터페이스가 없으므로 이 도구들을 나열하지도 실행하지도 않습니다.
 
 ## 5. 실행 클래스
 
@@ -285,8 +300,8 @@ DBFlux 창이 열려 있으면 실행 중인 도구 호출이 백그라운드 �
 
 | ID | Allow | Ask | 범위 |
 |----|-------|-----|-------|
-| `builtin/read-only` | metadata, read | — | 모든 탐색 + 스키마 도구; 읽기 전용 쿼리와 미리보기 도구; 스크립트 나열/가져오기; 감사 읽기 도구 |
-| `builtin/write` | metadata, read | write | 모든 읽기 전용 도구에 더해 쓰기 가능 스크립트와 요청/승인 제출 흐름 |
+| `builtin/read-only` | metadata, read | — | 모든 탐색 + 스키마 도구; 읽기 전용 쿼리와 미리보기 도구; 스크립트 나열/가져오기; 저장된 차트 나열/조회; 감사 읽기 도구 |
+| `builtin/write` | metadata, read | write | 모든 읽기 전용 도구에 더해 저장된 차트 생성/수정, 쓰기 가능 스크립트와 요청/승인 제출 흐름 |
 | `builtin/admin` | metadata, read | write, destructive, admin_safe, admin, admin_destructive | `approve_execution`과 `reject_execution`을 제외한 모든 표준 도구 |
 
 내장 정책이 나열하지 않은 클래스는 거부됩니다.

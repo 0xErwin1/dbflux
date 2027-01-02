@@ -47,21 +47,31 @@ impl StdioAgent {
     /// Spawns the binary against a freshly seeded settings database.
     #[expect(
         clippy::expect_used,
-        reason = "tempdir creation, spawning the just-built binary and taking \
-                  the piped stdio handles are setup steps whose failure means \
-                  a broken test environment; aborting the test is intended"
+        reason = "creating the temporary home is a setup step whose failure \
+                  means a broken test environment; aborting the test is intended"
     )]
     fn start() -> (Self, tempfile::TempDir) {
         let home = tempfile::tempdir().expect("create the isolated home");
         seed_settings_database(home.path());
 
+        (Self::spawn(home.path()), home)
+    }
+
+    /// Spawns the binary against the settings database already under `home`.
+    #[expect(
+        clippy::expect_used,
+        reason = "spawning the just-built binary and taking the piped stdio \
+                  handles are setup steps whose failure means a broken test \
+                  environment; aborting the test is intended"
+    )]
+    fn spawn(home: &std::path::Path) -> Self {
         // `dbflux mcp` probes the keyring at startup, so the child gets a session
         // bus that does not exist. This covers the Linux Secret Service only.
         let child = Command::new(env!("CARGO_BIN_EXE_dbflux"))
             .args(["mcp", "--client-id", AGENT])
-            .env("HOME", home.path())
-            .env("XDG_DATA_HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", home)
+            .env("XDG_CONFIG_HOME", home)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
                 "unix:path=/nonexistent/no-session-bus",
@@ -97,16 +107,13 @@ impl StdioAgent {
             buffer
         });
 
-        (
-            Self {
-                child,
-                stdin,
-                replies,
-                stderr: Some(stderr),
-                next_id: 1,
-            },
-            home,
-        )
+        Self {
+            child,
+            stdin,
+            replies,
+            stderr: Some(stderr),
+            next_id: 1,
+        }
     }
 
     #[expect(
@@ -290,12 +297,9 @@ fn join_stderr(handle: Option<JoinHandle<String>>) -> String {
               to be meaningful; a failure aborts the test"
 )]
 fn seed_settings_database(home: &std::path::Path) {
-    let data_dir = data_dir_for(home);
-    std::fs::create_dir_all(&data_dir).expect("create the isolated data directory");
+    std::fs::create_dir_all(data_dir_for(home)).expect("create the isolated data directory");
 
-    let database = data_dir.join(dbflux_core::ReleaseChannel::current().db_file_name());
-    let runtime =
-        dbflux_storage::StorageRuntime::for_path(database.clone()).expect("create dbflux.db");
+    let runtime = open_settings_database(home);
 
     runtime
         .governance_settings()
@@ -317,6 +321,17 @@ fn seed_settings_database(home: &std::path::Path) {
             active: 1,
         }])
         .expect("register the trusted client");
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "opening the isolated settings database must succeed for the test \
+              to be meaningful; a failure aborts the test"
+)]
+fn open_settings_database(home: &std::path::Path) -> dbflux_storage::StorageRuntime {
+    let database = data_dir_for(home).join(dbflux_core::ReleaseChannel::current().db_file_name());
+
+    dbflux_storage::StorageRuntime::for_path(database).expect("open dbflux.db")
 }
 
 /// Mirrors `dbflux_storage::paths::data_dir()` under the isolated `XDG_DATA_HOME`
@@ -476,4 +491,125 @@ fn stdio_agent_denial_is_reported_and_audited() {
     );
 
     agent.shutdown();
+}
+
+/// Stores a SQLite connection on which the agent may create charts without an
+/// approval, which the built-in roles ask for.
+#[cfg(feature = "sqlite")]
+#[expect(
+    clippy::expect_used,
+    reason = "seeding the isolated settings database must succeed for the test \
+              to be meaningful; a failure aborts the test"
+)]
+fn seed_writable_connection(home: &std::path::Path) -> uuid::Uuid {
+    use dbflux_core::{
+        ConnectionMcpGovernance, ConnectionMcpPolicyBinding, ConnectionProfile, DbConfig,
+    };
+    use dbflux_storage::repositories::governance_settings::ToolPolicyDto;
+
+    const POLICY: &str = "e2e-charts";
+
+    let runtime = open_settings_database(home);
+    runtime
+        .governance_settings()
+        .replace_tool_policies(&[ToolPolicyDto {
+            id: "1".to_string(),
+            governance_id: 1,
+            policy_id: POLICY.to_string(),
+            allowed_tools: vec!["create_saved_chart".to_string()],
+            allowed_classes: vec!["write".to_string()],
+            approval_classes: Vec::new(),
+        }])
+        .expect("store the policy");
+
+    let mut profile = ConnectionProfile::new(
+        "e2e",
+        DbConfig::SQLite {
+            path: home.join("e2e.sqlite"),
+            connection_id: None,
+        },
+    );
+    profile.mcp_governance = Some(ConnectionMcpGovernance {
+        enabled: true,
+        policy_bindings: vec![ConnectionMcpPolicyBinding {
+            actor_id: AGENT.to_string(),
+            role_ids: Vec::new(),
+            policy_ids: vec![POLICY.to_string()],
+        }],
+    });
+
+    dbflux_app::config_loader::save_profile(&runtime, &profile).expect("store the connection");
+
+    profile.id
+}
+
+/// The server writes charts as rows and the app parses them with its own
+/// conversion, so only reading one back through the app's manager shows that
+/// both agree on every stored value.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_chart_created_over_stdio_is_read_by_the_app() {
+    use dbflux_components::chart::ChartKind;
+    use dbflux_components::saved_chart::SavedChartSource;
+    use dbflux_ui_base::saved_chart_manager::SavedChartManager;
+
+    let home = tempfile::tempdir().expect("create the isolated home");
+    seed_settings_database(home.path());
+    let profile_id = seed_writable_connection(home.path());
+    let mut agent = StdioAgent::spawn(home.path());
+
+    agent.request(
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "dbflux-e2e-agent", "version": "0.0.0" }
+        }),
+    );
+    agent.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+
+    let created = agent.request(
+        "tools/call",
+        json!({
+            "name": "create_saved_chart",
+            "arguments": {
+                "connection_id": profile_id.to_string(),
+                "name": "Orders per day",
+                "query": "SELECT 1 AS day, 2 AS orders, 3 AS refunds",
+                "chart_kind": "bar",
+                "x_column": 0,
+                "y_columns": [2, 1]
+            }
+        }),
+    );
+    let created = agent.tool_json(&created);
+    agent.shutdown();
+
+    let repository = open_settings_database(home.path())
+        .saved_charts()
+        .expect("open the saved charts");
+    let charts = SavedChartManager::new(std::sync::Arc::new(repository));
+    let [chart] = charts.all_charts() else {
+        panic!(
+            "the app should read one chart: {:?}, the server answered {created}",
+            charts.all_charts()
+        );
+    };
+
+    assert_eq!(
+        created["chart_id"],
+        json!(chart.id.to_string()),
+        "{created}"
+    );
+    assert_eq!(chart.profile_id, profile_id);
+    assert_eq!(chart.name, "Orders per day");
+    assert!(
+        matches!(&chart.source, SavedChartSource::Query { query }
+            if query == "SELECT 1 AS day, 2 AS orders, 3 AS refunds"),
+        "{:?}",
+        chart.source
+    );
+    assert_eq!(chart.chart_spec.kind, ChartKind::Bar);
+    assert_eq!(chart.bindings.x, 0);
+    assert_eq!(chart.bindings.y, [2, 1]);
 }

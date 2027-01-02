@@ -5896,6 +5896,21 @@ settings:
       preview_mutation:
         name: Previsualizar mutación
         description: Previsualizar una consulta de escritura/eliminación e informar las filas afectadas
+      list_saved_charts:
+        name: Listar gráficos guardados
+        description: Listar los gráficos guardados de una conexión
+      get_saved_chart:
+        name: Ver gráfico guardado
+        description: Leer la definición de un gráfico guardado
+      create_saved_chart:
+        name: Crear gráfico guardado
+        description: Guardar un gráfico nuevo sobre una consulta de solo lectura
+      update_saved_chart:
+        name: Actualizar gráfico guardado
+        description: Cambiar un gráfico guardado que no cambió desde que se leyó
+      delete_saved_chart:
+        name: Eliminar gráfico guardado
+        description: Eliminar un gráfico guardado que no cambió desde que se leyó
       list_scripts:
         name: Listar scripts
         description: Listar los scripts guardados en el directorio de scripts
@@ -5964,6 +5979,7 @@ settings:
       discovery: Descubrimiento
       schema: Esquema
       query: Consulta
+      charts: Gráficos guardados
       scripts: Scripts
       approval: Aprobación
       audit: Auditoría

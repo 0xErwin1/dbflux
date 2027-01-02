@@ -1800,6 +1800,45 @@ async fn an_untrusted_client_with_a_stale_role_binding_is_refused_and_audited() 
     );
 }
 
+/// The gate runs before a connection is opened, so a write no class of which a
+/// read-only connection allows must stop there, with the same refusal the full
+/// authorization gives. A call that may turn out to read goes on.
+#[tokio::test]
+async fn the_gate_refuses_a_write_on_a_read_only_connection() {
+    let (state, connection_id) = state_with_profile(true).await;
+    let middleware = GovernanceMiddleware::new(state.clone());
+
+    let refused = middleware
+        .refuse_before_connect(
+            "insert_record",
+            &connection_id,
+            &[ExecutionClassification::Write],
+        )
+        .await
+        .expect_err("a read-only connection refuses the write");
+    let may_read = middleware
+        .refuse_before_connect(
+            "execute_script",
+            &connection_id,
+            &[
+                ExecutionClassification::Write,
+                ExecutionClassification::Read,
+            ],
+        )
+        .await;
+
+    assert!(refused.message.contains("read-only"), "{}", refused.message);
+    assert!(may_read.is_ok(), "{may_read:?}");
+    let events = audit_events(&state).await;
+    assert!(
+        events.iter().any(|event| {
+            event.action.as_deref() == Some("mcp_authorize")
+                && event.error_code.as_deref() == Some("connection_read_only")
+        }),
+        "the refusal is audited: {events:#?}"
+    );
+}
+
 #[test]
 fn watch_command_is_ready_to_run_and_quotes_unsafe_paths() {
     use std::path::Path;

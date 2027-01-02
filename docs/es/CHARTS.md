@@ -172,6 +172,15 @@ fuente:
   `DataDocument` subyacente en modo chart a través de
   `open_collection_document`.
 
+Un documento de chart se abre con el tipo de gráfico y las columnas guardados. La
+aplicación comprueba la base de datos cada dos segundos en busca de saved charts
+creados, modificados o eliminados por otro proceso, como `dbflux mcp`, de modo que
+las listas, los documentos de chart abiertos y los paneles de dashboard los
+muestran sin reabrirlos. Un documento abierto conserva su tipo de gráfico, su
+selección de columnas y su fuente de datos sin guardar. Cuando se elimina su chart,
+el documento sigue abierto y un panel de dashboard que lo use se muestra como
+marcador de posición.
+
 ### Deduplicación
 
 Los documentos de chart abiertos se deduplican a través de la variante

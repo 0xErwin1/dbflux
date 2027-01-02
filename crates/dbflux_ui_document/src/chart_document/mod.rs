@@ -11,6 +11,7 @@ mod keyboard_tests;
 pub mod pane;
 mod query_guard;
 mod render;
+mod stored_definition;
 
 use super::chart::keyboard::{
     ChartKeyOutcome, chart_shell_pane_actions, step_time_range, time_range_pane_actions,
@@ -39,6 +40,7 @@ use dbflux_components::result_view::ResultViewMode;
 use dbflux_components::saved_chart::{SavedChart, SavedChartSource};
 use dbflux_core::{QueryResult, RefreshPolicy};
 use dbflux_ui_base::AppStateEntity;
+use dbflux_ui_base::saved_chart_manager::watch::SavedChartsChanged;
 use dbflux_ui_base::saved_chart_manager::writes as saved_chart_writes;
 use dbflux_ui_base::toast::PendingToast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
@@ -173,6 +175,11 @@ pub struct ChartDocument {
     /// creating another one. `saved_chart_id` is only set once the write
     /// succeeds, because it also marks the document as saved.
     pending_saved_chart_id: Option<Uuid>,
+    /// The chart as this document last took it from storage or wrote it. What
+    /// the document shows that differs from it is an unsaved edit.
+    stored: Option<Box<SavedChart>>,
+    /// Whether the user replaced the data source, which no save stores yet.
+    source_edited: bool,
     name_prompt: Option<NamePromptState>,
     pending_toast: Option<PendingToast>,
     /// Why the last run was refused by the read check; shown in place of the
@@ -250,6 +257,13 @@ impl ChartDocument {
         // enters its foreground cx.update closure, and writes a now-stale
         // entry into MetricCatalogCache (which the disconnect already
         // invalidated). Dropping the task short-circuits the await.
+        let saved_charts_sub = cx.subscribe(
+            &app_state,
+            |this: &mut Self, _state, event: &SavedChartsChanged, cx| {
+                this.on_saved_charts_changed(&event.ids, cx);
+            },
+        );
+
         let app_state_disconnect_sub = cx.subscribe(
             &app_state,
             |this: &mut Self, _state, _event: &dbflux_ui_base::AppStateChanged, cx| {
@@ -324,6 +338,8 @@ impl ChartDocument {
             initial_time_range_index: 3,
             saved_chart_id: None,
             pending_saved_chart_id: None,
+            stored: None,
+            source_edited: false,
             name_prompt: None,
             pending_toast: None,
             refusal_reason: None,
@@ -331,7 +347,7 @@ impl ChartDocument {
             focus_mode: ChartDocFocus::default(),
             result_panel: None,
             embedded: false,
-            _subscriptions: vec![metric_apply_sub, app_state_disconnect_sub],
+            _subscriptions: vec![metric_apply_sub, app_state_disconnect_sub, saved_charts_sub],
             instance_metric_buffer: None,
         }
     }
@@ -343,6 +359,18 @@ impl ChartDocument {
     /// `Collection`-source chart here will produce a document with an empty
     /// query and no data.
     pub fn from_saved(
+        saved: &SavedChart,
+        app_state: Entity<AppStateEntity>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Self, String> {
+        let mut doc = Self::open_saved_source(saved, app_state, window, cx)?;
+        doc.adopt_saved(saved, cx);
+        Ok(doc)
+    }
+
+    /// The document for the data source of `saved`.
+    fn open_saved_source(
         saved: &SavedChart,
         app_state: Entity<AppStateEntity>,
         window: &mut Window,
@@ -476,6 +504,13 @@ impl ChartDocument {
         // See `new()` for the rationale: drop the metric-picker dimensions
         // task on disconnect so its foreground cache-write closure never runs
         // against the invalidated MetricCatalogCache.
+        let saved_charts_sub = cx.subscribe(
+            &app_state,
+            |this: &mut Self, _state, event: &SavedChartsChanged, cx| {
+                this.on_saved_charts_changed(&event.ids, cx);
+            },
+        );
+
         let app_state_disconnect_sub = cx.subscribe(
             &app_state,
             |this: &mut Self, _state, _event: &dbflux_ui_base::AppStateChanged, cx| {
@@ -554,6 +589,8 @@ impl ChartDocument {
             initial_time_range_index: 3,
             saved_chart_id: None,
             pending_saved_chart_id: None,
+            stored: None,
+            source_edited: false,
             name_prompt: None,
             pending_toast: None,
             refusal_reason: None,
@@ -561,7 +598,7 @@ impl ChartDocument {
             embedded: false,
             focus_handle: cx.focus_handle(),
             focus_mode: ChartDocFocus::default(),
-            _subscriptions: vec![metric_apply_sub, app_state_disconnect_sub],
+            _subscriptions: vec![metric_apply_sub, app_state_disconnect_sub, saved_charts_sub],
             instance_metric_buffer: None,
         }
     }
@@ -1018,6 +1055,7 @@ impl ChartDocument {
         }
 
         self.data_source = source;
+        self.source_edited = true;
         self.pending_chart_reexecute = true;
 
         // Drop the accumulation buffer when the source changes so stale
@@ -1244,15 +1282,8 @@ impl ChartDocument {
                     Arc::new(result)
                 };
 
-                let display_clone = display_result.clone();
                 let x_time_domain = self.accumulating_x_time_domain(now_ms);
-                self.chart_shell.update(cx, |shell, cx| {
-                    shell.set_result(&display_clone, was_chart_mode, cx);
-                    shell.set_x_time_domain(x_time_domain, cx);
-                    shell.ensure_chart_view(&display_clone, cx);
-                });
-
-                self.last_result = Some(display_result);
+                self.show_result(display_result, was_chart_mode, x_time_domain, cx);
             }
             Err(err) => {
                 self.exec_state = ExecState::Error;
@@ -1266,6 +1297,26 @@ impl ChartDocument {
 
         cx.emit(DocumentEvent::ExecutionFinished);
         cx.notify();
+    }
+
+    /// Hands `result` to the chart shell with the stored column selection.
+    fn show_result(
+        &mut self,
+        result: Arc<QueryResult>,
+        was_chart_mode: bool,
+        x_time_domain: Option<(i64, i64)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.chart_shell.update(cx, |shell, cx| {
+            shell.set_result(&result, was_chart_mode, cx);
+            shell.set_x_time_domain(x_time_domain, cx);
+        });
+        self.apply_stored_bindings(&result, cx);
+        self.chart_shell.update(cx, |shell, cx| {
+            shell.ensure_chart_view(&result, cx);
+        });
+
+        self.last_result = Some(result);
     }
 
     /// Handle a `TimeRangeChanged` event from the owned `TimeRangePanel`.
@@ -1547,6 +1598,7 @@ impl ChartDocument {
 
         let document = cx.weak_entity();
         let app_state = self.app_state.clone();
+        let written = Box::new(saved.clone());
 
         saved_chart_writes::save_chart(
             &self.app_state,
@@ -1557,6 +1609,7 @@ impl ChartDocument {
                     document
                         .update(cx, |this, cx| {
                             this.saved_chart_id = Some(id);
+                            this.stored = Some(written);
                             this.title = name;
                             this.pending_toast = Some(PendingToast {
                                 message: dbflux_i18n::t!("document.chart.toast.chart_saved"),
@@ -1749,6 +1802,7 @@ impl ChartDocument {
         let title = saved.name.clone();
         let document = cx.weak_entity();
         let app_state = self.app_state.clone();
+        let written = Box::new(saved.clone());
 
         saved_chart_writes::save_chart(
             &self.app_state,
@@ -1757,7 +1811,10 @@ impl ChartDocument {
             move |result, cx| match result {
                 Ok(()) => {
                     document
-                        .update(cx, |this, cx| this.mark_pending_reexecute(cx))
+                        .update(cx, |this, cx| {
+                            this.stored = Some(written);
+                            this.mark_pending_reexecute(cx);
+                        })
                         .ok();
                 }
                 Err(error) => {
@@ -1785,13 +1842,7 @@ impl ChartDocument {
     /// Shows `result` as if a run had returned it.
     #[cfg(test)]
     pub(crate) fn show_result_for_test(&mut self, result: QueryResult, cx: &mut Context<Self>) {
-        let result = Arc::new(result);
-
-        self.chart_shell.update(cx, |shell, cx| {
-            shell.set_result(&result, false, cx);
-            shell.ensure_chart_view(&result, cx);
-        });
-        self.last_result = Some(result);
+        self.show_result(Arc::new(result), false, None, cx);
         cx.notify();
     }
 
