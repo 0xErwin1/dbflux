@@ -11,7 +11,9 @@ use dbflux_ui_base::saved_chart_manager::watch::{POLL_INTERVAL, watch_saved_char
 use gpui::{AppContext as _, Entity, Task, TestAppContext, VisualTestContext};
 use uuid::Uuid;
 
-use super::super::ChartDocument;
+use super::super::{ChartDocument, ExecState, PendingResult};
+use crate::handle::DocumentEvent;
+use crate::types::DocumentState;
 
 struct Fixture<'a> {
     document: Entity<ChartDocument>,
@@ -244,4 +246,72 @@ fn a_document_of_a_chart_deleted_elsewhere_stays_as_it_was(cx: &mut TestAppConte
     fixture.poll();
 
     assert_eq!(fixture.shown(), before);
+}
+
+#[gpui::test]
+fn stored_columns_the_result_does_not_have_fall_back_to_detection(cx: &mut TestAppContext) {
+    let mut fixture = open_saved(cx);
+
+    fixture.stored.chart_spec.binding = bindings(vec![9]);
+    fixture.stored.bindings = bindings(vec![9]);
+    fixture
+        .other
+        .upsert(fixture.stored.clone())
+        .expect("chart changed");
+    fixture.poll();
+
+    let (_, _, _, y) = fixture.shown();
+    assert!(!y.is_empty(), "columns are detected");
+    assert!(y.iter().all(|column| *column < 3), "{y:?}");
+}
+
+/// The result of the old query arrived but was not drawn when the query
+/// changed: it is dropped, and the run ends because no other one follows.
+#[gpui::test]
+fn a_result_of_the_old_query_is_dropped_when_the_query_changes(cx: &mut TestAppContext) {
+    let fixture = open_saved(cx);
+    let document = fixture.document.clone();
+    let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+
+    let mut changed = fixture.stored.clone();
+    changed.source = SavedChartSource::Query {
+        query: "SELECT 2".to_string(),
+    };
+    fixture.window.update(|_, cx| {
+        let seen = finished.clone();
+        cx.subscribe(&document, move |_, event: &DocumentEvent, _| {
+            if matches!(event, DocumentEvent::ExecutionFinished) {
+                seen.set(seen.get() + 1);
+            }
+        })
+        .detach();
+
+        document.update(cx, |document, cx| {
+            let (task_id, _token) = document.runner.start_primary_for_target(
+                dbflux_core::TaskKind::Query,
+                "chart",
+                None,
+                cx,
+            );
+            document.exec_state = ExecState::Running;
+            document.state = DocumentState::Executing;
+            document.pending_result = Some(PendingResult {
+                task_id,
+                result: Ok(result()),
+            });
+
+            let app_state = document.app_state.clone();
+            app_state.update(cx, |state, _| {
+                state.saved_charts.upsert(changed.clone()).expect("stored")
+            });
+            assert!(!document.follow_saved_chart(&[changed.id], cx));
+
+            assert!(document.pending_result.is_none());
+            assert!(!document.runner.has_primary_occupant());
+            assert_eq!(document.state, DocumentState::Clean);
+        });
+    });
+    fixture.window.run_until_parked();
+
+    assert_eq!(finished.get(), 1, "the end of the run is announced once");
 }

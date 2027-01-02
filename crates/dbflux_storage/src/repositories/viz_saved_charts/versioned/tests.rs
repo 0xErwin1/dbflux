@@ -7,7 +7,7 @@ use crate::repositories::viz_saved_chart_binding_y::BindingYDto;
 struct Fixture {
     repository: SavedChartsRepository,
     profile_id: Uuid,
-    _storage: StorageRuntime,
+    storage: StorageRuntime,
 }
 
 fn fixture() -> Fixture {
@@ -28,7 +28,7 @@ fn fixture() -> Fixture {
     Fixture {
         repository,
         profile_id,
-        _storage: storage,
+        storage,
     }
 }
 
@@ -226,4 +226,55 @@ fn delete_removes_the_chart_and_its_rows() {
         }
     );
     assert_eq!(fixture.stored(&chart.id), None);
+}
+
+/// Another connection keeps switching the chart between one and two plotted
+/// columns, naming it after the count, so a read that mixed two versions would
+/// show a name that does not match its rows.
+#[test]
+fn a_read_never_mixes_two_versions_of_a_chart() {
+    let fixture = fixture();
+    let mut chart = fixture.chart();
+    let shaped = |chart: &mut SavedChartDto, columns: i64| {
+        chart.name = columns.to_string();
+        chart.binding_y = (0..columns)
+            .map(|slot| BindingYDto {
+                chart_id: chart.id.clone(),
+                slot_index: slot,
+                column_index: slot + 1,
+            })
+            .collect();
+    };
+    shaped(&mut chart, 1);
+    fixture.repository.upsert(&chart).expect("stored");
+
+    let id = Uuid::parse_str(&chart.id).expect("chart id");
+    let profile_id = Uuid::parse_str(&chart.profile_id).expect("profile id");
+    let writer = StorageRuntime::for_path(fixture.storage.dbflux_db_path().to_path_buf())
+        .expect("second runtime")
+        .saved_charts()
+        .expect("second repository");
+    let writing = std::thread::spawn(move || {
+        for turn in 0..300 {
+            shaped(&mut chart, 1 + turn % 2);
+            writer.upsert(&chart).expect("written elsewhere");
+        }
+    });
+
+    while !writing.is_finished() {
+        let mut read = fixture.repository.list().expect("list");
+        read.extend(
+            fixture
+                .repository
+                .list_by_profile(profile_id)
+                .expect("list of the profile"),
+        );
+        read.extend(fixture.repository.get_full_chart(id).expect("one chart"));
+
+        assert_eq!(read.len(), 3);
+        for chart in read {
+            assert_eq!(chart.name, chart.binding_y.len().to_string());
+        }
+    }
+    writing.join().expect("the writer finished");
 }

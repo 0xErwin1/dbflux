@@ -117,16 +117,17 @@ impl SavedChartsRepository {
     /// in Rust. Ordered by `updated_at DESC`.
     pub fn list(&self) -> Result<Vec<SavedChartDto>, StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
-        let charts = query_parent_rows(&conn, "ORDER BY updated_at DESC", [])?;
-        drop(conn);
+        let snapshot = read_snapshot(&conn)?;
+        let charts = query_parent_rows(&snapshot, "ORDER BY updated_at DESC", [])?;
 
-        self.attach_children(charts)
+        attach_children(&snapshot, charts)
     }
 
     /// Lists all saved charts for a given profile with children attached.
     pub fn list_by_profile(&self, profile_id: Uuid) -> Result<Vec<SavedChartDto>, StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
-        let mut stmt = conn
+        let snapshot = read_snapshot(&conn)?;
+        let mut stmt = snapshot
             .prepare(
                 "SELECT id, name, profile_id, created_at, updated_at,
                         chart_kind, legend_visible, decimation_threshold,
@@ -157,16 +158,16 @@ impl SavedChartsRepository {
             .collect();
 
         drop(stmt);
-        drop(conn);
 
-        self.attach_children(charts)
+        attach_children(&snapshot, charts)
     }
 
     /// Fetches a single chart with all its children, or `None` if not found.
     pub fn get_full_chart(&self, id: Uuid) -> Result<Option<SavedChartDto>, StorageError> {
         let conn = self.conn.lock().map_err(lock_err)?;
+        let snapshot = read_snapshot(&conn)?;
 
-        let mut stmt = conn
+        let mut stmt = snapshot
             .prepare(
                 "SELECT id, name, profile_id, created_at, updated_at,
                         chart_kind, legend_visible, decimation_threshold,
@@ -199,13 +200,12 @@ impl SavedChartsRepository {
             })?;
 
         drop(stmt);
-        drop(conn);
 
         if charts.is_empty() {
             return Ok(None);
         }
 
-        let mut charts = self.attach_children(charts)?;
+        let mut charts = attach_children(&snapshot, charts)?;
         Ok(charts.pop())
     }
 
@@ -217,10 +217,12 @@ impl SavedChartsRepository {
         &self,
         dashboard_id: Uuid,
     ) -> Result<Vec<SavedChartDto>, StorageError> {
+        let conn = self.conn.lock().map_err(lock_err)?;
+        let snapshot = read_snapshot(&conn)?;
+
         // Fetch the saved_chart_id values from the panels table.
         let chart_ids: Vec<String> = {
-            let conn = self.conn.lock().map_err(lock_err)?;
-            let mut stmt = conn
+            let mut stmt = snapshot
                 .prepare(
                     "SELECT DISTINCT saved_chart_id
                      FROM viz_dashboard_panels
@@ -255,7 +257,6 @@ impl SavedChartsRepository {
 
         // SELECT 1: parent rows
         let charts: Vec<SavedChartDto> = {
-            let conn = self.conn.lock().map_err(lock_err)?;
             let sql = format!(
                 "SELECT id, name, profile_id, created_at, updated_at,
                         chart_kind, legend_visible, decimation_threshold,
@@ -271,10 +272,12 @@ impl SavedChartsRepository {
                  WHERE id IN ({placeholders})"
             );
 
-            let mut stmt = conn.prepare(&sql).map_err(|source| StorageError::Sqlite {
-                path: DB_PATH.into(),
-                source,
-            })?;
+            let mut stmt = snapshot
+                .prepare(&sql)
+                .map_err(|source| StorageError::Sqlite {
+                    path: DB_PATH.into(),
+                    source,
+                })?;
 
             stmt.query_map(rusqlite::params_from_iter(chart_ids.iter()), map_parent_row)
                 .map_err(|source| StorageError::Sqlite {
@@ -290,7 +293,7 @@ impl SavedChartsRepository {
 
         // SELECT 2 + SELECT 3: children for all charts in the IN list.
         // attach_children issues exactly these two SELECTs.
-        self.attach_children(charts)
+        attach_children(&snapshot, charts)
     }
 
     /// Inserts or replaces a chart and its children in a single atomic transaction.
@@ -331,262 +334,266 @@ impl SavedChartsRepository {
         })?;
         Ok(())
     }
+}
 
-    // Attaches series and binding_y rows to a list of charts using two bulk SELECTs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "legacy; split into helpers before extending"
-    )]
-    fn attach_children(
-        &self,
-        mut charts: Vec<SavedChartDto>,
-    ) -> Result<Vec<SavedChartDto>, StorageError> {
-        if charts.is_empty() {
-            return Ok(charts);
-        }
+/// A transaction that only reads, so the parent and child rows of a chart come
+/// from the same state while another process writes.
+fn read_snapshot(conn: &Connection) -> Result<rusqlite::Transaction<'_>, StorageError> {
+    conn.unchecked_transaction().map_err(sqlite_err)
+}
 
-        // Build a map from chart_id → index for efficient child assignment.
-        let mut index_map: HashMap<String, usize> = HashMap::new();
-        for (i, c) in charts.iter().enumerate() {
-            index_map.insert(c.id.clone(), i);
-        }
-
-        // Fetch all series for the chart set.
-        let chart_ids: Vec<String> = charts.iter().map(|c| c.id.clone()).collect();
-        let placeholders: String = (1..=chart_ids.len())
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        {
-            let conn = self.conn.lock().map_err(lock_err)?;
-
-            let series_sql = format!(
-                "SELECT chart_id, series_index, column_index, label, color_slot
-                 FROM viz_saved_chart_series
-                 WHERE chart_id IN ({placeholders})
-                 ORDER BY chart_id, series_index ASC"
-            );
-            let mut stmt = conn
-                .prepare(&series_sql)
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            let series_rows: Vec<SeriesDto> = stmt
-                .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
-                    Ok(SeriesDto {
-                        chart_id: row.get(0)?,
-                        series_index: row.get(1)?,
-                        column_index: row.get(2)?,
-                        label: row.get(3)?,
-                        color_slot: row.get(4)?,
-                    })
-                })
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?
-                .collect::<Result<_, _>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            for s in series_rows {
-                if let Some(&idx) = index_map.get(&s.chart_id) {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
-                    )]
-                    {
-                        charts[idx].series.push(s);
-                    }
-                }
-            }
-
-            let binding_y_sql = format!(
-                "SELECT chart_id, slot_index, column_index
-                 FROM viz_saved_chart_binding_y
-                 WHERE chart_id IN ({placeholders})
-                 ORDER BY chart_id, slot_index ASC"
-            );
-            let mut stmt = conn
-                .prepare(&binding_y_sql)
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            let binding_y_rows: Vec<BindingYDto> = stmt
-                .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
-                    Ok(BindingYDto {
-                        chart_id: row.get(0)?,
-                        slot_index: row.get(1)?,
-                        column_index: row.get(2)?,
-                    })
-                })
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?
-                .collect::<Result<_, _>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            for b in binding_y_rows {
-                if let Some(&idx) = index_map.get(&b.chart_id) {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
-                    )]
-                    {
-                        charts[idx].binding_y.push(b);
-                    }
-                }
-            }
-
-            // Fetch metric series (empty for non-metric charts).
-            let series_sql = format!(
-                "SELECT chart_id, series_index, namespace, metric_name,
-                        period_seconds, statistic, region, label
-                 FROM viz_saved_chart_source_metric_series
-                 WHERE chart_id IN ({placeholders})
-                 ORDER BY chart_id, series_index ASC"
-            );
-            let mut stmt = conn
-                .prepare(&series_sql)
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            let metric_series_rows: Vec<MetricSeriesDto> = stmt
-                .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
-                    Ok(MetricSeriesDto {
-                        chart_id: row.get(0)?,
-                        series_index: row.get(1)?,
-                        namespace: row.get(2)?,
-                        metric_name: row.get(3)?,
-                        period_seconds: row.get(4)?,
-                        statistic: row.get(5)?,
-                        region: row.get(6)?,
-                        label: row.get(7)?,
-                    })
-                })
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?
-                .collect::<Result<_, _>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            for s in metric_series_rows {
-                if let Some(&idx) = index_map.get(&s.chart_id) {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
-                    )]
-                    {
-                        charts[idx].metric_series.push(s);
-                    }
-                }
-            }
-
-            // Fetch metric dimensions (empty for non-metric charts).
-            let dim_sql = format!(
-                "SELECT chart_id, series_index, dim_index, dim_key, dim_value
-                 FROM viz_saved_chart_source_metric_dimensions
-                 WHERE chart_id IN ({placeholders})
-                 ORDER BY chart_id, series_index, dim_index ASC"
-            );
-            let mut stmt = conn
-                .prepare(&dim_sql)
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            let dim_rows: Vec<MetricDimensionDto> = stmt
-                .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
-                    Ok(MetricDimensionDto {
-                        chart_id: row.get(0)?,
-                        series_index: row.get(1)?,
-                        dim_index: row.get(2)?,
-                        dim_key: row.get(3)?,
-                        dim_value: row.get(4)?,
-                    })
-                })
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?
-                .collect::<Result<_, _>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            for d in dim_rows {
-                if let Some(&idx) = index_map.get(&d.chart_id) {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
-                    )]
-                    {
-                        charts[idx].metric_dimensions.push(d);
-                    }
-                }
-            }
-
-            // Fetch instance_metric_id for InstanceMetric charts (one row per chart at most).
-            let inst_sql = format!(
-                "SELECT chart_id, metric_id
-                 FROM viz_saved_chart_source_instance_metric
-                 WHERE chart_id IN ({placeholders})"
-            );
-            let mut stmt = conn
-                .prepare(&inst_sql)
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            let inst_rows: Vec<(String, String)> = stmt
-                .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?
-                .collect::<Result<_, _>>()
-                .map_err(|source| StorageError::Sqlite {
-                    path: DB_PATH.into(),
-                    source,
-                })?;
-
-            for (chart_id, metric_id) in inst_rows {
-                if let Some(&idx) = index_map.get(&chart_id) {
-                    #[expect(
-                        clippy::indexing_slicing,
-                        reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
-                    )]
-                    {
-                        charts[idx].instance_metric_id = Some(metric_id);
-                    }
-                }
-            }
-        }
-
-        Ok(charts)
+// Attaches series and binding_y rows to a list of charts using two bulk SELECTs.
+#[expect(
+    clippy::too_many_lines,
+    reason = "legacy; split into helpers before extending"
+)]
+fn attach_children(
+    conn: &Connection,
+    mut charts: Vec<SavedChartDto>,
+) -> Result<Vec<SavedChartDto>, StorageError> {
+    if charts.is_empty() {
+        return Ok(charts);
     }
+
+    // Build a map from chart_id → index for efficient child assignment.
+    let mut index_map: HashMap<String, usize> = HashMap::new();
+    for (i, c) in charts.iter().enumerate() {
+        index_map.insert(c.id.clone(), i);
+    }
+
+    // Fetch all series for the chart set.
+    let chart_ids: Vec<String> = charts.iter().map(|c| c.id.clone()).collect();
+    let placeholders: String = (1..=chart_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    {
+        let series_sql = format!(
+            "SELECT chart_id, series_index, column_index, label, color_slot
+             FROM viz_saved_chart_series
+             WHERE chart_id IN ({placeholders})
+             ORDER BY chart_id, series_index ASC"
+        );
+        let mut stmt = conn
+            .prepare(&series_sql)
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        let series_rows: Vec<SeriesDto> = stmt
+            .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
+                Ok(SeriesDto {
+                    chart_id: row.get(0)?,
+                    series_index: row.get(1)?,
+                    column_index: row.get(2)?,
+                    label: row.get(3)?,
+                    color_slot: row.get(4)?,
+                })
+            })
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        for s in series_rows {
+            if let Some(&idx) = index_map.get(&s.chart_id) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
+                )]
+                {
+                    charts[idx].series.push(s);
+                }
+            }
+        }
+
+        let binding_y_sql = format!(
+            "SELECT chart_id, slot_index, column_index
+             FROM viz_saved_chart_binding_y
+             WHERE chart_id IN ({placeholders})
+             ORDER BY chart_id, slot_index ASC"
+        );
+        let mut stmt = conn
+            .prepare(&binding_y_sql)
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        let binding_y_rows: Vec<BindingYDto> = stmt
+            .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
+                Ok(BindingYDto {
+                    chart_id: row.get(0)?,
+                    slot_index: row.get(1)?,
+                    column_index: row.get(2)?,
+                })
+            })
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        for b in binding_y_rows {
+            if let Some(&idx) = index_map.get(&b.chart_id) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
+                )]
+                {
+                    charts[idx].binding_y.push(b);
+                }
+            }
+        }
+
+        // Fetch metric series (empty for non-metric charts).
+        let series_sql = format!(
+            "SELECT chart_id, series_index, namespace, metric_name,
+                    period_seconds, statistic, region, label
+             FROM viz_saved_chart_source_metric_series
+             WHERE chart_id IN ({placeholders})
+             ORDER BY chart_id, series_index ASC"
+        );
+        let mut stmt = conn
+            .prepare(&series_sql)
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        let metric_series_rows: Vec<MetricSeriesDto> = stmt
+            .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
+                Ok(MetricSeriesDto {
+                    chart_id: row.get(0)?,
+                    series_index: row.get(1)?,
+                    namespace: row.get(2)?,
+                    metric_name: row.get(3)?,
+                    period_seconds: row.get(4)?,
+                    statistic: row.get(5)?,
+                    region: row.get(6)?,
+                    label: row.get(7)?,
+                })
+            })
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        for s in metric_series_rows {
+            if let Some(&idx) = index_map.get(&s.chart_id) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
+                )]
+                {
+                    charts[idx].metric_series.push(s);
+                }
+            }
+        }
+
+        // Fetch metric dimensions (empty for non-metric charts).
+        let dim_sql = format!(
+            "SELECT chart_id, series_index, dim_index, dim_key, dim_value
+             FROM viz_saved_chart_source_metric_dimensions
+             WHERE chart_id IN ({placeholders})
+             ORDER BY chart_id, series_index, dim_index ASC"
+        );
+        let mut stmt = conn
+            .prepare(&dim_sql)
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        let dim_rows: Vec<MetricDimensionDto> = stmt
+            .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
+                Ok(MetricDimensionDto {
+                    chart_id: row.get(0)?,
+                    series_index: row.get(1)?,
+                    dim_index: row.get(2)?,
+                    dim_key: row.get(3)?,
+                    dim_value: row.get(4)?,
+                })
+            })
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        for d in dim_rows {
+            if let Some(&idx) = index_map.get(&d.chart_id) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
+                )]
+                {
+                    charts[idx].metric_dimensions.push(d);
+                }
+            }
+        }
+
+        // Fetch instance_metric_id for InstanceMetric charts (one row per chart at most).
+        let inst_sql = format!(
+            "SELECT chart_id, metric_id
+             FROM viz_saved_chart_source_instance_metric
+             WHERE chart_id IN ({placeholders})"
+        );
+        let mut stmt = conn
+            .prepare(&inst_sql)
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        let inst_rows: Vec<(String, String)> = stmt
+            .query_map(rusqlite::params_from_iter(chart_ids.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?
+            .collect::<Result<_, _>>()
+            .map_err(|source| StorageError::Sqlite {
+                path: DB_PATH.into(),
+                source,
+            })?;
+
+        for (chart_id, metric_id) in inst_rows {
+            if let Some(&idx) = index_map.get(&chart_id) {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "idx is an enumerate position over `charts`, which is never resized or reordered in this method"
+                )]
+                {
+                    charts[idx].instance_metric_id = Some(metric_id);
+                }
+            }
+        }
+    }
+
+    Ok(charts)
 }
 
 fn query_parent_rows<P: rusqlite::Params>(

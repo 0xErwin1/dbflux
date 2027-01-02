@@ -240,3 +240,84 @@ fn a_query_changed_elsewhere_runs_through_the_queue_of_the_dashboard(cx: &mut Te
         .update(|_, cx| dashboard.read(cx).pending_reexec.clone());
     assert_eq!(queued, [0]);
 }
+
+fn in_flight(fixture: &mut Fixture<'_>) -> usize {
+    let dashboard = fixture.dashboard.clone();
+    fixture
+        .window
+        .update(|_, cx| dashboard.read(cx).inflight_reexec_count_for_testing())
+}
+
+#[gpui::test]
+fn a_query_changed_during_a_run_leaves_no_place_taken(cx: &mut TestAppContext) {
+    let mut fixture = open_dashboard(cx);
+    connect(&mut fixture);
+    fixture.window.run_until_parked();
+    let dashboard = fixture.dashboard.clone();
+
+    fixture.stored.source = dbflux_components::saved_chart::SavedChartSource::Query {
+        query: "SELECT 2".to_string(),
+    };
+    let changed = fixture.stored.clone();
+    fixture.window.update(|_, cx| {
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.request_reexec_for_slot(0, cx);
+            let app_state = dashboard.app_state.clone();
+            app_state.update(cx, |state, _| {
+                state.saved_charts.upsert(changed.clone()).unwrap()
+            });
+            dashboard.follow_changed_charts(&[changed.id], cx);
+
+            assert_eq!(dashboard.inflight_reexec_count_for_testing(), 1);
+        });
+    });
+    fixture.window.run_until_parked();
+
+    assert_eq!(in_flight(&mut fixture), 0);
+}
+
+#[gpui::test]
+fn a_deleted_chart_gives_back_the_place_of_a_run_not_started_yet(cx: &mut TestAppContext) {
+    let fixture = open_dashboard(cx);
+    fixture.window.run_until_parked();
+    let dashboard = fixture.dashboard.clone();
+    let chart_id = fixture.stored.id;
+
+    fixture.window.update(|_, cx| {
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.request_reexec_for_slot(0, cx);
+            assert_eq!(dashboard.inflight_reexec_count_for_testing(), 1);
+
+            let app_state = dashboard.app_state.clone();
+            app_state.update(cx, |state, _| {
+                state.saved_charts.delete_chart(chart_id).unwrap()
+            });
+            dashboard.drop_panels_of_deleted_charts(&[chart_id], cx);
+
+            assert_eq!(dashboard.inflight_reexec_count_for_testing(), 0);
+        });
+    });
+}
+
+#[gpui::test]
+fn a_removed_panel_gives_back_its_place_and_the_queue_keeps_its_panels(cx: &mut TestAppContext) {
+    let fixture = open_dashboard(cx);
+    fixture.window.run_until_parked();
+    let dashboard = fixture.dashboard.clone();
+
+    fixture.window.update(|_, cx| {
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.request_reexec_for_slot(0, cx);
+            dashboard.pending_reexec.extend([0, 1]);
+            dashboard.shift_indexes_after_removal(0, cx);
+            assert_eq!(dashboard.pending_reexec, [0], "the second panel moved up");
+            dashboard.pending_reexec.clear();
+
+            let removed = dashboard.panel_slots.first().cloned();
+            dashboard.finish_removal(0, removed, true, cx);
+
+            assert!(dashboard.panel_slots.is_empty());
+            assert_eq!(dashboard.inflight_reexec_count_for_testing(), 0);
+        });
+    });
+}

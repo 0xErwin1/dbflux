@@ -203,10 +203,17 @@ impl DbFluxServer {
         self.governance
             .refuse_before_connect(TOOL, &connection_id, &[ExecutionClassification::Write])
             .await?;
-        let readable = self.require_read_query(&connection_id, &chart).await?;
+        let binding = chart_binding(&chart.id, None);
+        let readable = match self.require_read_query(&connection_id, &chart).await {
+            Ok(readable) => readable,
+            Err(error) => {
+                return Err(self
+                    .refuse_chart_write(TOOL, &connection_id, &binding, error)
+                    .await);
+            }
+        };
 
         let state = self.state.clone();
-        let binding = chart_binding(&chart.id, None);
 
         self.governance
             .authorize_and_execute_bound(
@@ -254,15 +261,17 @@ impl DbFluxServer {
             .refuse_before_connect(TOOL, &connection_id, &[ExecutionClassification::Write])
             .await?;
 
-        let mut chart = load_chart(&self.state, &connection_id, &chart_id).await?;
-        if chart.updated_at != base_version {
-            return Err(stale_error(chart.updated_at));
-        }
-        ChartChanges::from(params).apply_to(&mut chart)?;
-        let readable = self.require_read_query(&connection_id, &chart).await?;
+        let binding = chart_binding(&chart_id, Some(base_version));
+        let (chart, readable) = match self.changed_chart(params).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                return Err(self
+                    .refuse_chart_write(TOOL, &connection_id, &binding, error)
+                    .await);
+            }
+        };
 
         let state = self.state.clone();
-        let binding = chart_binding(&chart_id, Some(base_version));
 
         self.governance
             .authorize_and_execute_bound(
@@ -345,6 +354,43 @@ impl DbFluxServer {
         }
 
         Ok(())
+    }
+
+    /// Records the refusal of a write that was not authorized yet.
+    async fn refuse_chart_write(
+        &self,
+        tool: &str,
+        connection_id: &str,
+        binding: &CallBinding,
+        error: ErrorData,
+    ) -> ErrorData {
+        self.governance
+            .refuse_call(
+                tool,
+                connection_id,
+                ExecutionClassification::Write,
+                binding,
+                error,
+            )
+            .await
+    }
+
+    /// The stored chart with the changes of an update applied, and whether its
+    /// query may be saved, as [`Self::require_read_query`] tells it.
+    async fn changed_chart(
+        &self,
+        params: UpdateSavedChartParams,
+    ) -> Result<(SavedChartDto, Result<(), ErrorData>), ErrorData> {
+        let connection_id = params.connection_id.clone();
+        let mut chart = load_chart(&self.state, &connection_id, &params.chart_id).await?;
+        if chart.updated_at != params.base_version {
+            return Err(stale_error(chart.updated_at));
+        }
+
+        ChartChanges::from(params).apply_to(&mut chart)?;
+        let readable = self.require_read_query(&connection_id, &chart).await?;
+
+        Ok((chart, readable))
     }
 
     /// Refuses the query of a chart that does more than read, since the chart

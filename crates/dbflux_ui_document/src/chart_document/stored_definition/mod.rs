@@ -3,14 +3,15 @@
 //! Each part of the definition (name, kind, columns, data source) follows the
 //! stored chart on its own, unless the document holds an unsaved edit of it.
 
-use dbflux_components::chart::{BindingSpec, ManualChartSelection, resolve_source};
+use dbflux_components::chart::{BindingSpec, resolve_source};
 use dbflux_components::saved_chart::{SavedChart, SavedChartSource};
 use dbflux_core::QueryResult;
 use gpui::Context;
 use uuid::Uuid;
 
-use super::ChartDocument;
+use super::{ChartDocument, ExecState};
 use crate::handle::DocumentEvent;
+use crate::types::DocumentState;
 
 #[cfg(test)]
 mod tests;
@@ -109,18 +110,15 @@ impl ChartDocument {
             return;
         }
 
-        let bindings = new.bindings.clone();
         self.chart_shell.update(cx, |shell, cx| {
-            shell.chart_manual_selection =
-                (!bindings.y.is_empty()).then_some(ManualChartSelection {
-                    x_col: bindings.x,
-                    y_cols: bindings.y,
-                    group_by: bindings.group_by,
-                });
+            shell.chart_manual_selection = None;
             shell.chart_view = None;
             shell.chart_view_observer = None;
             cx.notify();
         });
+        if let Some(result) = self.last_result.clone() {
+            self.apply_stored_bindings(&result, cx);
+        }
         self.rebuild_chart_view(cx);
     }
 
@@ -150,10 +148,29 @@ impl ChartDocument {
             self.query = query.clone();
         }
 
-        self.runner.cancel_primary(cx);
+        // A result that arrived and was not drawn yet belongs to the old source.
+        // Its task is over, so there is nothing left to cancel.
+        if let Some(outdated) = self.pending_result.take() {
+            self.runner.complete_primary(outdated.task_id, cx);
+            self.finish_without_result(cx);
+        } else {
+            self.runner.cancel_primary(cx);
+        }
         self.data_source = resolve_source(&new.source);
         self.instance_metric_buffer = None;
 
         true
+    }
+
+    /// Ends the run whose result was dropped, unless the run of the new source
+    /// takes its place and ends it.
+    fn finish_without_result(&mut self, cx: &mut Context<Self>) {
+        if self.is_connected(cx) {
+            return;
+        }
+
+        self.exec_state = ExecState::Idle;
+        self.state = DocumentState::Clean;
+        cx.emit(DocumentEvent::ExecutionFinished);
     }
 }

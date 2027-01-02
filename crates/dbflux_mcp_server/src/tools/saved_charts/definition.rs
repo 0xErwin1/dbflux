@@ -263,6 +263,11 @@ fn source(chart: &SavedChartDto) -> Value {
             "kind": kind,
             "database": chart.source_collection_database,
             "collection": chart.source_collection_name,
+            "time_window": {
+                "start_ms": chart.source_time_window_start_ms,
+                "end_ms": chart.source_time_window_end_ms,
+                "language": chart.source_time_window_language,
+            },
         }),
         "instance_metric" => json!({ "kind": kind, "metric_id": chart.instance_metric_id }),
         _ => json!({
@@ -275,6 +280,17 @@ fn source(chart: &SavedChartDto) -> Value {
                     "metric_name": series.metric_name,
                     "statistic": series.statistic,
                     "period_seconds": series.period_seconds,
+                    "region": series.region,
+                    "label": series.label,
+                    "dimensions": chart
+                        .metric_dimensions
+                        .iter()
+                        .filter(|dimension| dimension.series_index == series.series_index)
+                        .map(|dimension| json!({
+                            "name": dimension.dim_key,
+                            "value": dimension.dim_value,
+                        }))
+                        .collect::<Vec<_>>(),
                 }))
                 .collect::<Vec<_>>(),
         }),

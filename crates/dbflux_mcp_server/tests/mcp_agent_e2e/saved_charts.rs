@@ -700,3 +700,160 @@ async fn a_headless_server_neither_lists_nor_runs_the_chart_tools() {
     assert!(refused.contains("headless"), "{refused}");
     assert!(fixture.rows().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_before_it_is_authorized_is_audited_without_its_query() {
+    let fixture = fixture(Options::default()).await;
+    let created = fixture.create().await;
+    let stale = json!(created["updated_at"].as_i64().unwrap_or_default() - 1);
+
+    fixture
+        .error(
+            "create_saved_chart",
+            with(
+                fixture.create_arguments(),
+                "query",
+                json!("DELETE FROM requests"),
+            ),
+        )
+        .await;
+    for (base_version, field, value) in [
+        (&stale, "name", json!("Errors")),
+        (
+            &created["updated_at"],
+            "query",
+            json!("DELETE FROM requests"),
+        ),
+    ] {
+        fixture
+            .error(
+                "update_saved_chart",
+                with(fixture.versioned(&created, base_version), field, value),
+            )
+            .await;
+    }
+
+    let runtime = fixture.agent.runtime.read().await;
+    let failed: Vec<_> = runtime
+        .audit_service()
+        .query_extended(&dbflux_audit::query::AuditQueryFilter::default())
+        .expect("query the audit log")
+        .into_iter()
+        .filter(|event| event.action.as_deref() == Some("mcp_tool_execute_failed"))
+        .collect();
+    let target = |event: &dbflux_storage::repositories::audit::AuditEventDto| -> Value {
+        serde_json::from_str(event.details_json.as_deref().unwrap_or("null")).unwrap_or(Value::Null)
+    };
+
+    let of_tool = |tool: &str| -> Vec<Value> {
+        failed
+            .iter()
+            .filter(|event| event.object_id.as_deref() == Some(tool))
+            .map(target)
+            .collect()
+    };
+    assert_eq!(of_tool("create_saved_chart").len(), 1, "{failed:#?}");
+    let updates = of_tool("update_saved_chart");
+    assert_eq!(updates.len(), 2, "{failed:#?}");
+    for base_version in [&stale, &created["updated_at"]] {
+        assert!(
+            updates.iter().any(|details| {
+                details["chart_id"] == created["chart_id"]
+                    && details["base_version"] == *base_version
+            }),
+            "{updates:#?}"
+        );
+    }
+    assert!(
+        !format!("{failed:?}").contains("DELETE FROM"),
+        "the query stays out of the audit log: {failed:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chart_over_a_collection_or_metrics_is_described_in_full() {
+    use dbflux_storage::repositories::viz_saved_chart_source_metric_dimensions::MetricDimensionDto;
+    use dbflux_storage::repositories::viz_saved_chart_source_metric_series::MetricSeriesDto;
+
+    let fixture = fixture(Options::default()).await;
+    let collection_id = uuid::Uuid::new_v4();
+    let metrics_id = uuid::Uuid::new_v4();
+    let metric = |series_index: i64, name: &str| MetricSeriesDto {
+        chart_id: metrics_id.to_string(),
+        series_index,
+        namespace: "AWS/RDS".to_string(),
+        metric_name: name.to_string(),
+        period_seconds: 60,
+        statistic: "Average".to_string(),
+        region: Some("eu-west-1".to_string()),
+        label: Some(name.to_lowercase()),
+    };
+    let dimension = |series_index: i64, value: &str| MetricDimensionDto {
+        chart_id: metrics_id.to_string(),
+        series_index,
+        dim_index: 0,
+        dim_key: "Instance".to_string(),
+        dim_value: value.to_string(),
+    };
+    fixture
+        .repository()
+        .upsert(&SavedChartDto {
+            source_kind: "collection".to_string(),
+            source_collection_database: Some("logs".to_string()),
+            source_collection_name: Some("app".to_string()),
+            source_time_window_start_ms: Some(10),
+            source_time_window_end_ms: Some(20),
+            source_time_window_language: Some("cwli".to_string()),
+            instance_metric_id: None,
+            ..metric_chart(collection_id, &fixture.connection_id)
+        })
+        .expect("store a collection chart");
+    fixture
+        .repository()
+        .upsert(&SavedChartDto {
+            metric_series: vec![metric(0, "CPU"), metric(1, "Memory")],
+            metric_dimensions: vec![dimension(0, "a"), dimension(1, "b")],
+            instance_metric_id: None,
+            ..metric_chart(metrics_id, &fixture.connection_id)
+        })
+        .expect("store a metric chart");
+
+    let mut sources = Vec::new();
+    for id in [collection_id, metrics_id] {
+        let chart = fixture
+            .agent
+            .call_json(
+                "get_saved_chart",
+                json!({ "connection_id": fixture.connection_id, "chart_id": id.to_string() }),
+            )
+            .await;
+        sources.push(chart["source"].clone());
+    }
+
+    let described = |name: &str, label: &str, instance: &str| {
+        json!({
+            "namespace": "AWS/RDS",
+            "metric_name": name,
+            "statistic": "Average",
+            "period_seconds": 60,
+            "region": "eu-west-1",
+            "label": label,
+            "dimensions": [{ "name": "Instance", "value": instance }],
+        })
+    };
+    assert_eq!(
+        sources,
+        [
+            json!({
+                "kind": "collection",
+                "database": "logs",
+                "collection": "app",
+                "time_window": { "start_ms": 10, "end_ms": 20, "language": "cwli" },
+            }),
+            json!({
+                "kind": "metric",
+                "metrics": [described("CPU", "cpu", "a"), described("Memory", "memory", "b")],
+            }),
+        ]
+    );
+}

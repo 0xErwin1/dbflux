@@ -31,17 +31,25 @@ impl EventEmitter<SavedChartsChanged> for AppStateEntity {}
 /// When charts differ from the cache it emits [`SavedChartsChanged`] and
 /// [`AppStateChanged`].
 pub fn watch_saved_charts(app_state: &Entity<AppStateEntity>, cx: &mut App) -> Task<()> {
-    let tracking = match app_state.read(cx).storage_runtime().change_tracking() {
-        Ok(tracking) => tracking,
-        Err(error) => {
-            log::warn!("Saved charts will not follow outside changes: {error}");
-            return Task::ready(());
-        }
-    };
+    let db_path = app_state
+        .read(cx)
+        .storage_runtime()
+        .dbflux_db_path()
+        .to_path_buf();
     let app_state = app_state.downgrade();
 
     cx.spawn(async move |cx| {
-        let mut tracking = tracking;
+        let opened = cx
+            .background_executor()
+            .spawn(async move { ChangeTracking::open(&db_path) })
+            .await;
+        let mut tracking = match opened {
+            Ok(tracking) => tracking,
+            Err(error) => {
+                log::warn!("Saved charts will not follow outside changes: {error}");
+                return;
+            }
+        };
         let mut seen_version = None;
 
         loop {
