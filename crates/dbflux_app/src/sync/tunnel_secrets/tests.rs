@@ -319,6 +319,21 @@ fn a_password_saved_in_the_middle_of_a_chain_is_the_one_that_follows_it() {
 }
 
 #[test]
+fn a_password_saved_under_an_id_that_came_back_stays_there() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    device.rename(2, 1);
+    device.save_secret(&store, 1, "typed");
+
+    device.moves(&store);
+
+    assert_eq!(store.held(), [entry(1, "typed")]);
+    assert_eq!(device.waiting(), 0);
+}
+
+#[test]
 fn a_password_that_was_not_saved_leaves_the_move_waiting() {
     let device = Device::new();
     let store = TestStore::default();

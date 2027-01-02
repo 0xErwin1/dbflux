@@ -82,6 +82,12 @@ impl ChangeTracking {
                 "UPDATE syn_renames SET replaced = 1 WHERE to_id = ?1 AND moved = 0",
                 [to],
             )?;
+            // The tunnel is under `to` again, so what it held there when it
+            // left is gone, and the new secret must not leave with it.
+            tx.execute(
+                "UPDATE syn_renames SET moved = 1 WHERE from_id = ?1 AND now_id IS NULL",
+                [to],
+            )?;
         }
 
         tx.commit()?;
