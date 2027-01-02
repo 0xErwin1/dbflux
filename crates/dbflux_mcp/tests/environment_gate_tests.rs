@@ -118,6 +118,7 @@ fn request(
         environment_decision,
         environment: None,
         correlation_id: None,
+        machine: None,
     }
 }
 

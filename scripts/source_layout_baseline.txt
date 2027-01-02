@@ -64,7 +64,6 @@ file-size crates/dbflux_driver_sqlite/src/table_rebuild/syntax.rs
 file-size crates/dbflux_driver_turso/src/connection.rs
 file-size crates/dbflux_ipc/src/daemon_socket/operator_protocol.rs
 file-size crates/dbflux_ipc/src/driver_protocol.rs
-file-size crates/dbflux_mcp_server/src/governance/mod.rs
 file-size crates/dbflux_mcp_server/src/server/mod.rs
 file-size crates/dbflux_mcp_server/src/state/mod.rs
 file-size crates/dbflux_mcp_server/src/tools/ddl.rs

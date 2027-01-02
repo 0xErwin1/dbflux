@@ -93,6 +93,7 @@ fn authorize_write(
         environment_decision: catalog.decide(reference, rule_override, classification),
         environment,
         correlation_id: None,
+        machine: None,
     };
 
     #[expect(clippy::expect_used, reason = "test helper")]

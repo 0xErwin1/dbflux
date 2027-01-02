@@ -121,6 +121,11 @@ impl ToolExecution {
         self.execution_id
     }
 
+    /// The token that is cancelled when this call is.
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.token.clone()
+    }
+
     /// Runs `future` with this execution as the current one, so the driver
     /// calls it makes observe this execution's cancellation.
     pub(crate) async fn scope<F: Future>(self: Arc<Self>, future: F) -> F::Output {

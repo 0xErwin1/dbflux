@@ -75,6 +75,7 @@ fn trusted_client_policy_and_mcp_connection_gate_are_enforced() {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         },
         1,
     )
@@ -100,6 +101,7 @@ fn trusted_client_policy_and_mcp_connection_gate_are_enforced() {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         },
         2,
     )
@@ -153,6 +155,7 @@ fn untrusted_and_deny_by_default_requests_are_rejected_and_audited() {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         },
         10,
     )
@@ -178,6 +181,7 @@ fn untrusted_and_deny_by_default_requests_are_rejected_and_audited() {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         },
         11,
     )

@@ -34,6 +34,9 @@ pub struct AuthorizationRequest {
     /// Correlation ID that links the authorization event with the execution event.
     /// Generated once at the start of a request and shared across both events.
     pub correlation_id: Option<String>,
+    /// The linked machine whose connection the call is for, named in its
+    /// authorization event. `None` for a local connection.
+    pub machine: Option<String>,
 }
 
 /// Deny code returned when a policy routes the call to the approval queue.
@@ -191,9 +194,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(crate::server::request_context::with_operator_link_details(
-            event.with_environment(request.environment.as_ref()),
-        ))?;
+        record_authorization(audit_service, request, event)?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -228,9 +229,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(crate::server::request_context::with_operator_link_details(
-            event.with_environment(request.environment.as_ref()),
-        ))?;
+        record_authorization(audit_service, request, event)?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -268,9 +267,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(crate::server::request_context::with_operator_link_details(
-            event.with_environment(request.environment.as_ref()),
-        ))?;
+        record_authorization(audit_service, request, event)?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -319,9 +316,7 @@ pub fn authorize_request_with_approval(
             .to_string(),
         );
 
-        audit_service.record(crate::server::request_context::with_operator_link_details(
-            event.with_environment(request.environment.as_ref()),
-        ))?;
+        record_authorization(audit_service, request, event)?;
 
         return Ok(AuthorizationOutcome {
             allowed: false,
@@ -375,9 +370,7 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(crate::server::request_context::with_operator_link_details(
-                event.with_environment(request.environment.as_ref()),
-            ))?;
+            record_authorization(audit_service, request, event)?;
 
             Ok(AuthorizationOutcome {
                 allowed: true,
@@ -418,9 +411,7 @@ pub fn authorize_request_with_approval(
                 .to_string(),
             );
 
-            audit_service.record(crate::server::request_context::with_operator_link_details(
-                event.with_environment(request.environment.as_ref()),
-            ))?;
+            record_authorization(audit_service, request, event)?;
 
             Ok(AuthorizationOutcome {
                 allowed: false,
@@ -478,6 +469,57 @@ fn with_environment_decision(
     details
 }
 
+/// Records the authorization event of `request`, with its environment and the
+/// machine it is for.
+fn record_authorization(
+    audit_service: &AuditService,
+    request: &AuthorizationRequest,
+    event: EventRecord,
+) -> Result<(), AuthorizationError> {
+    let mut event = event.with_environment(request.environment.as_ref());
+
+    if let Some(machine) = &request.machine {
+        let mut details = event
+            .details_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(fields) = details.as_object_mut() {
+            fields.insert("machine".to_string(), serde_json::json!(machine));
+        }
+        event.details_json = Some(details.to_string());
+    }
+
+    audit_service.record(crate::server::request_context::with_operator_link_details(
+        event,
+    ))?;
+    Ok(())
+}
+
+/// Denies a request for a reason known before any rule is consulted, with the
+/// same single event every other denial records.
+pub fn refuse_request(
+    audit_service: &AuditService,
+    request: &AuthorizationRequest,
+    code: &'static str,
+    reason: &str,
+    created_at_epoch_ms: i64,
+) -> Result<AuthorizationOutcome, AuthorizationError> {
+    let correlation_id = request
+        .correlation_id
+        .clone()
+        .unwrap_or_else(new_correlation_id);
+
+    deny_before_policy(
+        audit_service,
+        request,
+        code,
+        reason,
+        created_at_epoch_ms,
+        &correlation_id,
+    )
+}
+
 /// Records and returns a denial decided before the policy engine ran.
 fn deny_before_policy(
     audit_service: &AuditService,
@@ -506,9 +548,7 @@ fn deny_before_policy(
         .to_string(),
     );
 
-    audit_service.record(crate::server::request_context::with_operator_link_details(
-        event.with_environment(request.environment.as_ref()),
-    ))?;
+    record_authorization(audit_service, request, event)?;
 
     Ok(AuthorizationOutcome {
         allowed: false,
@@ -646,9 +686,7 @@ fn resolve_approval(
         event = event.with_error(code, reason);
     }
 
-    audit_service.record(crate::server::request_context::with_operator_link_details(
-        event.with_environment(request.environment.as_ref()),
-    ))?;
+    record_authorization(audit_service, request, event)?;
 
     Ok(outcome)
 }
