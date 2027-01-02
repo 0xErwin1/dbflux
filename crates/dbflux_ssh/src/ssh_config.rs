@@ -331,9 +331,10 @@ impl SshConfigFile {
             });
         }
         let mut visiting = Vec::new();
-        self.resolve_host_inner(alias, local_user, home, true, true, &mut visiting)
+        self.resolve_host_inner(alias, local_user, home, true, true, None, &mut visiting)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_host_inner(
         &self,
         alias: &str,
@@ -341,9 +342,11 @@ impl SshConfigFile {
         home: &Path,
         require_match: bool,
         expand_proxy_jump: bool,
+        user_override: Option<&str>,
         visiting: &mut Vec<String>,
     ) -> Result<ResolvedHost, SshConfigError> {
-        let state = self.resolve_state_with_local_user(alias, local_user);
+        let mut state =
+            self.resolve_state_with_local_user(alias, user_override.unwrap_or(local_user));
         if require_match && !state.matched {
             return Err(SshConfigError::UnknownHost {
                 alias: alias.to_string(),
@@ -359,7 +362,12 @@ impl SshConfigFile {
         let mut proxy_jump = Vec::new();
         if expand_proxy_jump
             && let Some(raw_jump) = state.proxy_jump.as_deref()
-            && !raw_jump.trim().eq_ignore_ascii_case("none")
+            && !raw_jump
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("none")
         {
             if visiting.len() >= MAX_PROXY_JUMP_DEPTH {
                 return Err(SshConfigError::InvalidProxyJump {
@@ -370,7 +378,7 @@ impl SshConfigFile {
             let hops = parse_proxy_jump_hops(alias, raw_jump)?;
             visiting.push(alias.to_string());
             for (index, hop) in hops.into_iter().enumerate() {
-                if visiting.iter().any(|seen| seen == &hop.host) {
+                if index == 0 && visiting.iter().any(|seen| seen == &hop.host) {
                     let mut cycle = visiting.clone();
                     cycle.push(hop.host);
                     visiting.pop();
@@ -385,6 +393,7 @@ impl SshConfigFile {
                     home,
                     false,
                     index == 0,
+                    hop.user.as_deref(),
                     visiting,
                 )?;
                 if let Some(user) = hop.user {
@@ -402,6 +411,9 @@ impl SshConfigFile {
             visiting.pop();
         }
 
+        if let Some(user) = user_override {
+            state.user = Some(user.to_string());
+        }
         Ok(self.finalize(state, alias, Some(local_user), home, proxy_jump))
     }
 
@@ -692,6 +704,7 @@ struct ProxyJumpSpec {
 }
 
 fn parse_proxy_jump_hops(alias: &str, raw: &str) -> Result<Vec<ProxyJumpSpec>, SshConfigError> {
+    let raw = raw.split('#').next().unwrap_or("").trim();
     let mut hops = Vec::new();
     for segment in raw.split(',') {
         let spec = segment.trim();
@@ -701,7 +714,7 @@ fn parse_proxy_jump_hops(alias: &str, raw: &str) -> Result<Vec<ProxyJumpSpec>, S
                 detail: format!("empty hop in {raw:?}"),
             });
         }
-        let (user, host_port) = match spec.split_once('@') {
+        let (user, host_port) = match spec.rsplit_once('@') {
             Some((u, rest)) => {
                 if u.is_empty() || rest.is_empty() {
                     return Err(SshConfigError::InvalidProxyJump {
@@ -1734,6 +1747,75 @@ mod tests {
                 directive: "ProxyCommand",
             })
         );
+    }
+
+    #[test]
+    fn proxy_jump_explicit_user_is_used_for_match_and_identity_tokens() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host target\n  ProxyJump ops@b\n",
+                "Match user ops\n  IdentityFile ~/keys/match-%r\n",
+                "Host b\n  User alice\n  IdentityFile ~/keys/%r\n",
+            ),
+        );
+        let config = fixture.load();
+        let resolved = config
+            .resolve_with_local_user("target", "local", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump[0].user.as_deref(), Some("ops"));
+        assert_eq!(
+            resolved.proxy_jump[0].identity_file,
+            Some(fixture.home().join("keys/match-ops"))
+        );
+    }
+
+    #[test]
+    fn proxy_jump_later_hop_can_match_resolving_alias_without_cycle() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host a\n  HostName a.example.com\n",
+                "Host target\n  HostName target.example.com\n  ProxyJump a,target:2222\n",
+            ),
+        );
+        let resolved = fixture
+            .load()
+            .resolve_with_local_user("target", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(
+            resolved
+                .proxy_jump
+                .iter()
+                .map(|hop| (hop.host_name.as_str(), hop.port))
+                .collect::<Vec<_>>(),
+            vec![("a.example.com", 22), ("target.example.com", 2222)]
+        );
+    }
+
+    #[test]
+    fn proxy_jump_trims_comments_and_splits_at_last_at_sign() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host target\n  ProxyJump user@domain@b # note\n",
+                "Host none\n  ProxyJump none # note\n",
+                "Host b\n  HostName b.example.com\n",
+            ),
+        );
+        let config = fixture.load();
+        let resolved = config
+            .resolve_with_local_user("target", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump[0].user.as_deref(), Some("user@domain"));
+        assert_eq!(resolved.proxy_jump[0].host_name, "b.example.com");
+        let none = config
+            .resolve_with_local_user("none", "alice", &fixture.home())
+            .unwrap();
+        assert!(none.proxy_jump.is_empty());
     }
 
     #[test]

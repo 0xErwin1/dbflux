@@ -201,7 +201,11 @@ fn proxy_jump_bridge_retries_backpressured_write_and_propagates_both_half_closes
     let (bridge_socket, mut peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     bridge_socket.set_nonblocking(true).unwrap();
-    let mut bridge = crate::JumpBridge::new(remote.clone(), bridge_socket);
+    let mut bridge = crate::JumpBridge::new(
+        remote.clone(),
+        bridge_socket,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
 
     peer.write_all(b"request").unwrap();
     peer.shutdown(Shutdown::Write).unwrap();
@@ -239,6 +243,22 @@ fn pump_jump_until(
         bridge.step();
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn proxy_jump_bridge_releases_when_its_downstream_session_is_dropped() {
+    let remote = FakeRemote::with_capacity(usize::MAX);
+    let (bridge_socket, _peer) = UnixStream::pair().unwrap();
+    bridge_socket.set_nonblocking(true).unwrap();
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut bridge = crate::JumpBridge::new(remote.clone(), bridge_socket, cancelled.clone());
+    let (client, _peer) = UnixStream::pair().unwrap();
+    drop(crate::CancelOnDrop::new(client, cancelled.clone()));
+
+    bridge.step();
+
+    assert!(bridge.released);
+    assert!(remote.state().closed);
 }
 
 #[test]

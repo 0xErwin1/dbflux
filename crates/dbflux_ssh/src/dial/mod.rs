@@ -34,8 +34,8 @@ use dbflux_tunnel_core::adaptive_sleep;
 use ssh2::Session;
 
 use crate::{
-    SshCredentials, establish_session_verified, establish_session_with_expected_key,
-    flatten_establish_error, host_key, resolve_for_dial,
+    SshCredentials, establish_session_for_plan_with_expected_key,
+    establish_session_verified_with_plan, flatten_establish_error, host_key,
 };
 use bridge::Bridge;
 
@@ -105,13 +105,13 @@ impl SshStreamDialer {
         credentials: SshCredentials<'_>,
         pinned_fingerprint: Option<&str>,
     ) -> Result<Self, DbError> {
-        let resolved = resolve_for_dial(config)?;
-        let session = flatten_establish_error(establish_session_with_expected_key(
-            config,
+        let plan = super::resolve_dial_plan(config)?;
+        let session = flatten_establish_error(establish_session_for_plan_with_expected_key(
+            &plan,
             credentials,
             pinned_fingerprint,
         ))?;
-        Self::from_session(session, &resolved)
+        Self::from_session(session, &plan.target)
     }
 
     /// Like [`connect`](Self::connect) with the recorded keys in an explicit
@@ -141,9 +141,9 @@ impl SshStreamDialer {
         pinned_fingerprint: Option<&str>,
         known_hosts: &Path,
     ) -> Result<Self, DbError> {
-        let resolved = resolve_for_dial(config)?;
-        let session = flatten_establish_error(establish_session_verified(
-            config,
+        let plan = super::resolve_dial_plan(config)?;
+        let session = flatten_establish_error(establish_session_verified_with_plan(
+            &plan,
             credentials,
             |session, host, port| {
                 let (key, _) = session.host_key().ok_or_else(|| {
@@ -158,7 +158,7 @@ impl SshStreamDialer {
                 host_key::verify_host_key_at_typed(known_hosts, host, port, key, pinned_fingerprint)
             },
         ))?;
-        Self::from_session(session, &resolved)
+        Self::from_session(session, &plan.target)
     }
 
     fn from_session(session: Session, resolved: &SshTunnelConfig) -> Result<Self, DbError> {
