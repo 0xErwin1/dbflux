@@ -39,8 +39,9 @@ pub const DRIVER_RPC_V1_10: ProtocolVersion = ProtocolVersion::new(1, 10);
 pub const DRIVER_RPC_V1_11: ProtocolVersion = ProtocolVersion::new(1, 11);
 pub const DRIVER_RPC_V1_12: ProtocolVersion = ProtocolVersion::new(1, 12);
 pub const DRIVER_RPC_V1_13: ProtocolVersion = ProtocolVersion::new(1, 13);
+pub const DRIVER_RPC_V1_14: ProtocolVersion = ProtocolVersion::new(1, 14);
 /// Current highest driver protocol version.
-pub const DRIVER_RPC_VERSION: ProtocolVersion = DRIVER_RPC_V1_13;
+pub const DRIVER_RPC_VERSION: ProtocolVersion = DRIVER_RPC_V1_14;
 pub const AUTH_PROVIDER_RPC_V1_0: ProtocolVersion = ProtocolVersion::new(1, 0);
 pub const AUTH_PROVIDER_RPC_V1_1: ProtocolVersion = ProtocolVersion::new(1, 1);
 pub const AUTH_PROVIDER_RPC_V1_2: ProtocolVersion = ProtocolVersion::new(1, 2);
@@ -84,7 +85,7 @@ pub const AUTH_PROVIDER_RPC_API_CONTRACT: RpcApiContract =
 pub const SECRET_PROVIDER_RPC_API_CONTRACT: RpcApiContract =
     RpcApiContract::new(RpcApiFamily::SecretProviderRpc, SECRET_PROVIDER_RPC_VERSION);
 
-pub const DRIVER_RPC_SUPPORTED_VERSIONS: [ProtocolVersion; 14] = [
+pub const DRIVER_RPC_SUPPORTED_VERSIONS: [ProtocolVersion; 15] = [
     DRIVER_RPC_V1_0,
     DRIVER_RPC_V1_1,
     DRIVER_RPC_V1_2,
@@ -99,6 +100,7 @@ pub const DRIVER_RPC_SUPPORTED_VERSIONS: [ProtocolVersion; 14] = [
     DRIVER_RPC_V1_11,
     DRIVER_RPC_V1_12,
     DRIVER_RPC_V1_13,
+    DRIVER_RPC_V1_14,
 ];
 
 pub const AUTH_PROVIDER_RPC_SUPPORTED_VERSIONS: [ProtocolVersion; 4] = [
@@ -143,8 +145,8 @@ mod tests {
         AUTH_PROVIDER_RPC_V1_3, DRIVER_RPC_SUPPORTED_VERSIONS, DRIVER_RPC_V1_1, DRIVER_RPC_V1_2,
         DRIVER_RPC_V1_3, DRIVER_RPC_V1_4, DRIVER_RPC_V1_5, DRIVER_RPC_V1_6, DRIVER_RPC_V1_7,
         DRIVER_RPC_V1_8, DRIVER_RPC_V1_9, DRIVER_RPC_V1_10, DRIVER_RPC_V1_11, DRIVER_RPC_V1_12,
-        DRIVER_RPC_V1_13, DRIVER_RPC_VERSION, ProtocolVersion, RpcApiContract, RpcApiFamily,
-        negotiate_highest_mutual_version,
+        DRIVER_RPC_V1_13, DRIVER_RPC_V1_14, DRIVER_RPC_VERSION, ProtocolVersion, RpcApiContract,
+        RpcApiFamily, negotiate_highest_mutual_version,
     };
 
     #[test]
@@ -199,7 +201,8 @@ mod tests {
 
     #[test]
     fn test_driver_rpc_version_constants() {
-        assert_eq!(DRIVER_RPC_VERSION, ProtocolVersion::new(1, 13));
+        assert_eq!(DRIVER_RPC_VERSION, ProtocolVersion::new(1, 14));
+        assert_eq!(DRIVER_RPC_V1_14, ProtocolVersion::new(1, 14));
         assert_eq!(DRIVER_RPC_V1_13, ProtocolVersion::new(1, 13));
         assert_eq!(DRIVER_RPC_V1_12, ProtocolVersion::new(1, 12));
         assert_eq!(DRIVER_RPC_V1_11, ProtocolVersion::new(1, 11));
@@ -220,7 +223,7 @@ mod tests {
         let selected = negotiate_highest_mutual_version(
             RpcApiFamily::DriverRpc,
             &DRIVER_RPC_SUPPORTED_VERSIONS,
-            &DRIVER_RPC_SUPPORTED_VERSIONS[..DRIVER_RPC_SUPPORTED_VERSIONS.len() - 4],
+            &DRIVER_RPC_SUPPORTED_VERSIONS[..DRIVER_RPC_SUPPORTED_VERSIONS.len() - 5],
         );
 
         assert_eq!(selected, Some(DRIVER_RPC_V1_9));

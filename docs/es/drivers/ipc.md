@@ -29,7 +29,8 @@ El driver remoto anuncia lo que soporta, y el puente se adapta:
 
 - `SchemaIntrospection` — la barra lateral construye un árbol de schema a partir del driver
 - `MultiDatabase` — la conexión expone más de una database
-- `ChunkedResults` — los result sets grandes se transmiten en chunks en lugar de en una sola respuesta
+- `ChunkedResults` — reservada; una respuesta de más de 16 MiB se envía en fragmentos desde el
+  protocolo v1.14 sin declararla, hasta 1 GiB
 - `Cancellation` — una query en ejecución se puede cancelar desde la UI
 - `AuditEmit` — el driver puede emitir sus propios eventos de auditoría (protocolo v1.2 y posteriores)
 

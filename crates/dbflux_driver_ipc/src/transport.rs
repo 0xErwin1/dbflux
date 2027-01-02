@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use dbflux_core::DbError;
 use dbflux_ipc::{
     DRIVER_RPC_AUTH_TOKEN_ENV, DRIVER_RPC_VERSION, ExternalAuditEmitter, ExternalAuditSource,
-    ProtocolVersion, RpcApiFamily, ServerOwner, connect_verified,
+    ProtocolVersion, ResponseAssembly, RpcApiFamily, ServerOwner, connect_verified,
     driver_protocol::{
         DriverCapability, DriverHelloRequest, DriverHelloResponse, DriverRequestBody,
         DriverRequestEnvelope, DriverResponseBody, DriverResponseEnvelope,
@@ -1122,8 +1122,10 @@ impl RpcClient {
 
         framing::send_msg(&mut guard.stream, &request).map_err(RpcError::Io)?;
 
+        let mut assembly = ResponseAssembly::default();
+
         loop {
-            let response: DriverResponseEnvelope =
+            let mut response: DriverResponseEnvelope =
                 framing::recv_msg(&mut guard.stream).map_err(RpcError::Io)?;
 
             if response.request_id != expected_id {
@@ -1134,6 +1136,17 @@ impl RpcClient {
                 request.protocol_version,
                 response.protocol_version,
             )?;
+
+            if let DriverResponseBody::ResponseFragment { data } = response.body {
+                let Some(whole) = assembly.push(&data, response.done).map_err(RpcError::Io)? else {
+                    continue;
+                };
+
+                if whole.request_id != expected_id {
+                    return Err(RpcError::Protocol("Request ID mismatch".into()));
+                }
+                response = whole;
+            }
 
             match response.body {
                 DriverResponseBody::EmitAuditEvent(ref dto) if !response.done => {
@@ -1492,6 +1505,53 @@ mod tests {
                 .expect("ping must succeed — no request-ID mismatch under concurrent load");
         }
 
+        server.wait().expect("server must exit cleanly");
+    }
+
+    /// A result that does not fit one frame reaches the caller whole, and the
+    /// connection serves the next request.
+    #[test]
+    fn a_fragmented_response_reaches_the_caller_whole() {
+        use dbflux_test_support::{FakeDriverAction, FakeDriverRpcConfig, FakeDriverRpcServer};
+
+        let text = "x".repeat(20 * 1024 * 1024);
+        let result = dbflux_core::QueryResult::table(
+            vec![dbflux_core::ColumnMeta {
+                name: "payload".to_string(),
+                type_name: "text".to_string(),
+                kind: dbflux_core::ColumnKind::Text,
+                nullable: true,
+                is_primary_key: false,
+            }],
+            vec![vec![dbflux_core::Value::Text(text.clone())]],
+            None,
+            std::time::Duration::ZERO,
+        );
+
+        let socket_id = format!("test-fragmented-{}", Uuid::new_v4());
+        let server = FakeDriverRpcServer::start(
+            FakeDriverRpcConfig::new(&socket_id)
+                .with_protocol_version(dbflux_ipc::DRIVER_RPC_VERSION)
+                .with_actions(vec![
+                    FakeDriverAction::respond(dbflux_ipc::DriverResponseBody::ExecuteResultSets {
+                        results: (&result).into(),
+                    }),
+                    FakeDriverAction::Pong,
+                ]),
+        )
+        .expect("fake driver server must start");
+
+        let socket_name = driver_socket_name(&socket_id).expect("socket name");
+        let client = RpcClient::connect(socket_name.borrow()).expect("connect must succeed");
+
+        let received = client
+            .execute(Uuid::nil(), &dbflux_core::QueryRequest::new("SELECT 1"))
+            .expect("the large result must arrive");
+        assert!(received.rows == result.rows, "the rows must survive intact");
+
+        client
+            .ping(Uuid::nil())
+            .expect("the connection must survive");
         server.wait().expect("server must exit cleanly");
     }
 

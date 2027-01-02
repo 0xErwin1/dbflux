@@ -314,7 +314,7 @@ fn handle_connection(
             }
         };
 
-        if let Err(e) = framing::send_msg(&mut stream, &response) {
+        if let Err(e) = dbflux_ipc::send_driver_response(&mut stream, &response) {
             log::warn!("Failed to send response: {e}");
             break;
         }
@@ -550,6 +550,9 @@ fn fatal(message: &str) -> ! {
     eprintln!("Error: {message}");
     process::exit(1)
 }
+
+#[cfg(test)]
+mod large_responses;
 
 #[cfg(test)]
 mod tests {
