@@ -23,7 +23,7 @@ use self::collections::Trigger;
 pub use self::direction::KindDirections;
 pub use self::records::{
     BuiltInPrefix, DeleteMark, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch,
-    RemoteOp, SavedQueryContent, Snapshot, TrackedItem,
+    RemoteOp, SavedQueryContent, Snapshot, SshTunnelAuth, SshTunnelContent, TrackedItem,
 };
 use self::sent::{Pushed, acknowledge};
 pub use self::sent::{SentChange, SentCommit};
@@ -31,10 +31,13 @@ use crate::error::StorageError;
 
 /// The shape of the tables and triggers. Every build keeps `syn_meta.format`,
 /// so an older one can tell that tracking is not its own.
-const FORMAT: i64 = 3;
+const FORMAT: i64 = 4;
 /// Format 2 is kept until a later kind is turned on: the choice of the first
 /// kinds stays in `syn_meta`.
 const FORMAT_2: i64 = 2;
+/// A choice record of its own for a later kind. Format 4 has the same tables:
+/// it says that a kind is on which the builds of format 3 do not know.
+const FORMAT_3: i64 = 3;
 
 /// How long [`ChangeTracking::erase_free_space`] waits for another connection.
 const ERASE_WAIT: Duration = Duration::from_millis(100);
@@ -439,7 +442,7 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    if (format == FORMAT || format == FORMAT_2) && outdated_triggers(&read)?.is_empty() {
+    if format >= FORMAT_2 && outdated_triggers(&read)?.is_empty() {
         return Ok(());
     }
     drop(read);
@@ -455,7 +458,7 @@ pub(crate) fn restore_triggers(conn: &Connection) -> Result<(), StorageError> {
 pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError> {
     match stored_format(conn)? {
         Some(1) => conn.execute_batch(UPGRADE_FROM_1)?,
-        Some(FORMAT | FORMAT_2) => {}
+        Some(FORMAT_2..=FORMAT) => {}
         _ => return Ok(()),
     }
 
@@ -467,12 +470,17 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
     Ok(())
 }
 
-/// Creates the table for choice records of later kinds and moves the shared
-/// one from `syn_meta`. Must be called inside the transaction that needs it.
-pub(crate) fn upgrade_to_3(conn: &Connection) -> Result<(), StorageError> {
-    if stored_format(conn)? == Some(FORMAT_2) {
+/// Raises the format to `format` at least. From format 3 there is a table for
+/// the choice records of later kinds, and the shared one moves to it from
+/// `syn_meta`. Must be called inside the transaction that needs it.
+fn upgrade_to(conn: &Connection, format: i64) -> Result<(), StorageError> {
+    if format > FORMAT_2 && stored_format(conn)? == Some(FORMAT_2) {
         conn.execute_batch(UPGRADE_FROM_2)?;
     }
+    conn.execute(
+        "UPDATE syn_meta SET format = ?1 WHERE format < ?1",
+        [format],
+    )?;
 
     Ok(())
 }
@@ -518,7 +526,7 @@ fn is_on(conn: &Connection) -> Result<bool, StorageError> {
 pub(crate) fn tracks(conn: &Connection, collection: SyncCollection) -> Result<bool, StorageError> {
     match stored_format(conn)? {
         None => Ok(false),
-        Some(format) if format == FORMAT || format == FORMAT_2 => Ok(enabled_collections(conn)?
+        Some(FORMAT_2..=FORMAT) => Ok(enabled_collections(conn)?
             .iter()
             .any(|enabled| enabled.collection == collection)),
         Some(_) => Ok(true),

@@ -480,7 +480,7 @@ fn a_prefix_that_sync_changed_makes_no_copy_after_the_kind_was_off() {
         .values()
         .filter_map(|content| match content {
             RecordContent::Snippet(snippet) => Some(snippet.name.clone()),
-            RecordContent::SavedSqlQuery(_) => None,
+            RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => None,
         })
         .collect();
     names.sort();
@@ -494,7 +494,7 @@ fn prefixes_of(peer: &Peer) -> Vec<String> {
         .values()
         .filter_map(|content| match content {
             RecordContent::Snippet(snippet) => Some(snippet.prefix.clone()),
-            RecordContent::SavedSqlQuery(_) => None,
+            RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => None,
         })
         .collect();
     prefixes.sort();

@@ -15,7 +15,7 @@ use dbflux_sync_protocol::SpaceId;
 
 use super::{Engine, Held, Round, RoundError, delete::left_to_delete};
 use crate::body::NotUnderstood;
-use crate::choice::{being_deleted, known_kinds, saved_choices};
+use crate::choice::{OFFERED, being_deleted, known_kinds, saved_choices};
 use crate::plan::{FirstSyncCounts, Notice};
 
 mod accept;
@@ -286,7 +286,11 @@ impl Engine {
         &self,
         tracking: &ChangeTracking,
     ) -> Result<Vec<(SyncCollection, KindDirections)>, RoundError> {
-        Ok(tracking.directions()?)
+        Ok(tracking
+            .directions()?
+            .into_iter()
+            .filter(|(kind, _)| OFFERED.contains(kind))
+            .collect())
     }
 
     /// Saves the two choices of one kind for this desktop, in one write with
@@ -325,7 +329,7 @@ pub fn kind_states(
     let saved = saved_choices(tracking, &known_kinds(&[]))?;
     let deleting = being_deleted(&enabled, &saved);
 
-    SyncCollection::ALL
+    OFFERED
         .into_iter()
         .map(|collection| {
             let here = enabled.iter().find(|kind| kind.collection == collection);

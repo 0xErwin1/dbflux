@@ -131,6 +131,7 @@ impl FlowDialog {
             DialogKind::FirstSync(_) => "sync.dialog.failed_first",
             DialogKind::KindOff(SyncCollection::SavedSqlQuery) => "sync.dialog.failed_stop_queries",
             DialogKind::KindOff(SyncCollection::Snippet) => "sync.dialog.failed_stop_snippets",
+            DialogKind::KindOff(SyncCollection::SshTunnel) => "sync.dialog.failed_stop_tunnels",
         })
     }
 
@@ -173,6 +174,7 @@ impl FlowDialog {
                     "sync.dialog.stop_title_queries"
                 }
                 DialogKind::KindOff(SyncCollection::Snippet) => "sync.dialog.stop_title_snippets",
+                DialogKind::KindOff(SyncCollection::SshTunnel) => "sync.dialog.stop_title_tunnels",
             },
         };
         let icon = match &self.screen {

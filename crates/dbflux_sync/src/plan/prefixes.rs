@@ -23,7 +23,7 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
         .iter()
         .filter_map(|item| match &item.record.content {
             RecordContent::Snippet(snippet) => Some((item.record.id.as_str(), snippet)),
-            RecordContent::SavedSqlQuery(_) => None,
+            RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => None,
         })
         .collect();
     let built_ins: HashSet<Slot> = snapshot
@@ -44,7 +44,7 @@ pub(super) fn resolve<F: FnMut() -> String>(planner: &mut Planner<'_, F>) {
             .chain(planner.adds.iter().map(|add| &add.content))
             .filter_map(|content| match content {
                 RecordContent::Snippet(snippet) => Some(slot(snippet)),
-                RecordContent::SavedSqlQuery(_) => None,
+                RecordContent::SavedSqlQuery(_) | RecordContent::SshTunnel(_) => None,
             }),
     );
 

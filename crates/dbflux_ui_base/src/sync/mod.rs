@@ -676,6 +676,8 @@ impl SyncHandle {
                         );
                     });
                 }
+                // Not offered yet, so no round changes one here.
+                SyncCollection::SshTunnel => {}
             }
         }
     }

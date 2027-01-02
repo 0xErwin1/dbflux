@@ -29,7 +29,7 @@ mod round;
 mod stores;
 
 pub use body::{Body, DeviceInfo, FORMAT, NotUnderstood, PREFERENCES, PREFERENCES_ID};
-pub use choice::{KindPreference, KindStep, Preferences, kind_steps};
+pub use choice::{KindPreference, KindStep, OFFERED, Preferences, kind_steps};
 pub use dbflux_storage::KindDirections;
 pub use plan::{AccountChoice, FirstSyncCounts, Incoming, Local, Notice, Plan, plan};
 pub use push::{PushOrder, push_order};

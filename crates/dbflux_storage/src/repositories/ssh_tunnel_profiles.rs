@@ -7,7 +7,9 @@
 //! was dropped in migration v10. Column names were fixed in migration v13.
 
 use log::info;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params, types::Value};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -85,23 +87,7 @@ impl SshTunnelProfileRepository {
             })?;
 
         let profiles = stmt
-            .query_map([], |row| {
-                Ok(SshTunnelProfileDto {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    host: row.get(2)?,
-                    port: row.get::<_, i32>(3)?,
-                    user: row.get(4)?,
-                    auth_method: row.get(5)?,
-                    key_path: row.get(6)?,
-                    passphrase_secret_ref: row.get(7)?,
-                    password_secret_ref: row.get(8)?,
-                    save_secret: row.get::<_, i32>(9)? != 0,
-                    ssh_config_host: row.get(10)?,
-                    created_at: row.get(11)?,
-                    updated_at: row.get(12)?,
-                })
-            })
+            .query_map([], SshTunnelProfileDto::read)
             .map_err(|source| StorageError::Sqlite {
                 path: "dbflux.db".into(),
                 source,
@@ -143,23 +129,7 @@ impl SshTunnelProfileRepository {
                 source,
             })?;
 
-        let result = stmt.query_row([id], |row| {
-            Ok(SshTunnelProfileDto {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                host: row.get(2)?,
-                port: row.get::<_, i32>(3)?,
-                user: row.get(4)?,
-                auth_method: row.get(5)?,
-                key_path: row.get(6)?,
-                passphrase_secret_ref: row.get(7)?,
-                password_secret_ref: row.get(8)?,
-                save_secret: row.get::<_, i32>(9)? != 0,
-                ssh_config_host: row.get(10)?,
-                created_at: row.get(11)?,
-                updated_at: row.get(12)?,
-            })
-        });
+        let result = stmt.query_row([id], SshTunnelProfileDto::read);
 
         match result {
             Ok(profile) => Ok(Some(profile)),
@@ -263,6 +233,7 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
+        let profile = &self.keeping_the_target(profile)?;
         let rows_affected = self
             .conn()
             .execute(
@@ -321,6 +292,39 @@ impl SshTunnelProfileRepository {
         Ok(())
     }
 
+    /// The profile as its row is written. The forms save an alias with no host
+    /// and no user, as it replaces them on this desktop. It does not on the
+    /// others of a synced account, so the row keeps the target it has. Nothing
+    /// dials it while the alias is set (`dbflux_ssh::resolve_for_dial`).
+    fn keeping_the_target(
+        &self,
+        profile: &SshTunnelProfileDto,
+    ) -> Result<SshTunnelProfileDto, StorageError> {
+        let mut kept = profile.clone();
+        let brings_a_target = !profile.host.is_empty() || !profile.user.is_empty();
+        if profile.ssh_config_host.is_none() || brings_a_target {
+            return Ok(kept);
+        }
+
+        let target = self
+            .conn()
+            .query_row(
+                "SELECT host, port, user FROM cfg_ssh_tunnel_profiles WHERE id = ?1",
+                [&profile.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|source| StorageError::Sqlite {
+                path: "dbflux.db".into(),
+                source,
+            })?;
+        if let Some(target) = target {
+            (kept.host, kept.port, kept.user) = target;
+        }
+
+        Ok(kept)
+    }
+
     /// Upserts an SSH tunnel profile (insert or update) with auth credentials.
     pub fn upsert(
         &self,
@@ -335,6 +339,7 @@ impl SshTunnelProfileRepository {
             .map_err(sqlite_error)?;
 
         let existed = changed_rows::exists(self.conn(), &ROWS, &profile.id)?;
+        let profile = &self.keeping_the_target(profile)?;
         changed_rows::store(self.conn(), &ROWS, &profile.id, &[profile.row()])?;
 
         if let Some(auth) = auth {
@@ -497,6 +502,24 @@ impl SshTunnelProfileDto {
 }
 
 impl SshTunnelProfileDto {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            host: row.get(2)?,
+            port: row.get(3)?,
+            user: row.get(4)?,
+            auth_method: row.get(5)?,
+            key_path: row.get(6)?,
+            passphrase_secret_ref: row.get(7)?,
+            password_secret_ref: row.get(8)?,
+            save_secret: row.get::<_, i32>(9)? != 0,
+            ssh_config_host: row.get(10)?,
+            created_at: row.get(11)?,
+            updated_at: row.get(12)?,
+        })
+    }
+
     fn row(&self) -> Row {
         vec![
             ("id", Value::from(self.id.clone())),

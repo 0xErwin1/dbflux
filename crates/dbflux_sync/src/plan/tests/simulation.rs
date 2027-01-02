@@ -59,6 +59,7 @@ fn token(content: &RecordContent) -> String {
     match content {
         RecordContent::SavedSqlQuery(query) => query.sql.clone(),
         RecordContent::Snippet(snippet) => snippet.body.clone(),
+        RecordContent::SshTunnel(tunnel) => tunnel.host.clone(),
     }
 }
 
@@ -66,6 +67,7 @@ fn name(content: &RecordContent) -> String {
     match content {
         RecordContent::SavedSqlQuery(query) => query.name.clone(),
         RecordContent::Snippet(snippet) => snippet.name.clone(),
+        RecordContent::SshTunnel(tunnel) => tunnel.name.clone(),
     }
 }
 
@@ -336,7 +338,7 @@ impl Book {
         dice: &mut Dice,
         equal: Option<(&str, &str, &str)>,
     ) {
-        let kind = SyncCollection::ALL[dice.below(2)];
+        let kind = SyncCollection::FIRST[dice.below(2)];
         self.next += 1;
         let key = (kind, format!("{:02}-{}", dice.below(90), self.next));
         let (name, prefix, token) = match equal {
@@ -528,7 +530,7 @@ impl World {
     /// The devices and the feed hold the same, and nothing written is lost.
     fn check(&self) {
         let held: Vec<_> = self.peers.iter().map(|p| contents(&p.device)).collect();
-        for kind in SyncCollection::ALL {
+        for kind in SyncCollection::FIRST {
             if !self.peers.iter().all(|peer| peer.syncs(kind)) {
                 continue;
             }
@@ -577,7 +579,7 @@ impl World {
                     0..=4 => self.act(at, dice),
                     5 if dice.chance(30) => self.rotate(),
                     6 if kinds && dice.chance(50) => {
-                        let kind = SyncCollection::ALL[dice.below(2)];
+                        let kind = SyncCollection::FIRST[dice.below(2)];
                         let (on, delete) = (dice.chance(50), dice.chance(50));
                         self.turn(kind, on, delete && !on);
                     }

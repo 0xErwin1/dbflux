@@ -72,7 +72,7 @@ pub(super) fn known_here(snapshot: &Snapshot) -> HashSet<(SyncCollection, String
 }
 
 /// What two items with other ids are one by.
-type Sameness = (SyncCollection, [String; 4]);
+type Sameness = (SyncCollection, Vec<String>);
 
 /// An item to store as the feed has it.
 pub(super) struct Put {
@@ -294,6 +294,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         let mut after: HashMap<&str, &RecordContent> = self
             .here
             .iter()
+            .filter(|((collection, _), _)| *collection == SyncCollection::Snippet)
             .map(|((_, id), item)| (*id, &item.record.content))
             .collect();
         for ((collection, id), version) in incoming {
