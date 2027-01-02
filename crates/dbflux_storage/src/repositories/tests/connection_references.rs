@@ -14,6 +14,7 @@ use crate::repositories::connection_profiles::ConnectionProfileDto;
 use crate::repositories::environments::{EnvironmentDeleteOutcome, EnvironmentDto, KeptReason};
 use crate::repositories::proxy_profiles::ProxyProfileDto;
 use crate::repositories::ssh_tunnel_profiles::SshTunnelProfileDto;
+use crate::test_support::execute_batch;
 
 /// A profile that names a tunnel, a proxy, an auth profile and a custom
 /// environment, none of which are stored here.
@@ -271,4 +272,87 @@ fn a_delete_asked_for_here_clears_the_references_with_it() {
         .expect("clear the proxy");
     assert_eq!(read(&uses_it.id).proxy_profile_id, None);
     assert_eq!(named_ids(&read(&other.id)), named_ids(&other));
+}
+
+/// A delete that fails leaves everything as it was: the piece is still here
+/// and the connection still names it.
+#[test]
+fn a_delete_that_fails_keeps_the_references() {
+    let runtime = StorageRuntime::in_memory().expect("runtime");
+    let tunnel = SshTunnelProfileDto::new(
+        Uuid::new_v4(),
+        "tunnel".into(),
+        "ssh.example".into(),
+        22,
+        "user".into(),
+    );
+    runtime
+        .ssh_tunnels()
+        .insert(&tunnel, None)
+        .expect("insert the tunnel");
+    let proxy = ProxyProfileDto {
+        id: Uuid::new_v4().to_string(),
+        name: "proxy".into(),
+        kind: "Socks5".into(),
+        host: "proxy.example".into(),
+        port: 1080,
+        auth_kind: "none".into(),
+        no_proxy: None,
+        enabled: true,
+        save_secret: false,
+        ca_certificate_path: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    runtime
+        .proxy_profiles()
+        .insert(&proxy, None)
+        .expect("insert the proxy");
+
+    let mut profile = ConnectionProfileDto::new(Uuid::new_v4(), "uses both".into());
+    profile.ssh_tunnel_profile_id = Some(tunnel.id.clone());
+    profile.proxy_profile_id = Some(proxy.id.clone());
+    runtime
+        .connection_profiles()
+        .insert(&profile)
+        .expect("insert the profile");
+
+    execute_batch(
+        &runtime,
+        "CREATE TRIGGER refuse_tunnel_delete BEFORE DELETE ON cfg_ssh_tunnel_profiles
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;
+         CREATE TRIGGER refuse_proxy_delete BEFORE DELETE ON cfg_proxy_profiles
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .expect("create the triggers");
+
+    runtime
+        .ssh_tunnels()
+        .delete_and_clear_references(&tunnel.id)
+        .expect_err("the tunnel is not deleted");
+    runtime
+        .proxy_profiles()
+        .delete_and_clear_references(&proxy.id)
+        .expect_err("the proxy is not deleted");
+
+    let stored = runtime
+        .connection_profiles()
+        .get(&profile.id)
+        .expect("read the profile")
+        .expect("the profile is kept");
+    assert_eq!(named_ids(&stored), named_ids(&profile));
+    assert!(
+        runtime
+            .ssh_tunnels()
+            .get(&tunnel.id)
+            .expect("read the tunnel")
+            .is_some()
+    );
+    assert!(
+        runtime
+            .proxy_profiles()
+            .get(&proxy.id)
+            .expect("read the proxy")
+            .is_some()
+    );
 }
