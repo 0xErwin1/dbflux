@@ -227,6 +227,30 @@ fn a_non_strict_plaintext_session_runs_over_the_stream() {
     );
 }
 
+/// The audit log and the status bar read the open connection, not the driver.
+#[test]
+fn an_open_connection_carries_the_identity_of_the_driver_that_made_it() {
+    let drivers: [(&dyn DbDriver, &str); 2] = [
+        (&PostgresDriver::new(), "postgres"),
+        (&crate::driver::SupabaseDriver::new(), "supabase"),
+    ];
+
+    for (driver, id) in drivers {
+        let server = FakePostgres::start(false);
+        let dialer = LoopbackDialer::new(server.port, TransportKind::Proxy);
+        let connection = driver
+            .connect_with_transport(
+                &form_profile(REAL_HOST, "disable", None, false),
+                None,
+                None,
+                dialer,
+            )
+            .expect("connects");
+
+        assert_eq!(connection.metadata().id, id);
+    }
+}
+
 #[test]
 fn a_uri_profile_dials_the_one_host_it_names() {
     let server = FakePostgres::start(true);
@@ -247,6 +271,25 @@ fn a_uri_profile_dials_the_one_host_it_names() {
             tls: true
         }
     );
+}
+
+/// The stack decodes parameter names, so an encoded `sslmode` decides the mode
+/// of a provided stream as it does on a direct connection.
+#[test]
+fn an_encoded_sslmode_name_is_read_like_the_plain_one() {
+    for (query, expected) in [
+        ("sslmode=verify-full", "verify-full"),
+        ("%73slmode=verify-full", "verify-full"),
+        ("%73%73lmode=verify-ca", "verify-ca"),
+        ("application_name=sslmode", "prefer"),
+    ] {
+        let uri = format!("postgresql://user@db.example.internal/postgres?{query}");
+        assert_eq!(
+            super::ssl_mode_name(super::parse_uri_ssl_mode(&uri)),
+            expected,
+            "{query}"
+        );
+    }
 }
 
 #[test]

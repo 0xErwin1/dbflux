@@ -1,11 +1,9 @@
 use super::rds_iam_profile::{RdsIamEndpoint, rds_iam_endpoint};
 use super::{
-    NoticeBuffer, PgSslMode, PgTlsFiles, PostgresConnection, build_tls_connector, connect_limit,
-    format_pg_error, server_notice,
+    METADATA, NoticeBuffer, PgSslMode, PgTlsFiles, PostgresConnection, build_tls_connector,
+    connect_limit, format_pg_error, server_notice,
 };
-use dbflux_core::{
-    AccessKind, Connection, ConnectionProfile, DbError, OffRuntimeDrop, secrecy::ExposeSecret,
-};
+use dbflux_core::{AccessKind, ConnectionProfile, DbError, OffRuntimeDrop, secrecy::ExposeSecret};
 use postgres::config::SslMode;
 use postgres_native_tls::MakeTlsConnector;
 use std::{
@@ -30,7 +28,7 @@ fn socket_config(endpoint: &RdsIamEndpoint, local_port: Option<u16>) -> postgres
     config
 }
 
-pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>, DbError> {
+pub(super) fn connect(profile: &ConnectionProfile) -> Result<PostgresConnection, DbError> {
     let endpoint = rds_iam_endpoint(profile)?;
     let local_port = profile.runtime.tunnel_port;
     if matches!(profile.access_kind, Some(AccessKind::Managed { .. })) && local_port.is_none() {
@@ -62,7 +60,8 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
         .map_err(|e| format_pg_error(&e, &endpoint.host, endpoint.port))?;
     let cancel_token = client.cancel_token();
     let (client, selected_schema) = connect_limit::capture_selected_schema(client, step_limit)?;
-    Ok(Box::new(PostgresConnection {
+    Ok(PostgresConnection {
+        metadata: &METADATA,
         client: Arc::new(Mutex::new(OffRuntimeDrop::new(client))),
         notices,
         ssh_tunnel: None,
@@ -72,7 +71,7 @@ pub(super) fn connect(profile: &ConnectionProfile) -> Result<Box<dyn Connection>
         active_query: Arc::new(RwLock::new(None)),
         cancel_state: Arc::default(),
         selected_schema,
-    }))
+    })
 }
 
 #[cfg(test)]

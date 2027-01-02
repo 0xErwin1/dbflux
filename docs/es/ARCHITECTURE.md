@@ -487,7 +487,7 @@ crates/
   dbflux_driver_host/       # Host process that serves drivers over RPC
     src/main.rs             # Driver RPC server entry point
     src/session.rs          # Session manager and method dispatch
-  dbflux_driver_postgres/   # PostgreSQL driver implementation
+  dbflux_driver_postgres/   # PostgreSQL driver implementation (+ the Supabase identity)
   dbflux_driver_sqlite/     # SQLite driver implementation
   dbflux_driver_mysql/      # MySQL/MariaDB driver implementation
   dbflux_driver_mssql/      # Microsoft SQL Server driver implementation
@@ -2086,7 +2086,7 @@ IA con una capa completa de gobernanza:
 - Settings de workspace: `Cargo.toml` define los miembros del workspace y las
   dependencias compartidas.
 - Features de la app: `crates/dbflux/Cargo.toml` activa `sqlite`, `postgres`,
-  `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`,
+  `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `supabase`,
   `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, y `mcp` (habilitadas por defecto
   en esta branch).
 - Datos de runtime: toda la configuración de runtime se almacena en

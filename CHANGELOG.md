@@ -20,6 +20,7 @@ All notable changes to DBFlux will be documented in this file.
 - The headless server can unlock its secret store at start from a passphrase file you provide: declare `auto_unlock = "credential-file"`, and `store init --from-credential` creates the store from the same file. See `docs/HEADLESS_SERVER.md`
 - **NixOS module for the headless server** — `services.dbflux-server`, exported by the flake as `nixosModules.default`, creates the users, sockets, `daemon.toml` and SSH forced commands, and can unlock the store from a passphrase file. See `docs/HEADLESS_SERVER.md`
 * **Contact by email** — Security reports can go to `security@dbflux.dev` without a GitHub account, privacy questions to `privacy@dbflux.dev`, and anything else to `hello@dbflux.dev`, linked from the website footer
+* **Supabase connections** — Supabase is now its own connection type, over the direct connection or the Supavisor session pooler. It verifies the server by default (`verify-full`), which needs the root certificate from the project's Database Settings. The transaction pooler (port 6543) is not supported and is refused with the alternatives. See `docs/DRIVERS.md`
 
 ### Changed
 
@@ -39,6 +40,7 @@ All notable changes to DBFlux will be documented in this file.
 * **Deleting an S3 folder reports what S3 refused** — A deletion S3 refused in part or in full ended as a success. It now fails with how many objects were deleted, how many were refused and the first reason, on the desktop and on a linked machine.
 * **Reads on a linked machine** — Reads run as on a local connection, also on drivers without read-only enforcement, and InfluxDB, DynamoDB and CloudWatch log queries are no longer rated as writes
 * **InfluxDB bucket list** — A server that cannot be reached is now reported instead of showing an empty schema
+* **Other databases of a PostgreSQL URI connection** — Opening another database of a connection made from a URI now connects to that database. It connected to the one in the URI again, so queries ran there
 - The headless server and `dbflux mcp` now serve SQL Server, InfluxDB, CloudWatch, S3 and AWS Secrets Manager connections. They were built with these drivers and did not register them
 - An S3 connection with an access key but no secret key is refused with that reason. It used the computer's default AWS credentials, which can belong to another account
 - A linked machine no longer loses an approval pushed while its list was being read, and checks open connections and lists them again after a reconnect too quick to be seen. Two machines that connect at once are both listed, a listing that fails no longer closes the machine's open connections, and the approvals view follows a machine again after Disconnect and Connect

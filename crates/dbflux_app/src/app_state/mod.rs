@@ -4882,6 +4882,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "supabase")]
+    fn build_builtin_drivers_registers_supabase_next_to_postgres() {
+        let drivers = AppState::build_builtin_drivers();
+
+        let supabase = drivers
+            .get("supabase")
+            .expect("the supabase driver is registered under its own id");
+        assert_eq!(supabase.metadata().id, "supabase");
+        assert_eq!(supabase.display_name(), "Supabase");
+        assert_eq!(supabase.driver_key(), "builtin:supabase");
+
+        let postgres = drivers.get("postgres").expect("the postgres driver");
+        assert_eq!(postgres.metadata().id, "postgres");
+        assert_eq!(postgres.driver_key(), "builtin:postgres");
+        assert_ne!(
+            std::sync::Arc::as_ptr(supabase),
+            std::sync::Arc::as_ptr(postgres),
+            "each identity is its own registration"
+        );
+    }
+
+    #[test]
     fn launch_rpc_services_registers_driver_services_into_runtime_map() {
         let mut drivers = HashMap::new();
         let mut diagnostics = HashMap::new();

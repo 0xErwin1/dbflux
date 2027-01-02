@@ -460,7 +460,7 @@ crates/
   dbflux_driver_host/       # Host process that serves drivers over RPC
     src/main.rs             # Driver RPC server entry point
     src/session.rs          # Session manager and method dispatch
-  dbflux_driver_postgres/   # PostgreSQL driver implementation
+  dbflux_driver_postgres/   # PostgreSQL driver implementation (+ the Supabase identity)
   dbflux_driver_sqlite/     # SQLite driver implementation
   dbflux_driver_mysql/      # MySQL/MariaDB driver implementation
   dbflux_driver_mssql/      # Microsoft SQL Server driver implementation
@@ -1104,7 +1104,7 @@ DBFlux supports the Model Context Protocol (MCP) for AI client integration with 
 ## Configuration
 
 - Workspace settings: `Cargo.toml` defines workspace members and shared dependencies.
-- App features: `crates/dbflux/Cargo.toml` gates `sqlite`, `postgres`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, and `mcp` (enabled by default in this branch).
+- App features: `crates/dbflux/Cargo.toml` gates `sqlite`, `postgres`, `supabase`, `mysql`, `mongodb`, `redis`, `dynamodb`, `cloudwatch`, `influxdb`, `mssql`, `redshift`, `clickhouse`, `trino`, `presto`, `s3`, `aws_secrets`, `lua`, `aws`, and `mcp` (enabled by default in this branch).
 - Runtime data: All runtime configuration is stored in `~/.local/share/dbflux/dbflux.db` (single SQLite file).
   - `cfg_connection_profiles` + child tables (auth, proxy, SSH bindings)
   - `cfg_auth_profiles` (provider-agnostic auth profile storage)

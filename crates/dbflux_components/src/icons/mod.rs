@@ -170,6 +170,7 @@ pub enum AppIcon {
     BrandBash,
     BrandJavaScript,
     BrandInfluxDb,
+    BrandSupabase,
 
     // App branding
     DbFlux,
@@ -314,6 +315,7 @@ impl AppIcon {
             Self::BrandBash => "icons/brand/gnubash.svg",
             Self::BrandJavaScript => "icons/brand/javascript.svg",
             Self::BrandInfluxDb => "icons/brand/influxdb.svg",
+            Self::BrandSupabase => "icons/brand/supabase.svg",
             Self::DbFlux => "icons/dbflux.svg",
             Self::BrainCircuit => "icons/ui/brain-circuit.svg",
             Self::Bot => "icons/ui/bot.svg",
@@ -381,6 +383,7 @@ impl AppIcon {
             Icon::Turso => Self::BrandTurso,
             Icon::Duckdb => Self::BrandDuckdb,
             Icon::Influxdb => Self::BrandInfluxDb,
+            Icon::Supabase => Self::BrandSupabase,
             Icon::Logs => Self::Logs,
             Icon::Database => crate::category::category_presentation(category).fallback_icon,
         }
@@ -412,6 +415,7 @@ impl DriverIconTone {
             | Icon::Clickhouse
             | Icon::Trino
             | Icon::Presto
+            | Icon::Supabase
             | Icon::Turso
             | Icon::Duckdb => Self::Info,
             Icon::Mongodb | Icon::Dynamodb => Self::Success,
@@ -527,6 +531,14 @@ mod tests {
         assert_eq!(
             AppIcon::for_driver(Icon::Turso, DatabaseCategory::Relational),
             AppIcon::BrandTurso
+        );
+        assert_eq!(
+            AppIcon::for_driver(Icon::Supabase, DatabaseCategory::Relational).path(),
+            "icons/brand/supabase.svg"
+        );
+        assert_eq!(
+            DriverIconTone::for_driver(Icon::Supabase, DatabaseCategory::Relational),
+            DriverIconTone::Info
         );
     }
 

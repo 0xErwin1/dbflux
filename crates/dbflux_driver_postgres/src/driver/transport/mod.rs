@@ -16,19 +16,17 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
-use dbflux_core::{
-    Connection, ConnectionProfile, DbError, ProvidedStream, StreamDialer, TransportKind,
-};
+use dbflux_core::{ConnectionProfile, DbError, ProvidedStream, StreamDialer, TransportKind};
 use postgres::tls::MakeTlsConnect;
 use postgres::{Client, NoTls};
 use postgres_native_tls::MakeTlsConnector;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
-    NoticeBuffer, OffRuntimeDrop, PgSslMode, PostgresConnectParams, PostgresConnection,
+    METADATA, NoticeBuffer, OffRuntimeDrop, PgSslMode, PostgresConnectParams, PostgresConnection,
     client_config, connect_limit, extract_postgres_config, final_keyword_conn_string,
     format_pg_error, format_pg_uri_error, inject_password_into_pg_uri, is_tls_negotiation_failure,
-    parse_pg_sslmode, with_client_identity, with_protocol_sslmode,
+    parse_pg_sslmode, percent_decode_parameter_name, with_client_identity, with_protocol_sslmode,
 };
 use crate::tls::egress::{
     EgressTlsPolicy, enforce_postgres_uri_form, enforce_stack_ssl_mode, enforce_verified_tls,
@@ -211,7 +209,7 @@ pub(super) fn connect(
     profile: &ConnectionProfile,
     password: Option<&SecretString>,
     dialer: Arc<dyn StreamDialer>,
-) -> Result<Box<dyn Connection>, DbError> {
+) -> Result<PostgresConnection, DbError> {
     let egress_policy = EgressTlsPolicy::from_profile(profile)?;
     if super::uses_rds_iam(profile) {
         return Err(DbError::NotSupported(
@@ -271,7 +269,8 @@ pub(super) fn connect(
         route.dialer.route().via
     );
 
-    Ok(Box::new(PostgresConnection {
+    Ok(PostgresConnection {
+        metadata: &METADATA,
         client: Arc::new(std::sync::Mutex::new(OffRuntimeDrop::new(client))),
         notices,
         ssh_tunnel: None,
@@ -281,7 +280,7 @@ pub(super) fn connect(
         active_query: Arc::new(std::sync::RwLock::new(None)),
         cancel_state: Arc::default(),
         selected_schema,
-    }))
+    })
 }
 
 type Established = (Client, Option<MakeTlsConnector>, StreamRoute);
@@ -346,7 +345,9 @@ fn parse_uri_ssl_mode(uri: &str) -> PgSslMode {
             query
                 .split('&')
                 .filter_map(|pair| pair.split_once('='))
-                .filter(|(name, _)| *name == "sslmode")
+                .filter(|(name, _)| {
+                    percent_decode_parameter_name(name).as_deref() == Some("sslmode")
+                })
                 .map(|(_, value)| parse_pg_sslmode(value))
                 .next_back()
         })

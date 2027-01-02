@@ -77,12 +77,14 @@ telemetry = ["dep:dbflux_telemetry", "dbflux_storage/telemetry", "dbflux_core/te
 # `initialize_telemetry_with_identity`. Never in `default`; production and
 # telemetry-off builds do not contain the gated method.
 test-support = []
-default = ["sqlite", "postgres", "mysql", "mongodb", "redis", "dynamodb", "cloudwatch", "mssql"]
+default = ["sqlite", "postgres", "supabase", "mysql", "mongodb", "redis", "dynamodb", "cloudwatch", "mssql"]
 # Per-driver features enable the driver crate, which is registered here. The MCP
 # server and the headless server take that list, so no driver feature is
 # forwarded to them.
 sqlite = ["dbflux_driver_sqlite", "dbflux_mcp_server?/sqlite"]
 postgres = ["dbflux_driver_postgres"]
+# The Supabase identity lives in the PostgreSQL crate and needs no driver of its own.
+supabase = ["postgres"]
 mysql = ["dbflux_driver_mysql"]
 mongodb = ["dbflux_driver_mongodb"]
 redis = ["dbflux_driver_redis"]

@@ -164,6 +164,7 @@ uuid.workspace = true
 # driver.
 default = [
     "postgres",
+    "supabase",
     "mysql",
     "mongodb",
     "redis",
@@ -183,6 +184,7 @@ default = [
     "telemetry",
 ]
 postgres = ["dbflux_app/postgres", "dep:dbflux_driver_postgres"]
+supabase = ["postgres", "dbflux_app/supabase"]
 mysql = ["dbflux_app/mysql", "dep:dbflux_driver_mysql"]
 mongodb = ["dbflux_app/mongodb"]
 redis = ["dbflux_app/redis", "dep:dbflux_driver_redis"]

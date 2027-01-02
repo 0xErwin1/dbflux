@@ -978,6 +978,7 @@ fn protected_fields(driver_id: &str) -> &'static [&'static str] {
         "duckdb" => &["path", "init_sql", "ducklake_catalog", "ducklake_data_path"],
         "sqlite" => &["path"],
         "postgres" => &["rds_iam", "uri"],
+        "supabase" => &["uri"],
         "mongodb" => &["uri", "host"],
         "dynamodb" | "cloudwatch" | "s3" | "aws_secrets" => &["profile", "endpoint"],
         _ => &[],

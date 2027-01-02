@@ -38,6 +38,8 @@ use dbflux_mcp_server::state::ServerState;
 const GATED_DRIVERS: &[&str] = &[
     #[cfg(feature = "postgres")]
     "postgres",
+    #[cfg(feature = "postgres")]
+    "supabase",
     #[cfg(feature = "mysql")]
     "mysql",
     #[cfg(feature = "mysql")]
@@ -74,6 +76,8 @@ fn strict_setting_of(driver_id: &str) -> Option<&'static str> {
     match driver_id {
         #[cfg(feature = "postgres")]
         "postgres" => Some(dbflux_driver_postgres::driver::STRICT_EGRESS_TLS_SETTING),
+        #[cfg(feature = "postgres")]
+        "supabase" => Some(dbflux_driver_postgres::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "mysql")]
         "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::STRICT_EGRESS_TLS_SETTING),
         #[cfg(feature = "dynamodb")]
@@ -112,6 +116,8 @@ pub(crate) fn host_key_pin_setting_of(driver_id: &str) -> Option<&'static str> {
     match driver_id {
         #[cfg(feature = "postgres")]
         "postgres" => Some(dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING),
+        #[cfg(feature = "postgres")]
+        "supabase" => Some(dbflux_driver_postgres::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "mysql")]
         "mysql" | "mariadb" => Some(dbflux_driver_mysql::driver::SSH_HOST_KEY_PIN_SETTING),
         #[cfg(feature = "redshift")]

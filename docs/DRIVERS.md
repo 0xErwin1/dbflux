@@ -33,6 +33,7 @@ The capability flags listed below are exactly the ones each driver's
 | Driver | Category | Query language | Key capabilities | Notes / limitations |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | Relational | SQL | Relational base + schemas, SSH tunnel, SSL, auth, foreign keys, check/unique constraints, custom types, `RETURNING`, transactional DDL, routines, multi-statement | Full SQL driver; routine viewer is read-only; transactional DDL except `CREATE INDEX CONCURRENTLY`. |
+| Supabase | Relational | SQL | Same capabilities as PostgreSQL; the form offers neither RDS IAM nor an SSH tunnel | Registered as a separate `supabase` metadata sharing the PostgreSQL implementation; `sslmode=verify-full` by default; direct and Supavisor session connections only, transaction mode (port 6543) is refused before any connection. |
 | Amazon Redshift | Relational | SQL | Multiple databases, schemas, views, SSH tunnel, SSL/client certificates, auth, query cancellation, prepared statements, pagination, sorting, filtering, CSV/JSON export | Read-only over the PostgreSQL wire protocol; single-statement; exposes Redshift storage hints; no writes/DDL, IAM/SSO, or indexes. |
 | MySQL | Relational | SQL | Relational base + SSH tunnel, SSL, auth, foreign keys, check/unique constraints, routines, multi-statement | DDL is non-transactional; multi-statement scripts split text-based and run sequentially; routine listing covers FUNCTION/PROCEDURE only. |
 | MariaDB | Relational | SQL | Same crate and capabilities as MySQL | Registered as a separate `mariadb` metadata sharing the MySQL implementation. |
@@ -59,6 +60,14 @@ Full SQL driver with schema discovery, stored routines (read-only viewer), SSL,
 SSH tunneling, query cancellation via cancel tokens, transactional DDL, and
 PostgreSQL-specific code generation. Multi-statement scripts run as a batch via
 the simple query protocol. See
+[`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md).
+
+### Supabase
+
+The PostgreSQL implementation under its own `supabase` registration, for a
+Supabase project: the direct connection and the Supavisor session pooler, with
+`sslmode=verify-full` by default. Supavisor transaction mode (port 6543) is
+refused before any connection attempt. See the Supabase notes in
 [`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md).
 
 ### Amazon Redshift

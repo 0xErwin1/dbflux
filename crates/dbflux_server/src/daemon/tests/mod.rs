@@ -9,6 +9,8 @@ mod drivers;
 // The egress rules name the PostgreSQL driver's own setting keys.
 #[cfg(feature = "postgres")]
 mod egress;
+#[cfg(feature = "postgres")]
+mod egress_supabase;
 
 // The AWS SDK drivers and the HTTP drivers carry the same gate; each is compiled in on its own feature.
 mod egress_aws;

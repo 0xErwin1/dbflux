@@ -17,6 +17,7 @@
 | 驱动程序 | 类别 | 查询语言 | 主要能力 | 说明 / 限制 |
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 关系型 | SQL | 关系型基础能力 + Schema、SSH 隧道、SSL、认证、外键、CHECK/唯一约束、自定义类型、`RETURNING`、事务性 DDL、例程、多语句 | 完整的 SQL 驱动程序；例程查看器为只读；除 `CREATE INDEX CONCURRENTLY` 外均为事务性 DDL。 |
+| Supabase | 关系型 | SQL | 与 PostgreSQL 相同的能力；表单不提供 RDS IAM 和 SSH 隧道 | 作为独立的 `supabase` 元数据注册，共享 PostgreSQL 实现；默认 `sslmode=verify-full`；仅支持直连和 Supavisor 会话连接，事务模式（端口 6543）会在任何连接之前被拒绝。 |
 | Amazon Redshift | 关系型 | SQL | 多数据库、Schema、视图、SSH 隧道、SSL/客户端证书、认证、查询取消、预编译语句、分页、排序、筛选、CSV/JSON 导出 | 基于 PostgreSQL 通信协议的只读驱动；仅支持单语句；会展示 Redshift 存储提示；不支持写入/DDL、IAM/SSO 或索引。 |
 | MySQL | 关系型 | SQL | 关系型基础能力 + SSH 隧道、SSL、认证、外键、CHECK/唯一约束、例程、多语句 | DDL 非事务性；多语句脚本按文本切分并顺序执行；例程列表仅涵盖 FUNCTION/PROCEDURE。 |
 | MariaDB | 关系型 | SQL | 与 MySQL 使用同一个 crate，能力也相同 | 以独立的 `mariadb` 元数据注册，复用 MySQL 的实现。 |
@@ -40,6 +41,13 @@
 ### PostgreSQL
 
 完整的 SQL 驱动程序，具备 Schema 发现、存储例程（只读查看器）、SSL、SSH 隧道、通过取消令牌实现的查询取消、事务性 DDL，以及 PostgreSQL 专属的代码生成。多语句脚本通过简单查询协议作为一个批次执行。参见 [`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md)。
+
+### Supabase
+
+在 PostgreSQL 实现之上以独立的 `supabase` 注册提供，用于 Supabase 项目：支持直连和
+Supavisor 会话池，默认使用 `sslmode=verify-full`。Supavisor 事务模式（端口 6543）
+会在任何连接尝试之前被拒绝。请参阅
+[`crates/dbflux_driver_postgres/README.md`](../crates/dbflux_driver_postgres/README.md) 中的 Supabase 说明。
 
 ### Amazon Redshift
 
