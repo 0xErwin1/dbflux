@@ -23,13 +23,15 @@ impl Dice {
 }
 
 /// What a content is, apart from what a copy or a prefix rename change.
-fn essence(content: &RecordContent) -> (String, String) {
-    let (name, rest) = match content {
-        RecordContent::SavedSqlQuery(query) => (&query.name, &query.sql),
-        RecordContent::Snippet(snippet) => (&snippet.name, &snippet.body),
-        RecordContent::SshTunnel(tunnel) => (&tunnel.name, &tunnel.host),
+fn essence(content: &RecordContent) -> (SyncCollection, String, String) {
+    let (collection, name, rest) = match content {
+        RecordContent::SavedSqlQuery(query) => {
+            (SyncCollection::SavedSqlQuery, &query.name, &query.sql)
+        }
+        RecordContent::Snippet(snippet) => (SyncCollection::Snippet, &snippet.name, &snippet.body),
+        RecordContent::SshTunnel(tunnel) => (SyncCollection::SshTunnel, &tunnel.name, &tunnel.host),
     };
-    (name.replace(" (laptop)", ""), rest.clone())
+    (collection, name.replace(" (laptop)", ""), rest.clone())
 }
 
 fn digest_of(content: &RecordContent) -> [u8; 32] {

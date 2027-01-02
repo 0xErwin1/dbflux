@@ -294,6 +294,7 @@ impl<'a, F: FnMut() -> String> Planner<'a, F> {
         let mut after: HashMap<&str, &RecordContent> = self
             .here
             .iter()
+            .filter(|((collection, _), _)| *collection == SyncCollection::Snippet)
             .map(|((_, id), item)| (*id, &item.record.content))
             .collect();
         for ((collection, id), version) in incoming {

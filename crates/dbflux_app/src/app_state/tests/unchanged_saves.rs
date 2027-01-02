@@ -154,23 +154,26 @@ fn proxies() -> Vec<ProxyProfile> {
 }
 
 fn tunnels() -> Vec<SshTunnelProfile> {
-    ["first", "second"]
-        .into_iter()
-        .map(|name| SshTunnelProfile {
-            id: Uuid::new_v4(),
-            name: name.to_string(),
-            config: SshTunnelConfig {
-                host: "bastion.example".to_string(),
-                port: 2222,
-                user: "deploy".to_string(),
-                auth_method: SshAuthMethod::PrivateKey {
-                    key_path: Some("/opt/keys/deploy".into()),
-                },
-                ssh_config_host: Some("bastion".to_string()),
+    [
+        ("first", Some("bastion"), ("", 22, "")),
+        ("second", None, ("bastion.example", 2222, "deploy")),
+    ]
+    .into_iter()
+    .map(|(name, alias, (host, port, user))| SshTunnelProfile {
+        id: Uuid::new_v4(),
+        name: name.to_string(),
+        config: SshTunnelConfig {
+            host: host.to_string(),
+            port,
+            user: user.to_string(),
+            auth_method: SshAuthMethod::PrivateKey {
+                key_path: Some("/opt/keys/deploy".into()),
             },
-            save_secret: true,
-        })
-        .collect()
+            ssh_config_host: alias.map(str::to_string),
+        },
+        save_secret: true,
+    })
+    .collect()
 }
 
 /// A profile with everything set that is not a reference to another row.
