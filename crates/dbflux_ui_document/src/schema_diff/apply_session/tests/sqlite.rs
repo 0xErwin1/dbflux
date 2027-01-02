@@ -50,6 +50,7 @@ fn database(setup: &str) -> Database {
 fn deps(database: &Database) -> DdlApplyDeps {
     DdlApplyDeps {
         connection: Arc::clone(&database.connection),
+        database: Some("main".to_string()),
         event_sink: None,
         connection_id: "connection".to_string(),
         driver_id: "sqlite".to_string(),
@@ -141,6 +142,7 @@ fn a_legacy_unit_and_a_managed_rebuild_apply_in_one_run() {
     let selection = ChangesetSelection {
         changes: changes(&before, shop_edit, vec![new_table("invoices")]),
         creation_metadata: Vec::new(),
+        copy_schema: None,
     };
 
     let prepared = prepare_changeset(&database.connection, deps(&database), &before, &selection)
@@ -179,6 +181,7 @@ fn a_plan_that_no_longer_matches_what_was_confirmed_runs_nothing_more() {
     let selection = ChangesetSelection {
         changes: changes(&before, shop_edit, vec![new_table("invoices")]),
         creation_metadata: Vec::new(),
+        copy_schema: None,
     };
     let prepared = prepare_changeset(&database.connection, deps(&database), &before, &selection)
         .expect("the whole selection should prepare");
@@ -241,6 +244,7 @@ fn prepare_full(database: &Database, names: &[&str]) -> super::super::PreparedAp
     let selection = ChangesetSelection {
         changes: changes(&before, full_edit, vec![new_table("invoices")]),
         creation_metadata: Vec::new(),
+        copy_schema: None,
     };
     prepare_changeset(&database.connection, deps(database), &before, &selection)
         .expect("the whole selection should prepare")

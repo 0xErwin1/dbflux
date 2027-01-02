@@ -24,6 +24,9 @@ pub struct ChangesetSelection {
     pub changes: Vec<TableChange>,
     /// Creation metadata of the new tables, looked up by schema and name.
     pub creation_metadata: Vec<TableCreationMetadata>,
+    /// Where the same connection can read the new tables while the target does
+    /// not have them yet.
+    pub copy_schema: Option<String>,
 }
 
 /// A selection prepared for execution.
@@ -154,6 +157,7 @@ pub fn prepare_changeset(
         before,
         &selection.changes,
         &selection.creation_metadata,
+        selection.copy_schema.as_deref(),
     )?;
 
     let notices = deps.notices.clone();

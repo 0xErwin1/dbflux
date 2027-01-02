@@ -33,6 +33,99 @@ fn refuse(reason: String) -> DbError {
     DbError::NotSupported(reason)
 }
 
+/// Removes the foreign keys from the output of `SHOW CREATE TABLE`. Any other
+/// text, such as a statement without a definition list, is returned unchanged.
+pub(super) fn without_foreign_keys(create_table: &str) -> String {
+    let Some((head, definitions, tail)) = split_definitions(create_table) else {
+        return create_table.to_string();
+    };
+
+    let kept: Vec<&str> = definitions
+        .into_iter()
+        .filter(|definition| !is_foreign_key_definition(definition))
+        .collect();
+
+    format!("{head}{}{tail}", kept.join(","))
+}
+
+/// Splits a `CREATE TABLE` statement into the text up to the opening
+/// parenthesis, each definition, and the text after the last definition.
+///
+/// Names and literals are skipped as a whole, because they can hold commas,
+/// parentheses and newlines. Only a literal escapes with a backslash. A doubled
+/// quote closes and reopens the same text, which changes nothing here.
+fn split_definitions(create_table: &str) -> Option<(&str, Vec<&str>, &str)> {
+    let mut definitions = Vec::new();
+    let mut depth = 0usize;
+    let mut body_start = 0;
+    let mut definition_start = 0;
+    let mut open_quote = None;
+    let mut characters = create_table.char_indices();
+
+    while let Some((index, character)) = characters.next() {
+        if let Some(quote) = open_quote {
+            if character == quote {
+                open_quote = None;
+            } else if character == '\\' && quote == '\'' {
+                characters.next();
+            }
+            continue;
+        }
+
+        match character {
+            '`' | '"' | '\'' => open_quote = Some(character),
+            '(' => {
+                depth += 1;
+                if depth == 1 {
+                    body_start = index + 1;
+                    definition_start = body_start;
+                }
+            }
+            ',' if depth == 1 => {
+                definitions.push(create_table.get(definition_start..index)?);
+                definition_start = index + 1;
+            }
+            ')' if depth == 1 => {
+                let last = create_table.get(definition_start..index)?.trim_end();
+                definitions.push(last);
+
+                return Some((
+                    create_table.get(..body_start)?,
+                    definitions,
+                    create_table.get(definition_start + last.len()..)?,
+                ));
+            }
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Skips the constraint's name, so text inside it is never taken for the
+/// keyword. The name is quoted with `"` under `ANSI_QUOTES`, and can have no
+/// quotes when `sql_quote_show_create` is off.
+fn is_foreign_key_definition(definition: &str) -> bool {
+    let Some(named) = definition.trim_start().strip_prefix("CONSTRAINT ") else {
+        return false;
+    };
+    let Some(quote) = named.chars().next().filter(|c| matches!(c, '`' | '"')) else {
+        return named
+            .split_once(' ')
+            .is_some_and(|(_, after)| after.starts_with("FOREIGN KEY "));
+    };
+
+    let mut rest = named.get(1..).unwrap_or_default();
+    while let Some((_, after)) = rest.split_once(quote) {
+        match after.strip_prefix(quote) {
+            Some(escaped) => rest = escaped,
+            None => return after.starts_with(" FOREIGN KEY "),
+        }
+    }
+    false
+}
+
 pub(super) fn declared_create_table_ddl(
     table: &TableInfo,
     metadata: &TableCreationMetadata,

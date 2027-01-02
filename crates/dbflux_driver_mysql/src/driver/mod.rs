@@ -2927,6 +2927,11 @@ impl Connection for MysqlConnection {
             ("create_table", declared_table::CreateTableSource::Declared(metadata)) => {
                 declared_table::declared_create_table_ddl(table, metadata)
             }
+            // This driver does not advertise foreign keys declared on create, so
+            // a changeset adds each one in a statement of its own.
+            ("create_table", declared_table::CreateTableSource::LiveShowCreateTable) => self
+                .generate_code(generator_id, table)
+                .map(|sql| declared_table::without_foreign_keys(&sql)),
             _ => self.generate_code(generator_id, table),
         }
     }

@@ -3,7 +3,7 @@ use dbflux_core::{
     MissingCreationMetadata, PrimaryKeySpec, TableCreationMetadata, TableInfo,
 };
 
-use super::declared_table::{CreateTableSource, declared_create_table_ddl};
+use super::declared_table::{CreateTableSource, declared_create_table_ddl, without_foreign_keys};
 
 fn column(name: &str, type_name: &str, nullable: bool) -> ColumnInfo {
     ColumnInfo {
@@ -58,6 +58,62 @@ fn refusal(table: &TableInfo, metadata: &TableCreationMetadata) -> String {
     let error = declared_create_table_ddl(table, metadata).expect_err("must refuse");
     assert!(matches!(error, DbError::NotSupported(_)), "got: {error:?}");
     error.to_string()
+}
+
+#[test]
+fn a_copied_table_leaves_only_its_foreign_keys_out() {
+    let show_create = "CREATE TABLE `orders` (\n\
+        \x20 `id` int NOT NULL AUTO_INCREMENT,\n\
+        \x20 PRIMARY KEY (`id`),\n\
+        \x20 KEY `fk_user` (`user_id`),\n\
+        \x20 CONSTRAINT `fk_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,\n\
+        \x20 CONSTRAINT `odd`` name` FOREIGN KEY (`a`) REFERENCES `b` (`c`)\n\
+        ) ENGINE=InnoDB;\n";
+    assert_eq!(
+        without_foreign_keys(show_create),
+        "CREATE TABLE `orders` (\n\
+         \x20 `id` int NOT NULL AUTO_INCREMENT,\n\
+         \x20 PRIMARY KEY (`id`),\n\
+         \x20 KEY `fk_user` (`user_id`)\n\
+         ) ENGINE=InnoDB;\n"
+    );
+
+    let quoted = show_create.replace('`', "\"");
+    assert!(!without_foreign_keys(&quoted).contains("FOREIGN KEY"));
+
+    let check = "CREATE TABLE `t` (\n\
+        \x20 `a` text,\n\
+        \x20 CONSTRAINT `c` CHECK ((`a` <> _utf8mb4'` FOREIGN KEY '))\n\
+        ) ENGINE=InnoDB;\n";
+    assert_eq!(without_foreign_keys(check), check);
+
+    let unquoted = "CREATE TABLE orders (\n  id int,\n  \
+        CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id)\n) ENGINE=InnoDB;\n";
+    assert_eq!(
+        without_foreign_keys(unquoted),
+        "CREATE TABLE orders (\n  id int\n) ENGINE=InnoDB;\n"
+    );
+}
+
+#[test]
+fn a_foreign_key_is_removed_whole_when_its_names_hold_newlines() {
+    for (name, column, referenced, referenced_column) in [
+        ("fk\n)", "a", "b", "c"),
+        ("fk", "a\n,", "b", "c"),
+        ("fk", "a", "b\n) ,", "c"),
+        ("fk", "a", "b", "c\n("),
+    ] {
+        let show_create = format!(
+            "CREATE TABLE `t` (\n  `note` text COMMENT 'it''s (, \\\\',\n  \
+             CONSTRAINT `{name}` FOREIGN KEY (`{column}`) REFERENCES `{referenced}` (`{referenced_column}`),\n  \
+             CONSTRAINT `c` CHECK ((`note` <> _utf8mb4'x'))\n) ENGINE=InnoDB;\n"
+        );
+        assert_eq!(
+            without_foreign_keys(&show_create),
+            "CREATE TABLE `t` (\n  `note` text COMMENT 'it''s (, \\\\',\n  \
+             CONSTRAINT `c` CHECK ((`note` <> _utf8mb4'x'))\n) ENGINE=InnoDB;\n"
+        );
+    }
 }
 
 #[test]

@@ -37,7 +37,10 @@ use gpui::*;
 use gpui_component::ActiveTheme;
 use uuid::Uuid;
 
-use super::apply::{DdlApplyDeps, TableLevelAction, build_statements_for_table_action};
+use super::apply::{
+    DdlApplyDeps, TableLevelAction, build_statements_for_copied_table_action,
+    build_statements_for_table_action,
+};
 #[cfg(test)]
 use super::apply_session::read_only_toast_message;
 use super::apply_session::{
@@ -54,7 +57,11 @@ use super::diff_source::{
     DiffMode, PartitionedChanges, ReferenceTarget, RiskBadge, SourcePicker, TableActionOutcome,
     UnsupportedChange, classify_table_action, live_reference_ready,
     partition_table_changes_for_route, refuse_changes_depending_on_deselected_renames,
-    resolve_same_connection_shallow, same_connection_reference_databases,
+    same_connection_reference_databases,
+};
+use super::live_source::{
+    LiveSide, SchemaSide, copy_schema, default_database, resolve_live_side,
+    translate_reference_schema,
 };
 use crate::handle::DocumentEvent;
 use crate::types::{DocumentIcon, DocumentId, DocumentKind, DocumentMetaSnapshot, DocumentState};
@@ -128,6 +135,11 @@ pub(super) struct TableDiffGroup {
 }
 
 impl TableDiffGroup {
+    #[cfg(test)]
+    pub(super) fn header(&self) -> &str {
+        &self.header
+    }
+
     fn is_empty(&self) -> bool {
         self.applicable.is_empty() && self.unsupported.is_empty() && self.table_action.is_none()
     }
@@ -221,40 +233,36 @@ fn schema_fingerprint(tables: &[TableInfo]) -> Result<String, String> {
     schema_identity_from_serialized(serde_json::to_string(tables))
 }
 
-fn same_connection_reference_context(
-    database: String,
-    tables: &[TableInfo],
-    connection_identity: usize,
-) -> Result<ReferenceContextDetails, String> {
+fn live_reference_context(side: &LiveSide) -> Result<ReferenceContextDetails, String> {
     Ok(ReferenceContextDetails {
-        connection_identity: Some(connection_identity),
-        database: Some(database.clone()),
-        schema_fingerprint: schema_fingerprint(tables)?,
+        connection_identity: Some(side.connection_identity()),
+        database: Some(side.database.clone()),
+        schema_fingerprint: schema_fingerprint(&side.tables)?,
     })
 }
 
-fn other_connection_shallow(
-    connection: &ConnectedProfile,
-    selected_database: Option<String>,
-) -> Result<(Option<String>, Vec<TableInfo>), String> {
-    let database = selected_database.or_else(|| connection.active_database.clone());
-    let database_name = database
-        .as_deref()
-        .ok_or_else(|| "The selected reference database is unavailable.".to_string())?;
-    let tables = resolve_same_connection_shallow(&connection.database_schemas, database_name)?;
-    Ok((database, tables))
-}
-
-fn other_connection_reference_context(
-    database: Option<String>,
-    tables: &[TableInfo],
-    connection_identity: usize,
-) -> Result<ReferenceContextDetails, String> {
-    Ok(ReferenceContextDetails {
-        connection_identity: Some(connection_identity),
-        database,
-        schema_fingerprint: schema_fingerprint(tables)?,
-    })
+/// Resolves the picked live reference. `Ok(None)` means its connection is gone.
+/// Another connection is compared on the database it is working on.
+fn resolve_live_reference(
+    state: &AppStateEntity,
+    target_profile_id: Uuid,
+    reference: &ReferenceTarget,
+) -> Result<Option<LiveSide>, String> {
+    match reference {
+        ReferenceTarget::SameConnectionDatabase(database) => {
+            resolve_live_side(state, target_profile_id, Some(database))
+        }
+        ReferenceTarget::OtherConnection {
+            profile_id,
+            database,
+        } => {
+            let active = state
+                .connections()
+                .get(profile_id)
+                .and_then(|connected| connected.active_database.as_deref());
+            resolve_live_side(state, *profile_id, database.as_deref().or(active))
+        }
+    }
 }
 
 fn snapshot_reference_context(
@@ -367,6 +375,11 @@ pub struct SchemaDiffDocument {
     /// The target-side tables the diff was computed from (`before`), with the
     /// details the changeset ordering needs (foreign keys, constraints).
     target_tables: Vec<TableInfo>,
+    /// The database `groups` was computed against, and the connection that
+    /// reached it; Apply refuses any other.
+    target_database: Option<(String, usize)>,
+    /// Where the target's connection reads the reference tables it creates.
+    copy_schema: Option<String>,
     /// What the target driver's code generator can do; the apply order depends
     /// on it (foreign keys declared in CREATE TABLE).
     target_generator_capabilities: CodeGenCapabilities,
@@ -377,6 +390,8 @@ pub struct SchemaDiffDocument {
     /// Snapshot summaries for the target profile/database, loaded when the
     /// snapshot-to-live mode is selected.
     snapshots: Vec<SchemaSnapshotSummary>,
+    /// The database `snapshots` was last requested for.
+    snapshots_database: Option<String>,
     snapshot_load_ticket: u64,
     #[cfg(test)]
     snapshot_load_pause: Option<std::sync::mpsc::Sender<()>>,
@@ -444,6 +459,9 @@ impl SchemaDiffDocument {
                 ) {
                     this.reset_after_reference_change();
                     cx.notify();
+                } else if this.snapshots_are_of_another_database(cx) {
+                    this.reset_after_reference_change();
+                    this.load_snapshots(cx);
                 }
             });
 
@@ -463,10 +481,13 @@ impl SchemaDiffDocument {
             connection_databases: Vec::new(),
             groups: Vec::new(),
             target_tables: Vec::new(),
+            target_database: None,
+            copy_schema: None,
             target_generator_capabilities: CodeGenCapabilities::empty(),
             selected: HashSet::new(),
             selected_table_actions: HashSet::new(),
             snapshots: Vec::new(),
+            snapshots_database: None,
             snapshot_load_ticket: 0,
             #[cfg(test)]
             snapshot_load_pause: None,
@@ -541,7 +562,7 @@ impl SchemaDiffDocument {
                     if doc.reference.is_none() {
                         let candidates = same_connection_reference_databases(
                             &doc.connection_databases,
-                            doc.database.as_deref(),
+                            doc.effective_database(cx).as_deref(),
                         );
                         if let Some(first) = candidates.into_iter().next() {
                             doc.reference = Some(ReferenceTarget::SameConnectionDatabase(first));
@@ -650,6 +671,15 @@ impl SchemaDiffDocument {
         cx.notify();
     }
 
+    /// Whether the target moved to another database since the snapshots were
+    /// requested. A disconnected target names none, which changes nothing.
+    fn snapshots_are_of_another_database(&self, cx: &App) -> bool {
+        self.picker.mode == DiffMode::SnapshotVsLive
+            && self
+                .effective_database(cx)
+                .is_some_and(|database| Some(&database) != self.snapshots_database.as_ref())
+    }
+
     fn load_snapshots(&mut self, cx: &mut Context<Self>) {
         self.snapshot_load_ticket = self.snapshot_load_ticket.wrapping_add(1);
         let ticket = self.snapshot_load_ticket;
@@ -659,7 +689,11 @@ impl SchemaDiffDocument {
 
         let profile = self.profile_id;
         let profile_id = profile.to_string();
-        let database = self.database.clone();
+        self.snapshots_database = self.effective_database(cx);
+        let database = self
+            .snapshots_database
+            .clone()
+            .filter(|database| !database.is_empty());
         let repo = Arc::clone(&self.app_state.read(cx).inner.schema_snapshot_repo);
         let task = cx.background_executor().spawn(async move {
             load_existing_profile_snapshots(&repo, &profile_id, database.as_deref())
@@ -680,6 +714,13 @@ impl SchemaDiffDocument {
             }
             let update_result = cx.update(|cx| {
                 this.update(cx, |doc, cx| {
+                    if ticket == doc.snapshot_load_ticket
+                        && doc.snapshots_are_of_another_database(cx)
+                    {
+                        doc.load_snapshots(cx);
+                        return;
+                    }
+
                     let profile_exists = doc
                         .app_state
                         .read(cx)
@@ -834,111 +875,20 @@ impl SchemaDiffDocument {
     pub(super) fn compute_diff(&mut self, cx: &mut Context<Self>) {
         self.invalidate_active_compute();
         self.invalidate_preparation();
-        let reference = self.reference.clone();
         let state = self.app_state.read(cx);
 
-        let Some(target) = state.connections().get(&self.profile_id) else {
-            self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                "document.schema_diff.toast.connection_unavailable"
-            ));
-            cx.notify();
-            return;
-        };
-
-        let target_connection = Arc::clone(&target.connection);
-        let generator_capabilities = target_connection.code_generator().capabilities();
-        let target_shallow: Vec<TableInfo> = target
-            .schema
-            .as_ref()
-            .map(|s| s.tables().to_vec())
-            .unwrap_or_default();
-        let target_db = self.database.clone();
-
-        // Resolve the reference side into a Send-friendly plan.
-        let reference_plan = match self.picker.mode {
-            DiffMode::LiveVsLive => match &reference {
-                None => {
-                    self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                        "document.schema_diff.toast.reference_not_picked"
-                    ));
-                    cx.notify();
-                    return;
-                }
-                Some(ReferenceTarget::SameConnectionDatabase(db)) => {
-                    // Same connection, different database: reuse the target
-                    // connection Arc and pull the reference database's cached
-                    // shallow tables. A database whose schema is not loaded yet
-                    // is refused rather than compared as empty, which would
-                    // otherwise read as dropping every table.
-                    match resolve_same_connection_shallow(&target.database_schemas, db) {
-                        Ok(shallow) => SidePlan::Live {
-                            connection: Arc::clone(&target_connection),
-                            database: Some(db.clone()),
-                            shallow,
-                        },
-                        Err(message) => {
-                            self.compute_state = ComputeState::Error(message);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-                Some(ReferenceTarget::OtherConnection {
-                    profile_id,
-                    database,
-                }) => {
-                    let Some(other) = state.connections().get(profile_id) else {
-                        self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                            "document.schema_diff.toast.reference_connection_disconnected"
-                        ));
-                        cx.notify();
-                        return;
-                    };
-                    match other_connection_shallow(other, database.clone()) {
-                        Ok((other_db, shallow)) => SidePlan::Live {
-                            connection: Arc::clone(&other.connection),
-                            database: other_db,
-                            shallow,
-                        },
-                        Err(message) => {
-                            self.compute_state = ComputeState::Error(message);
-                            cx.notify();
-                            return;
-                        }
-                    }
-                }
-            },
-            DiffMode::SnapshotVsLive => {
-                let Some(snapshot_id) = self.picker.selected_snapshot else {
-                    self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                        "document.schema_diff.toast.snapshot_not_picked"
-                    ));
-                    cx.notify();
-                    return;
-                };
-                match state.schema_snapshots.get(&snapshot_id.to_string()) {
-                    Ok(Some(record)) => SidePlan::Resolved {
-                        tables: record.tables,
-                        creation_metadata: record.creation_metadata,
-                    },
-                    Ok(None) => {
-                        self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                            "document.schema_diff.toast.snapshot_missing"
-                        ));
-                        cx.notify();
-                        return;
-                    }
-                    Err(e) => {
-                        self.compute_state = ComputeState::Error(dbflux_i18n::t!(
-                            "document.schema_diff.toast.snapshot_load_failed",
-                            error = e.to_string()
-                        ));
-                        cx.notify();
-                        return;
-                    }
-                }
+        let sides = self
+            .resolve_target(state)
+            .and_then(|target| Ok((target, self.resolve_reference_plan(state)?)));
+        let (target, reference_plan) = match sides {
+            Ok(sides) => sides,
+            Err(message) => {
+                self.compute_state = ComputeState::Error(message);
+                cx.notify();
+                return;
             }
         };
+        let generator_capabilities = target.connection.code_generator().capabilities();
 
         self.compute_state = ComputeState::Loading;
         cx.notify();
@@ -966,7 +916,11 @@ impl SchemaDiffDocument {
         };
         self.active_compute = Some(binding.clone());
 
-        let target_db_for_task = target_db.clone();
+        let target_database = target.identity();
+        let reference_copy_schema = match &reference_plan {
+            SidePlan::Live(reference) => copy_schema(&target, reference),
+            SidePlan::Resolved { .. } => None,
+        };
 
         let task = cx.background_executor().spawn(async move {
             // `before` = target live (DDL applies here); `after` = reference.
@@ -974,26 +928,21 @@ impl SchemaDiffDocument {
             // with a clear error instead of silently degrading to a
             // column-less entry, which would produce a wrong/destructive diff.
             let (before, _) = deep_resolve(
-                &*target_connection,
-                target_db_for_task.as_deref(),
-                &target_shallow,
+                &*target.connection,
+                Some(&target.database),
+                &target.tables,
                 false,
             )?;
-            let (after, reference_metadata) = match reference_plan {
-                SidePlan::Live {
-                    connection,
-                    database,
-                    shallow,
-                } => deep_resolve(&*connection, database.as_deref(), &shallow, true)?,
-                SidePlan::Resolved {
-                    tables,
-                    creation_metadata,
-                } => (tables, reference_metadata_from_snapshot(creation_metadata)),
-            };
+            let (after, reference_metadata) = resolve_reference(&target, &before, reference_plan)?;
 
             let table_changes = diff_schema(&before, &after);
-            let groups = build_groups(&*target_connection, table_changes, &reference_metadata);
-            Ok::<_, String>((groups, before))
+            let groups = build_groups(
+                &*target.connection,
+                table_changes,
+                &reference_metadata,
+                reference_copy_schema.as_deref(),
+            );
+            Ok::<_, String>((groups, before, reference_copy_schema))
         });
 
         cx.spawn(async move |this, cx| {
@@ -1001,13 +950,15 @@ impl SchemaDiffDocument {
             cx.update(|cx| {
                 this.update(cx, |doc, cx| {
                     match result {
-                        Ok((groups, before)) => {
+                        Ok((groups, before, reference_copy_schema)) => {
                             if !doc.compute_binding_is_current(&binding, cx) {
                                 return;
                             }
                             doc.active_compute = None;
                             doc.groups = groups;
                             doc.target_tables = before;
+                            doc.target_database = Some(target_database);
+                            doc.copy_schema = reference_copy_schema;
                             doc.target_generator_capabilities = generator_capabilities;
                             doc.selected = doc.default_selection();
                             doc.selected_table_actions = doc.default_table_action_selection();
@@ -1040,6 +991,64 @@ impl SchemaDiffDocument {
             .ok();
         })
         .detach();
+    }
+
+    /// The side the DDL applies to.
+    fn resolve_target(&self, state: &AppStateEntity) -> Result<LiveSide, String> {
+        resolve_live_side(state, self.profile_id, self.database.as_deref())?
+            .ok_or_else(|| dbflux_i18n::t!("document.schema_diff.toast.connection_unavailable"))
+    }
+
+    /// The picked reference side as a Send-friendly plan.
+    fn resolve_reference_plan(&self, state: &AppStateEntity) -> Result<SidePlan, String> {
+        match self.picker.mode {
+            DiffMode::LiveVsLive => {
+                let reference = self.reference.as_ref().ok_or_else(|| {
+                    dbflux_i18n::t!("document.schema_diff.toast.reference_not_picked")
+                })?;
+                resolve_live_reference(state, self.profile_id, reference)?
+                    .map(SidePlan::Live)
+                    .ok_or_else(|| {
+                        dbflux_i18n::t!(
+                            "document.schema_diff.toast.reference_connection_disconnected"
+                        )
+                    })
+            }
+            DiffMode::SnapshotVsLive => {
+                let snapshot_id = self.picker.selected_snapshot.ok_or_else(|| {
+                    dbflux_i18n::t!("document.schema_diff.toast.snapshot_not_picked")
+                })?;
+                match state.schema_snapshots.get(&snapshot_id.to_string()) {
+                    Ok(Some(record)) => Ok(SidePlan::Resolved {
+                        database: record.database,
+                        tables: record.tables,
+                        creation_metadata: record.creation_metadata,
+                    }),
+                    Ok(None) => Err(dbflux_i18n::t!(
+                        "document.schema_diff.toast.snapshot_missing"
+                    )),
+                    Err(error) => Err(dbflux_i18n::t!(
+                        "document.schema_diff.toast.snapshot_load_failed",
+                        error = error.to_string()
+                    )),
+                }
+            }
+        }
+    }
+
+    /// The database the comparison was made against, for the texts that name it.
+    fn target_database_name(&self) -> Option<&str> {
+        self.target_database
+            .as_ref()
+            .map(|(database, _)| database.as_str())
+            .filter(|database| !database.is_empty())
+    }
+
+    /// The database this document compares, when it was opened without one.
+    fn effective_database(&self, cx: &App) -> Option<String> {
+        self.database
+            .clone()
+            .or_else(|| default_database(self.app_state.read(cx), self.profile_id))
     }
 
     /// Default selection = every applicable change checked.
@@ -1161,44 +1170,25 @@ impl SchemaDiffDocument {
         &self,
         cx: &Context<Self>,
     ) -> Result<Option<PreparationContext>, String> {
-        let Some(connected) = self.app_state.read(cx).connections().get(&self.profile_id) else {
+        let state = self.app_state.read(cx);
+        let Some(connected) = state.connections().get(&self.profile_id) else {
+            return Ok(None);
+        };
+        let Some(target) = resolve_live_side(state, self.profile_id, self.database.as_deref())?
+        else {
             return Ok(None);
         };
         let reference_context = {
-            let state = self.app_state.read(cx);
             match self.picker.mode {
                 DiffMode::LiveVsLive => {
                     let Some(reference) = self.reference.as_ref() else {
                         return Ok(None);
                     };
-                    match reference {
-                        ReferenceTarget::SameConnectionDatabase(database) => {
-                            let tables = resolve_same_connection_shallow(
-                                &connected.database_schemas,
-                                database,
-                            )?;
-                            same_connection_reference_context(
-                                database.clone(),
-                                &tables,
-                                Arc::as_ptr(&connected.connection) as *const () as usize,
-                            )?
-                        }
-                        ReferenceTarget::OtherConnection {
-                            profile_id,
-                            database,
-                        } => {
-                            let Some(other) = state.connections().get(profile_id) else {
-                                return Ok(None);
-                            };
-                            let (database, tables) =
-                                other_connection_shallow(other, database.clone())?;
-                            other_connection_reference_context(
-                                database,
-                                &tables,
-                                Arc::as_ptr(&other.connection) as *const () as usize,
-                            )?
-                        }
-                    }
+                    let Some(side) = resolve_live_reference(state, self.profile_id, reference)?
+                    else {
+                        return Ok(None);
+                    };
+                    live_reference_context(&side)?
                 }
                 DiffMode::SnapshotVsLive => {
                     let Some(snapshot_id) = self.picker.selected_snapshot else {
@@ -1225,14 +1215,9 @@ impl SchemaDiffDocument {
             reference: self.reference.clone(),
             snapshot: self.picker.selected_snapshot,
             profile_id: self.profile_id,
-            database: self.database.clone(),
-            target_schema_fingerprint: schema_fingerprint(
-                connected
-                    .schema
-                    .as_ref()
-                    .map_or(&[], |schema| schema.tables()),
-            )?,
-            target_connection_identity: Arc::as_ptr(&connected.connection) as *const () as usize,
+            database: Some(target.database.clone()),
+            target_schema_fingerprint: schema_fingerprint(&target.tables)?,
+            target_connection_identity: target.connection_identity(),
             reference_connection_identity: reference_context.connection_identity,
             reference_database: reference_context.database,
             reference_schema: Some(reference_context.schema_fingerprint),
@@ -1320,7 +1305,28 @@ impl SchemaDiffDocument {
                 return;
             }
         };
-        let (connection, event_sink, connection_id, driver_id, policy, read_only_reason) = {
+        let target = match self.resolve_target(self.app_state.read(cx)) {
+            Ok(target) if Some(target.identity()) == self.target_database => target,
+            Ok(_) => {
+                self.reset_after_reference_change();
+                self.pending_toast = Some(error_toast(dbflux_i18n::t!(
+                    "document.schema_diff.toast.target_database_changed"
+                )));
+                cx.notify();
+                return;
+            }
+            Err(message) => {
+                report_error(UserFacingError::new(ErrorKind::Driver, message), cx);
+                cx.notify();
+                return;
+            }
+        };
+        let LiveSide {
+            connection,
+            database,
+            ..
+        } = target;
+        let (event_sink, connection_id, driver_id, policy, read_only_reason) = {
             let state = self.app_state.read(cx);
             #[expect(
                 clippy::expect_used,
@@ -1331,10 +1337,9 @@ impl SchemaDiffDocument {
                 .get(&self.profile_id)
                 .expect("context checked connection");
             (
-                Arc::clone(&connected.connection),
                 audit_event_sink(state.audit_service()),
                 self.profile_id.to_string(),
-                connected.connection.metadata().id.clone(),
+                connection.metadata().id.clone(),
                 connected.mutation_policy,
                 connected.read_only_reason,
             )
@@ -1381,6 +1386,7 @@ impl SchemaDiffDocument {
         let before = self.target_tables.clone();
         let deps = DdlApplyDeps {
             connection: Arc::clone(&connection),
+            database: Some(database).filter(|database| !database.is_empty()),
             event_sink: Some(Arc::clone(&event_sink)),
             connection_id,
             driver_id,
@@ -1493,7 +1499,7 @@ impl SchemaDiffDocument {
             .sum();
         let scope = ApplyScope::new(
             total,
-            self.database.as_deref(),
+            self.target_database_name(),
             self.has_destructive_selection(),
         );
         self.prepare_selected(PreparedAction::Confirm { scope }, cx);
@@ -1674,7 +1680,7 @@ impl SchemaDiffDocument {
     ) {
         let request = ApprovalRequest {
             profile_id: self.profile_id,
-            database: self.database.as_deref(),
+            database: self.target_database_name(),
             change_count: selected
                 .iter()
                 .map(|work| work.changes.len() + work.table_action.is_some() as usize)
@@ -1694,7 +1700,15 @@ impl SchemaDiffDocument {
     /// The selected work as one changeset, with where each table change and
     /// change came from in this document's groups.
     fn changeset_selection(&self) -> DiffChangeset {
-        changeset_from_selection(&self.groups, &self.selected, &self.selected_table_actions)
+        let mut changeset =
+            changeset_from_selection(&self.groups, &self.selected, &self.selected_table_actions);
+        changeset.selection.copy_schema = self.copy_schema.clone();
+        changeset
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_changes(&self) -> ChangesetSelection {
+        self.changeset_selection().selection
     }
 
     /// The Review rows of the current selection in global apply order, each
@@ -1802,19 +1816,64 @@ fn review_positions(rows: &[ReviewRow], origins: &[ChangeOrigin]) -> Vec<ReviewP
 }
 
 /// Qualified-name key `(schema, table)` for reference-side creation metadata.
-type ReferenceMetadataMap = HashMap<(Option<String>, String), TableCreationMetadata>;
+pub(super) type ReferenceMetadataMap = HashMap<(Option<String>, String), TableCreationMetadata>;
 
 /// Send-friendly resolution plan for one side of the diff.
 enum SidePlan {
-    Live {
-        connection: Arc<dyn Connection>,
-        database: Option<String>,
-        shallow: Vec<TableInfo>,
-    },
+    Live(LiveSide),
     Resolved {
+        database: Option<String>,
         tables: Vec<TableInfo>,
         creation_metadata: Vec<TableCreationMetadata>,
     },
+}
+
+/// Loads the reference side and names its schemas as the target does.
+fn resolve_reference(
+    target: &LiveSide,
+    target_tables: &[TableInfo],
+    plan: SidePlan,
+) -> Result<(Vec<TableInfo>, ReferenceMetadataMap), String> {
+    let target_side = SchemaSide {
+        metadata: target.connection.metadata(),
+        database: &target.database,
+    };
+
+    match plan {
+        SidePlan::Live(side) => {
+            let (tables, creation_metadata) =
+                deep_resolve(&*side.connection, Some(&side.database), &side.tables, true)?;
+            let reference_side = SchemaSide {
+                metadata: side.connection.metadata(),
+                database: &side.database,
+            };
+            translate_reference_schema(
+                &target_side,
+                target_tables,
+                &reference_side,
+                tables,
+                creation_metadata,
+            )
+        }
+        SidePlan::Resolved {
+            database,
+            tables,
+            creation_metadata,
+        } => {
+            // A snapshot belongs to the target's own profile.
+            let reference_side = SchemaSide {
+                metadata: target.connection.metadata(),
+                database: database.as_deref().unwrap_or(&target.database),
+            };
+            translate_reference_schema(
+                &target_side,
+                target_tables,
+                &reference_side,
+                tables,
+                reference_metadata_from_snapshot(creation_metadata),
+            )
+        }
+    }
 }
 
 /// Back-fills full column/index detail for every shallow table via
@@ -1887,6 +1946,7 @@ fn build_groups(
     connection: &dyn Connection,
     table_changes: Vec<dbflux_core::TableChange>,
     reference_metadata: &ReferenceMetadataMap,
+    copy_schema: Option<&str>,
 ) -> Vec<TableDiffGroup> {
     use dbflux_core::TableChange;
 
@@ -1908,7 +1968,8 @@ fn build_groups(
                     .get(&(info.schema.clone(), info.name.clone()))
                     .cloned();
                 let action = TableLevelAction::Create(Box::new(info), metadata);
-                let probe = build_statements_for_table_action(connection, &action);
+                let probe =
+                    build_statements_for_copied_table_action(connection, &action, copy_schema);
                 let outcome = classify_table_action(action, probe);
                 groups.push(TableDiffGroup {
                     header: qualified(&table),
@@ -2174,7 +2235,7 @@ impl SchemaDiffDocument {
     pub(super) fn live_reference_candidates(&self, cx: &App) -> (Vec<String>, Vec<(Uuid, String)>) {
         let database_candidates = same_connection_reference_databases(
             &self.connection_databases,
-            self.database.as_deref(),
+            self.effective_database(cx).as_deref(),
         );
 
         let connection_candidates: Vec<(Uuid, String)> = self
@@ -3583,7 +3644,7 @@ mod tests {
         };
         let changes = vec![dbflux_core::TableChange::TableAdded(info)];
 
-        let groups = build_groups(&connection, changes, &metadata_map);
+        let groups = build_groups(&connection, changes, &metadata_map, None);
 
         match &groups[0].table_action {
             Some(TableActionOutcome::Applicable { action, .. }) => match action {
@@ -3643,7 +3704,7 @@ mod tests {
         };
         let changes = vec![dbflux_core::TableChange::TableAdded(info)];
 
-        let groups = build_groups(&connection, changes, &metadata_map);
+        let groups = build_groups(&connection, changes, &metadata_map, None);
 
         match &groups[0].table_action {
             Some(TableActionOutcome::Applicable { action, .. }) => match action {

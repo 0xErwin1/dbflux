@@ -17,7 +17,8 @@ use dbflux_core::{
 };
 
 use super::apply::{
-    ExecutorError, TableLevelAction, build_statements_for_change, build_statements_for_table_action,
+    ExecutorError, TableLevelAction, build_statements_for_change,
+    build_statements_for_copied_table_action, build_statements_for_table_action,
 };
 use super::constraint_statements::constraint_statements;
 use super::diff_source::{SelectedTableAlterRoute, select_table_alter_route};
@@ -56,14 +57,18 @@ pub struct ChangesetDriver<'a> {
 /// Builds the ordered statements of `changes`, a diff against `before`.
 ///
 /// `creation_metadata` is looked up by schema and name for each new table.
+/// `copy_schema` is where a driver that reads a live table to create it finds
+/// the new ones.
 pub fn build_changeset_statements(
     connection: &dyn Connection,
     before: &[TableInfo],
     changes: &[TableChange],
     creation_metadata: &[TableCreationMetadata],
+    copy_schema: Option<&str>,
 ) -> Result<ChangesetStatements, ExecutorError> {
-    let table_action =
-        |action: &TableLevelAction| build_statements_for_table_action(connection, action);
+    let table_action = |action: &TableLevelAction| {
+        build_statements_for_copied_table_action(connection, action, copy_schema)
+    };
     let driver = ChangesetDriver {
         code_generator: connection.code_generator(),
         table_action: &table_action,
