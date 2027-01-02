@@ -321,3 +321,45 @@ fn a_removed_panel_gives_back_its_place_and_the_queue_keeps_its_panels(cx: &mut 
         });
     });
 }
+
+/// A panel starts its run when it is drawn, so one in a collapsed section must
+/// not hold a place that a visible panel could use.
+#[gpui::test]
+fn a_panel_in_a_collapsed_section_waits_without_a_place(cx: &mut TestAppContext) {
+    let mut fixture = open_dashboard(cx);
+    connect(&mut fixture);
+    fixture.window.run_until_parked();
+    let dashboard = fixture.dashboard.clone();
+
+    fixture.window.update(|_, cx| {
+        dashboard.update(cx, |dashboard, cx| {
+            dashboard.panel_slots.push(DashboardPanelSlot::Divider {
+                markdown: "Section".to_string(),
+                grid_pos: super::super::PanelGridPos {
+                    grid_row: 0,
+                    grid_column: 0,
+                    grid_width: 12,
+                    grid_height: 1,
+                },
+            });
+            dashboard.toggle_divider_collapse(1, cx);
+            dashboard.request_reexec_for_slot(0, cx);
+        });
+    });
+    fixture.window.run_until_parked();
+    assert_eq!(in_flight(&mut fixture), 0);
+    let queued = |fixture: &mut Fixture<'_>| {
+        fixture
+            .window
+            .update(|_, cx| dashboard.read(cx).pending_reexec_count_for_testing())
+    };
+    assert_eq!(queued(&mut fixture), 1);
+
+    fixture.window.update(|_, cx| {
+        dashboard.update(cx, |dashboard, cx| dashboard.toggle_divider_collapse(1, cx));
+    });
+    fixture.window.run_until_parked();
+
+    assert_eq!(queued(&mut fixture), 0, "the panel ran once it was shown");
+    assert_eq!(in_flight(&mut fixture), 0);
+}

@@ -717,6 +717,12 @@ async fn a_write_refused_before_it_is_authorized_is_audited_without_its_query() 
             ),
         )
         .await;
+    fixture
+        .error(
+            "create_saved_chart",
+            with(fixture.create_arguments(), "name", json!("")),
+        )
+        .await;
     for (base_version, field, value) in [
         (&stale, "name", json!("Errors")),
         (
@@ -752,7 +758,7 @@ async fn a_write_refused_before_it_is_authorized_is_audited_without_its_query() 
             .map(target)
             .collect()
     };
-    assert_eq!(of_tool("create_saved_chart").len(), 1, "{failed:#?}");
+    assert_eq!(of_tool("create_saved_chart").len(), 2, "{failed:#?}");
     let updates = of_tool("update_saved_chart");
     assert_eq!(updates.len(), 2, "{failed:#?}");
     for base_version in [&stale, &created["updated_at"]] {

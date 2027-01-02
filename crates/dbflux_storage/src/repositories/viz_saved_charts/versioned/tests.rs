@@ -254,14 +254,22 @@ fn a_read_never_mixes_two_versions_of_a_chart() {
         .expect("second runtime")
         .saved_charts()
         .expect("second repository");
+    let (written, first_write) = std::sync::mpsc::channel();
+    let reads_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = reads_done.clone();
     let writing = std::thread::spawn(move || {
-        for turn in 0..300 {
-            shaped(&mut chart, 1 + turn % 2);
+        let mut columns = 1;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            columns = 3 - columns;
+            shaped(&mut chart, columns);
             writer.upsert(&chart).expect("written elsewhere");
+            written.send(()).ok();
         }
     });
+    first_write.recv().expect("the writer started");
 
-    while !writing.is_finished() {
+    let mut mixed = None;
+    for _ in 0..300 {
         let mut read = fixture.repository.list().expect("list");
         read.extend(
             fixture
@@ -272,9 +280,12 @@ fn a_read_never_mixes_two_versions_of_a_chart() {
         read.extend(fixture.repository.get_full_chart(id).expect("one chart"));
 
         assert_eq!(read.len(), 3);
-        for chart in read {
-            assert_eq!(chart.name, chart.binding_y.len().to_string());
-        }
+        mixed = mixed.or_else(|| {
+            read.into_iter()
+                .find(|chart| chart.name != chart.binding_y.len().to_string())
+        });
     }
+    reads_done.store(true, std::sync::atomic::Ordering::Relaxed);
     writing.join().expect("the writer finished");
+    assert_eq!(mixed, None);
 }

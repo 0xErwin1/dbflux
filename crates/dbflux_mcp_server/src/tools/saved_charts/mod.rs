@@ -199,13 +199,14 @@ impl DbFluxServer {
 
         self.refuse_headless_charts()?;
         let connection_id = params.connection_id.clone();
-        let chart = new_chart(Uuid::new_v4(), params)?;
         self.governance
             .refuse_before_connect(TOOL, &connection_id, &[ExecutionClassification::Write])
             .await?;
-        let binding = chart_binding(&chart.id, None);
-        let readable = match self.require_read_query(&connection_id, &chart).await {
-            Ok(readable) => readable,
+
+        let chart_id = Uuid::new_v4();
+        let binding = chart_binding(&chart_id.to_string(), None);
+        let (chart, readable) = match self.created_chart(chart_id, params).await {
+            Ok(created) => created,
             Err(error) => {
                 return Err(self
                     .refuse_chart_write(TOOL, &connection_id, &binding, error)
@@ -373,6 +374,20 @@ impl DbFluxServer {
                 error,
             )
             .await
+    }
+
+    /// The chart a create call describes, and whether its query may be saved, as
+    /// [`Self::require_read_query`] tells it.
+    async fn created_chart(
+        &self,
+        chart_id: Uuid,
+        params: CreateSavedChartParams,
+    ) -> Result<(SavedChartDto, Result<(), ErrorData>), ErrorData> {
+        let connection_id = params.connection_id.clone();
+        let chart = new_chart(chart_id, params)?;
+        let readable = self.require_read_query(&connection_id, &chart).await?;
+
+        Ok((chart, readable))
     }
 
     /// The stored chart with the changes of an update applied, and whether its

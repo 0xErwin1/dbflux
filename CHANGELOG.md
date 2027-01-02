@@ -33,8 +33,8 @@ All notable changes to DBFlux will be documented in this file.
 
 ### Fixed
 
-* **Saved chart type and columns** — Opening a saved chart uses the type and columns it was saved with, instead of detecting them again
-* **Read-only connections over MCP** — A script that writes is refused on a read-only connection before the connection is opened, so its PreConnect hooks no longer run
+* **Saved chart type and columns** — Opening a saved chart over a query uses the type and columns it was saved with, instead of detecting them again. Columns are still detected when the result does not have all the saved ones. A chart over a collection opens as a data document, as before
+* **Read-only connections over MCP** — A Lua, Python or Bash script that an agent may not run on a read-only connection is refused before the connection is opened, so its PreConnect hooks no longer run. A query script still opens the connection first, which decides whether the script writes
 * **Linked machines with two DBFlux processes** — Starting a second DBFlux process that uses the same data directory no longer removes the host key copy the first one is connecting with, which could stop a machine as if its host key had changed. Both processes need this version, so restart any DBFlux left open from before the upgrade
 * **Large results from external drivers** — A result over 16 MiB from an RPC driver closed the connection and every session on it. It now arrives in fragments, up to 1 GiB, when DBFlux and the driver both support driver RPC 1.14. For a larger result, or an older DBFlux, the driver answers with the size and the limit and the connection stays open. A third-party driver has to send its responses with `send_driver_response` for either to apply. See `docs/DRIVER_RPC_PROTOCOL.md`
 * **Less memory for large results** — The result grid keeps each text value once instead of twice. Its cells take about 40% less memory in a result of short texts

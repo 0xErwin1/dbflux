@@ -261,8 +261,7 @@ fn stored_columns_the_result_does_not_have_fall_back_to_detection(cx: &mut TestA
     fixture.poll();
 
     let (_, _, _, y) = fixture.shown();
-    assert!(!y.is_empty(), "columns are detected");
-    assert!(y.iter().all(|column| *column < 3), "{y:?}");
+    assert_eq!(y, [1, 2], "both numeric columns are detected");
 }
 
 /// The result of the old query arrived but was not drawn when the query
@@ -314,4 +313,73 @@ fn a_result_of_the_old_query_is_dropped_when_the_query_changes(cx: &mut TestAppC
     fixture.window.run_until_parked();
 
     assert_eq!(finished.get(), 1, "the end of the run is announced once");
+}
+
+/// The driver cannot stop the query of the old source, so its worker answers
+/// later. Its token is cancelled, which makes the worker drop the answer.
+#[gpui::test]
+fn a_run_of_the_old_query_that_cannot_be_stopped_is_not_waited_for(cx: &mut TestAppContext) {
+    let fixture = open_saved(cx);
+    let document = fixture.document.clone();
+    let mut changed = fixture.stored.clone();
+    changed.source = SavedChartSource::Query {
+        query: "SELECT 2".to_string(),
+    };
+
+    fixture.window.update(|_, cx| {
+        document.update(cx, |document, cx| {
+            let (task_id, token) = document.runner.start_primary_for_target(
+                dbflux_core::TaskKind::Query,
+                "chart",
+                None,
+                cx,
+            );
+            document.app_state.update(cx, |state, _| {
+                state
+                    .tasks_mut()
+                    .mark_point_of_no_return(task_id, "no way to stop it");
+            });
+            document.exec_state = ExecState::Running;
+            document.state = DocumentState::Executing;
+
+            let app_state = document.app_state.clone();
+            app_state.update(cx, |state, _| {
+                state.saved_charts.upsert(changed.clone()).expect("stored")
+            });
+            document.follow_saved_chart(&[changed.id], cx);
+
+            assert!(token.is_cancelled());
+            assert!(!document.runner.has_primary_occupant());
+        });
+    });
+}
+
+/// The run that replaces a stopped one ends for both, so a dashboard keeps the
+/// place of the panel until then.
+#[gpui::test]
+fn a_stopped_run_does_not_announce_its_end_while_its_replacement_waits(cx: &mut TestAppContext) {
+    let fixture = open_saved(cx);
+    let document = fixture.document.clone();
+
+    fixture.window.update(|window, cx| {
+        document.update(cx, |document, cx| {
+            let (task_id, _token) = document.runner.start_primary_for_target(
+                dbflux_core::TaskKind::Query,
+                "chart",
+                None,
+                cx,
+            );
+            document.state = DocumentState::Executing;
+            document.runner.abandon_primary(cx);
+            document.pending_chart_reexecute = true;
+
+            document.cancelled_run_stopped(task_id, cx);
+            assert_eq!(document.state, DocumentState::Executing);
+
+            // Without a connection no run starts, which ends the wait.
+            document.pending_chart_reexecute = false;
+            document.request_reexecute(window, cx);
+            assert_eq!(document.state, DocumentState::Clean);
+        });
+    });
 }

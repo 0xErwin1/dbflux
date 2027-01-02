@@ -446,23 +446,30 @@ impl DocumentTaskRunner {
             .update(cx, |state, _cx| state.start_task_handle(request));
         let (task_id, cancel_token) = (handle.id(), handle.token().clone());
 
-        if let Some((old_id, old_token)) = self.primary.take() {
-            let outcome = self.app_state.update(cx, |state, cx| {
-                let outcome = state.request_cancel_task(old_id);
-                cx.emit(AppStateChanged);
-                outcome
-            });
-
-            // The older result is never wanted once a newer run took over,
-            // even when its driver cannot stop the statement: the task keeps
-            // running with its reason, and its worker drops the answer.
-            if matches!(outcome, CancelRequestOutcome::Refused { .. }) {
-                old_token.cancel();
-            }
-        }
+        self.abandon_primary(cx);
         self.primary.start(task_id, cancel_token.clone());
 
         (task_id, cancel_token)
+    }
+
+    /// Frees the primary slot and asks its run to stop, when there is one. Its
+    /// result is not wanted any more, even when its driver cannot stop the
+    /// statement: the task then keeps running with its reason, and its worker
+    /// drops the answer.
+    pub fn abandon_primary(&mut self, cx: &mut App) {
+        let Some((task_id, token)) = self.primary.take() else {
+            return;
+        };
+
+        let outcome = self.app_state.update(cx, |state, cx| {
+            let outcome = state.request_cancel_task(task_id);
+            cx.emit(AppStateChanged);
+            outcome
+        });
+
+        if matches!(outcome, CancelRequestOutcome::Refused { .. }) {
+            token.cancel();
+        }
     }
 
     pub fn complete_primary(&mut self, task_id: TaskId, cx: &mut App) {

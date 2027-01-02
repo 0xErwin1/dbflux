@@ -1073,12 +1073,20 @@ impl ChartDocument {
     ///
     /// Gets the connection from `app_state`, fires the query on a background
     /// thread, and delivers the result back to the entity via `pending_result`.
-    /// The render loop picks up `pending_result` and applies it.
+    /// The render loop picks up `pending_result` and applies it. A request that
+    /// cannot start a run ends like a run does.
+    pub fn request_reexecute(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.start_run(cx) {
+            self.finish_without_run(cx);
+        }
+    }
+
+    /// Starts the run of the current source. `false` when there is none to start.
     #[expect(
         clippy::too_many_lines,
         reason = "legacy; split into helpers before extending"
     )]
-    pub fn request_reexecute(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn start_run(&mut self, cx: &mut Context<Self>) -> bool {
         // Build the execution request through the data source seam.
         // EmptyQuery → silent early return (preserves the old inline empty-query guard).
         // Other errors → show a toast and return.
@@ -1098,16 +1106,16 @@ impl ChartDocument {
                 // is unreachable with Query/Collection sources but is handled
                 // defensively to avoid a silent no-op.
                 log::warn!("[chart-doc] build_plan returned a non-Driver plan; ignoring");
-                return;
+                return false;
             }
-            Err(ChartSourceError::EmptyQuery) => return,
+            Err(ChartSourceError::EmptyQuery) => return false,
             Err(e) => {
                 self.pending_toast = Some(PendingToast {
                     message: dbflux_i18n::t!("document.chart.error.source", error = e),
                     is_error: true,
                 });
                 cx.notify();
-                return;
+                return false;
             }
         };
 
@@ -1117,7 +1125,7 @@ impl ChartDocument {
                 is_error: true,
             });
             cx.notify();
-            return;
+            return false;
         };
 
         // Resolve the connection synchronously on the foreground thread.
@@ -1129,7 +1137,7 @@ impl ChartDocument {
                     is_error: true,
                 });
                 cx.notify();
-                return;
+                return false;
             };
             match connected.resolve_connection_for_execution(None) {
                 Ok(c) => c,
@@ -1142,7 +1150,7 @@ impl ChartDocument {
                         is_error: true,
                     });
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
         };
@@ -1177,7 +1185,7 @@ impl ChartDocument {
             // it finished; a refusal is a terminal outcome like any other.
             cx.emit(DocumentEvent::ExecutionFinished);
             cx.notify();
-            return;
+            return true;
         }
         self.refusal_reason = None;
 
@@ -1223,15 +1231,33 @@ impl ChartDocument {
             });
         })
         .detach();
+
+        true
+    }
+
+    /// Ends the executing state a dropped run left behind, and announces the end
+    /// that a dashboard waits for. A run still in flight does both itself.
+    fn finish_without_run(&mut self, cx: &mut Context<Self>) {
+        if self.runner.has_primary_occupant() {
+            return;
+        }
+
+        if self.state == DocumentState::Executing {
+            self.exec_state = ExecState::Idle;
+            self.state = DocumentState::Clean;
+        }
+        cx.emit(DocumentEvent::ExecutionFinished);
+        cx.notify();
     }
 
     /// A cancelled run's driver call returned and its result was dropped.
     /// The chart stops executing unless a newer run holds the slot, which
-    /// keeps its own state.
+    /// keeps its own state, or is about to start and ends for both.
     fn cancelled_run_stopped(&mut self, task_id: dbflux_core::TaskId, cx: &mut Context<Self>) {
         self.runner.clear_primary(task_id);
 
-        if self.runner.has_primary_occupant() || self.state != DocumentState::Executing {
+        let replaced = self.runner.has_primary_occupant() || self.pending_chart_reexecute;
+        if replaced || self.state != DocumentState::Executing {
             return;
         }
 

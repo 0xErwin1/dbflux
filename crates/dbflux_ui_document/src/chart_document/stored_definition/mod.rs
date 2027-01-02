@@ -154,7 +154,7 @@ impl ChartDocument {
             self.runner.complete_primary(outdated.task_id, cx);
             self.finish_without_result(cx);
         } else {
-            self.runner.cancel_primary(cx);
+            self.runner.abandon_primary(cx);
         }
         self.data_source = resolve_source(&new.source);
         self.instance_metric_buffer = None;

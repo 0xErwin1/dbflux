@@ -1043,8 +1043,8 @@ impl DashboardDocument {
 
     /// Request re-execution for a panel at slot index `slot_idx`.
     ///
-    /// While fewer than `PANEL_REEXEC_CAP` panels run, the panel runs at once.
-    /// Otherwise the slot index is pushed onto `pending_reexec` (deduplicated so
+    /// While fewer than `PANEL_REEXEC_CAP` panels run, a visible panel runs at
+    /// once. Otherwise the slot index is pushed onto `pending_reexec` (deduplicated so
     /// a fast-updating time range does not grow the queue unboundedly). A panel
     /// that is already running starts again in the place it holds.
     ///
@@ -1078,8 +1078,13 @@ impl DashboardDocument {
     }
 
     /// Whether the panel at `slot_idx` may run now: there is room, or it holds a
-    /// place already.
+    /// place already. A panel in a collapsed section waits, because a panel
+    /// starts its run when it is drawn.
     fn may_start(&self, slot_idx: usize) -> bool {
+        if self.collapse_view().0.contains(&slot_idx) {
+            return false;
+        }
+
         let holds_place = self
             .panel_slots
             .get(slot_idx)
@@ -1102,6 +1107,16 @@ impl DashboardDocument {
 
         self.inflight_reexecs.insert(panel);
         self.dispatch_reexec(slot_idx, cx);
+    }
+
+    /// Starts the queued panels that may run, unless the dashboard is in the
+    /// background.
+    fn start_queued(&mut self, cx: &mut Context<Self>) {
+        if self.is_backgrounded {
+            return;
+        }
+
+        while self.start_next_queued(cx) {}
     }
 
     /// Starts the first queued panel that may run. `false` when none does.
@@ -1156,7 +1171,7 @@ impl DashboardDocument {
         self.pending_refresh_on_focus = false;
 
         // Drain from the pending queue up to the current available capacity.
-        while self.start_next_queued(cx) {}
+        self.start_queued(cx);
     }
 
     /// Mark the dashboard as backgrounded (`true`) or foregrounded (`false`).
