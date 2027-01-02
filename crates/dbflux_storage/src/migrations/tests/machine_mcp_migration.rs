@@ -18,12 +18,12 @@ fn machine_mcp_migration_keeps_the_linked_machines_and_allows_nothing() {
         "DROP TABLE cfg_machine_mcp_grants;
          DROP TABLE cfg_machine_mcp_clients;
          DROP TABLE cfg_machine_mcp_connections;
-         DELETE FROM sys_migrations WHERE name = '063_cfg_machine_mcp';
+         DELETE FROM sys_migrations WHERE name = '064_cfg_machine_mcp';
          INSERT INTO cfg_linked_machines
              (id, display_name, host, user, remote_socket_path, enrollment, position)
              VALUES ('m1', 'vps', 'vps.example.com', 'operator', '/run/s.sock', 'pinned', 0);",
     )
-    .expect("a populated pre-063 database");
+    .expect("a populated pre-064 database");
 
     for _ in 0..2 {
         MigrationRegistry::new()

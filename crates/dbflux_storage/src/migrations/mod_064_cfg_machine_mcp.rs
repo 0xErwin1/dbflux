@@ -1,4 +1,4 @@
-//! Migration 063: what this desktop lets its AI clients do on the connections
+//! Migration 064: what this desktop lets its AI clients do on the connections
 //! of a linked machine.
 //!
 //! A machine's connection has no profile row here, so its permissions hang from
@@ -13,7 +13,7 @@ pub(crate) struct MigrationImpl;
 
 impl Migration for MigrationImpl {
     fn name(&self) -> &str {
-        "063_cfg_machine_mcp"
+        "064_cfg_machine_mcp"
     }
 
     fn run(&self, tx: &Transaction) -> Result<(), MigrationError> {

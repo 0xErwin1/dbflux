@@ -362,6 +362,32 @@ impl ProxyProfileRepository {
         Ok(())
     }
 
+    /// Deletes a proxy profile by ID and clears it from the connection profiles that
+    /// name it, both or neither. This is the delete the person asks for here;
+    /// [`Self::delete`] leaves the ids as they are, for a reference that may
+    /// be missing.
+    pub fn delete_and_clear_references(&self, id: &str) -> Result<(), StorageError> {
+        let map_err = |source| StorageError::Sqlite {
+            path: "dbflux.db".into(),
+            source,
+        };
+
+        let tx = self.conn().unchecked_transaction().map_err(map_err)?;
+
+        tx.execute(
+            "UPDATE cfg_connection_profiles SET proxy_profile_id = NULL WHERE proxy_profile_id = ?1",
+            [id],
+        )
+        .map_err(map_err)?;
+        tx.execute("DELETE FROM cfg_proxy_profiles WHERE id = ?1", [id])
+            .map_err(map_err)?;
+
+        tx.commit().map_err(map_err)?;
+
+        info!("Deleted proxy profile and its references: {}", id);
+        Ok(())
+    }
+
     /// Returns the count of profiles.
     pub fn count(&self) -> Result<i64, StorageError> {
         let count: i64 = self
