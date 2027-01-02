@@ -1255,11 +1255,12 @@ impl ConnectionManagerWindow {
                 )
             });
 
+        let help = host_port_row_help(host_field, port_field, uri_field.filter(|_| using_uri));
         Self::field_row_cm(
             primary_label,
             primary_required && primary_enabled,
-            control,
-            host_port_row_help(host_field, port_field, uri_field.filter(|_| using_uri)),
+            with_host_port_help(control, help),
+            None::<SharedString>,
             cx,
         )
         .into_any_element()
@@ -1322,6 +1323,25 @@ impl ConnectionManagerWindow {
             .icon_only()
             .tab_stop(false)
     }
+}
+
+/// `control` with the help of the Host and Port row under it, readable by
+/// assistive technology.
+fn with_host_port_help(control: impl IntoElement, help: Option<String>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(FormMetrics::HELP_GAP)
+        .child(control)
+        .when_some(help, |column, help| {
+            column.child(
+                div()
+                    .id("cm-host-port-help")
+                    .role(Role::Label)
+                    .aria_label(help.clone())
+                    .child(layout::help_text(help)),
+            )
+        })
 }
 
 /// The help under the row that shares Host and Port, or shows the URI instead

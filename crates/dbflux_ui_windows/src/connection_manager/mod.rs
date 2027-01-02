@@ -5476,6 +5476,7 @@ mod keyboard_coverage_tests {
     // recursion.
     use super::{AccessTabMode, ActiveTab, ConnectionManagerWindow, View};
     use crate::keyboard_coverage::CONNECTION_MANAGER;
+    use dbflux_components::accessibility::accessible_name;
     use dbflux_storage::bootstrap::StorageRuntime;
     use dbflux_ui_base::AppStateEntity;
     use dbflux_ui_base::keyboard_coverage::{Coverage, FrameCapture};
@@ -5567,6 +5568,33 @@ mod keyboard_coverage_tests {
     /// The driver list and every tab of a Postgres form. The keyboard tests
     /// of the form (`form::tests`, `navigation`) prove the ring reaches each
     /// control.
+    #[gpui::test]
+    fn the_host_row_shows_the_help_of_the_mode_on_screen(cx: &mut TestAppContext) {
+        let (manager, window) = open_manager(cx);
+        let capture = FrameCapture::observe(window);
+
+        let mut help_in_mode = |uri_mode: bool| {
+            window.update(|window, cx| {
+                manager.update(cx, |manager, cx| {
+                    manager.select_driver("supabase", window, cx);
+                    manager.set_uri_mode(uri_mode, window, cx);
+                    cx.notify();
+                });
+            });
+            window.run_until_parked();
+            accessible_name(&capture.frame(window), "cm-host-port-help")
+                .expect("the row shows its help")
+        };
+
+        let fields = help_in_mode(false);
+        assert!(fields.contains("Direct connection:"), "{fields}");
+        assert!(fields.contains("Port 5432"), "{fields}");
+
+        let uri = help_in_mode(true);
+        assert!(uri.contains("sslrootcert"), "{uri}");
+        assert!(!uri.contains("Port 5432"), "{uri}");
+    }
+
     #[gpui::test]
     fn the_connection_manager_is_covered(cx: &mut TestAppContext) {
         cx.update(gpui_component::init);
