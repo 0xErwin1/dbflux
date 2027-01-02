@@ -12,7 +12,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::client::printable;
+use crate::client::{ClientError, printable};
 use crate::pin::PinProblem;
 use crate::record::MachineRecord;
 use crate::state::UnreachableReason;
@@ -104,6 +104,22 @@ pub(crate) fn classify_exit(report: &ExitReport) -> Failure {
         exit_code: report.code,
         detail,
     })
+}
+
+/// Why a handshake did not complete. When the stream ended, `ssh` is the one
+/// that knows why; otherwise the server answered something wrong.
+pub(crate) async fn handshake_failure(
+    error: ClientError,
+    process: Box<dyn TransportProcess>,
+) -> Failure {
+    let handshake = Failure::Unreachable(UnreachableReason::Handshake(error.to_string()));
+    if !matches!(error, ClientError::Io(_)) {
+        return handshake;
+    }
+    match process.finish().await {
+        Some(report) => classify_exit(&report),
+        None => handshake,
+    }
 }
 
 #[cfg(test)]

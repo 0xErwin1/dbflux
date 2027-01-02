@@ -466,6 +466,53 @@ fn creating_the_store_removes_run_directories_a_crash_left_behind() {
 }
 
 #[test]
+fn a_second_store_keeps_the_copy_an_open_attempt_still_reads() {
+    let fixture = pinned();
+    let pins = fixture.store.pin_path(fixture.machine.id());
+    let pins = pins.parent().expect("directory").to_path_buf();
+    let verified = fixture.store.verify(&fixture.machine).expect("verifies");
+
+    let second = PinStore::new(pins.clone(), fixture.keyring.clone()).expect("store");
+
+    assert!(
+        verified.path().exists(),
+        "another process must not take away the key `ssh` is about to read"
+    );
+    assert!(second.verify(&fixture.machine).is_ok());
+
+    let copy = verified.path().to_path_buf();
+    drop(verified);
+    assert!(!copy.exists(), "the copy still goes away with its attempt");
+}
+
+#[test]
+fn two_stores_over_one_directory_exclude_each_other() {
+    let fixture = pinned();
+    let pins = fixture.store.pin_path(fixture.machine.id());
+    let pins = pins.parent().expect("directory").to_path_buf();
+    let second = PinStore::new(pins, fixture.keyring.clone()).expect("store");
+    let held = fixture.store.exclusive().expect("lock");
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    let waiting = std::thread::spawn(move || {
+        let _held = second.exclusive().expect("lock");
+        sender.send(()).expect("the test is listening");
+    });
+
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the second store waits for the first"
+    );
+    drop(held);
+    receiver
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the second store goes on once the first is done");
+    waiting.join().expect("the waiting thread ends");
+}
+
+#[test]
 fn a_directory_holding_the_symlink_to_the_pin_directory_is_checked_too() {
     let directory = tempfile::tempdir().expect("temp dir");
     let loose = directory.path().join("loose");

@@ -26,8 +26,10 @@
 //! unlinks the machine and enrolls it again after comparing the new fingerprint
 //! out of band.
 
+mod lock;
+
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -160,6 +162,8 @@ impl std::error::Error for PinWriteError {}
 pub struct VerifiedPin {
     directory: PathBuf,
     path: PathBuf,
+    /// Keeps another process from removing the copy as a leftover.
+    _in_use: File,
 }
 
 impl VerifiedPin {
@@ -191,17 +195,14 @@ impl Drop for VerifiedPin {
 pub struct PinStore {
     directory: PathBuf,
     keyring: Arc<dyn SecretStore>,
-    /// Held while a pin is committed and while a machine is unlinked, so an
-    /// unlink cannot finish between a commit's checks and its pin file.
-    exclusive: std::sync::Mutex<()>,
 }
 
 /// Removes the `run-*` copies a crash or a kill left behind. They hold only
-/// the public pin line, but nothing else would ever remove them. A copy in
-/// use by another running instance is also removed; `ssh` reads it as it
-/// starts, so at worst that instance's attempt in flight fails and is
-/// retried. Only real directories are removed, never what a symlink points
-/// to, and a failure is logged rather than refusing the store.
+/// the public pin line, but nothing else would ever remove them. While any
+/// process still uses a copy they are all left for a later start: `ssh` would
+/// report a copy that vanished as a refused host key, which stops a link. Only
+/// real directories are removed, never what a symlink points to, and a failure
+/// is logged rather than refusing the store.
 fn remove_stale_run_directories(directory: &Path) {
     if fs::symlink_metadata(directory).is_ok_and(|metadata| !metadata.file_type().is_dir()) {
         return;
@@ -217,16 +218,34 @@ fn remove_stale_run_directories(directory: &Path) {
             return;
         }
     };
-    for entry in entries.flatten() {
-        let is_run_copy = entry.file_name().to_string_lossy().starts_with("run-");
-        let is_directory = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if !is_run_copy || !is_directory {
-            continue;
+    let copies: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("run-"))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    if copies.is_empty() {
+        return;
+    }
+
+    let _unused = match lock::claim_copies(directory) {
+        Ok(Some(claimed)) => claimed,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!(
+                "could not check whether the pin copies in {} are in use: {error}",
+                directory.display()
+            );
+            return;
         }
-        if let Err(error) = fs::remove_dir_all(entry.path()) {
+    };
+    for copy in copies {
+        if let Err(error) = fs::remove_dir_all(&copy)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             log::warn!(
                 "could not remove the stale pin copy {}: {error}",
-                entry.path().display()
+                copy.display()
             );
         }
     }
@@ -248,18 +267,23 @@ impl PinStore {
         }
         check_ssh_path("pin directory", &directory)?;
         remove_stale_run_directories(&directory);
-        Ok(Self {
-            directory,
-            keyring,
-            exclusive: std::sync::Mutex::new(()),
-        })
+        Ok(Self { directory, keyring })
     }
 
-    /// Serializes the enrollment commit with unlinking a machine.
-    pub(crate) fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.exclusive
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Serializes the enrollment commit with unlinking a machine, across every
+    /// process that uses this directory, so an unlink cannot finish between a
+    /// commit's checks and its pin file. Held until the file is dropped.
+    pub(crate) fn exclusive(&self) -> Result<File, PinWriteError> {
+        let held = match lock::hold_enrollment(&self.directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                platform::ensure_private_directory(&self.directory).map_err(PinWriteError::Io)?;
+                lock::hold_enrollment(&self.directory)
+            }
+            held => held,
+        };
+        held.map_err(|error| {
+            PinWriteError::Io(format!("could not lock the pin directory: {error}"))
+        })
     }
 
     /// Where a machine's pin file lives.
@@ -306,11 +330,14 @@ impl PinStore {
         let unreadable = |error: String| {
             PinProblem::FileUnreadable(format!("could not prepare the verified pin: {error}"))
         };
+        let in_use =
+            lock::hold_copies(&self.directory).map_err(|error| unreadable(error.to_string()))?;
         let directory = self.directory.join(format!("run-{}", uuid::Uuid::new_v4()));
         platform::create_private_directory(&directory).map_err(unreadable)?;
         let pin = VerifiedPin {
             path: directory.join("known_hosts"),
             directory,
+            _in_use: in_use,
         };
 
         let mut file = platform::create_private_file(&pin.path)
@@ -527,6 +554,18 @@ mod platform {
             .open(path)
     }
 
+    /// Readable and writable: NFS takes a shared lock only on a readable file
+    /// and an exclusive one only on a writable file.
+    pub(super) fn open_lock_file(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+    }
+
     pub(super) fn create_private_directory(path: &Path) -> Result<(), String> {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -664,6 +703,15 @@ mod platform {
 
     pub(super) fn create_private_file(path: &Path) -> std::io::Result<File> {
         OpenOptions::new().write(true).create_new(true).open(path)
+    }
+
+    pub(super) fn open_lock_file(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
     }
 
     pub(super) fn ensure_private_directory(path: &Path) -> Result<(), String> {

@@ -262,7 +262,7 @@ async fn unlinking_waits_for_an_enrollment_commit_in_flight() {
     let fixture = fixture();
     let machine = enrolled(&fixture).await;
     let pins = fixture.links.pins.clone();
-    let guard = pins.exclusive();
+    let guard = pins.exclusive().expect("lock");
     let links = Arc::new(fixture.links);
     let unlinking = {
         let links = links.clone();
@@ -278,6 +278,16 @@ async fn unlinking_waits_for_an_enrollment_commit_in_flight() {
 
     drop(guard);
     assert!(unlinking.join().expect("thread").expect("unlink"));
+}
+
+#[test]
+fn a_machine_without_a_pin_directory_can_be_unlinked() {
+    let fixture = fixture();
+    let machine = fixture.links.add_machine(sample_fields()).expect("add");
+
+    assert_eq!(fixture.links.unlink(machine.id()), Ok(true));
+
+    assert_eq!(fixture.links.list().expect("list"), Vec::new());
 }
 
 #[tokio::test]

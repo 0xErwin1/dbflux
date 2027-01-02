@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, watch};
 use super::{ClientSlot, LinkConfig, LinkDeps};
 use crate::backoff::Backoff;
 use crate::client::{ClientError, OperatorClient};
-use crate::connector::{ExitReport, Failure, Transport, TransportProcess, classify_exit};
+use crate::connector::{Failure, Transport, TransportProcess, handshake_failure};
 use crate::events::LinkEvent;
 use crate::pin::{PinProblem, VerifiedPin};
 use crate::record::MachineRecord;
@@ -173,26 +173,17 @@ impl Runner {
             .map_err(|error| PinProblem::FileUnreadable(error.to_string()))?
     }
 
-    /// A handshake that did not complete. When the stream ended, `ssh` is the
-    /// one that knows why; otherwise the server answered something wrong.
     async fn handshake_failed(
         &self,
         error: ClientError,
         process: Box<dyn TransportProcess>,
     ) -> Outcome {
-        if !matches!(error, ClientError::Io(_)) {
-            drop(process);
-            return Outcome::Retry(UnreachableReason::Handshake(error.to_string()));
-        }
-
-        let report: Option<ExitReport> = process.finish().await;
-        match report.as_ref().map(classify_exit) {
-            Some(Failure::Pin(problem)) => {
+        match handshake_failure(error, process).await {
+            Failure::Pin(problem) => {
                 self.publish(LinkState::PinMismatch(problem));
                 Outcome::Halt
             }
-            Some(Failure::Unreachable(reason)) => Outcome::Retry(reason),
-            None => Outcome::Retry(UnreachableReason::Handshake(error.to_string())),
+            Failure::Unreachable(reason) => Outcome::Retry(reason),
         }
     }
 

@@ -12,6 +12,10 @@ use dbflux_ipc::daemon_socket::{
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 
+/// What the fake agent engine sends in the same write as its answer to
+/// `agent_session`; after it, every byte is echoed.
+pub(crate) const AGENT_GREETING: &str = "{\"greeting\":true}\n";
+
 /// The id the fake server hands out in its hello.
 pub(crate) const FAKE_SERVER_ID: &str = "3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b";
 
@@ -65,6 +69,10 @@ pub(crate) enum Script {
     /// Pushes, before the reply to a profile listing, a sign-in result whose
     /// audit row the daemon could not write.
     UnauditedSignIn(String),
+    /// Does not trust the client of an `agent_session`.
+    RefuseAgent,
+    /// Answers an `agent_session` as if it were another client's.
+    WrongAgent,
 }
 
 #[derive(Default)]
@@ -170,16 +178,7 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
         if let Script::UnauditedSignIn(notice) = &script
             && matches!(request.op, OperatorOp::ListProfiles)
         {
-            let event = serde_json::json!({
-                "type": "event",
-                "sequence": 1,
-                "lost": 0,
-                "event": "sso_login_finished",
-                "login_id": "login",
-                "outcome": {"result": "signed_in"},
-                "audit_unavailable": notice,
-            });
-            write_raw(&mut writer, format!("{event}\n").as_bytes()).await;
+            write_raw(&mut writer, &unaudited_sign_in_line(notice)).await;
         }
 
         if script == Script::CapturedProfiles && matches!(request.op, OperatorOp::ListProfiles) {
@@ -199,6 +198,12 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
                 write_raw(&mut writer, &bytes).await;
             }
             continue;
+        }
+
+        if matches!(response.reply, OperatorReply::AgentSessionStarted { .. }) {
+            start_agent(&mut writer, &response).await;
+            echo(lines.into_inner(), writer).await;
+            return;
         }
 
         write_response(&mut writer, &response).await;
@@ -221,6 +226,42 @@ async fn serve(stream: DuplexStream, script: Script, log: Arc<ServerLog>) {
             _ => {}
         }
     }
+}
+
+/// Writes the answer and the greeting at once, so the client reads them
+/// together.
+async fn start_agent(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    response: &OperatorResponse,
+) {
+    let Ok(mut bytes) = serde_json::to_vec(response) else {
+        return;
+    };
+    bytes.push(b'\n');
+    bytes.extend_from_slice(AGENT_GREETING.as_bytes());
+    write_raw(writer, &bytes).await;
+}
+
+async fn echo(
+    mut reader: impl tokio::io::AsyncBufRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+) {
+    if tokio::io::copy_buf(&mut reader, &mut writer).await.is_err() {
+        log::debug!("the fake server's client went away");
+    }
+}
+
+fn unaudited_sign_in_line(notice: &str) -> Vec<u8> {
+    let event = serde_json::json!({
+        "type": "event",
+        "sequence": 1,
+        "lost": 0,
+        "event": "sso_login_finished",
+        "login_id": "login",
+        "outcome": {"result": "signed_in"},
+        "audit_unavailable": notice,
+    });
+    format!("{event}\n").into_bytes()
 }
 
 /// One event frame as the daemon writes it, `kind` naming the event.
@@ -316,6 +357,18 @@ fn answer(script: &Script, request: &OperatorRequest) -> Option<OperatorResponse
             classification: "Metadata".to_string(),
             environment: "allow".to_string(),
             page: None,
+        },
+        (OperatorOp::AgentSession { .. }, Script::RefuseAgent) => OperatorReply::Error {
+            code: error_code::UNTRUSTED_CLIENT.to_string(),
+            message: "not trusted".to_string(),
+            confirmation: None,
+            file_kind: None,
+        },
+        (OperatorOp::AgentSession { client }, script) => OperatorReply::AgentSessionStarted {
+            client: match script {
+                Script::WrongAgent => "someone-else".to_string(),
+                _ => client.clone(),
+            },
         },
         (OperatorOp::ListProfiles, _) => OperatorReply::Profiles {
             profiles: Vec::new(),
