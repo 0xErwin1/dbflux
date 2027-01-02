@@ -206,6 +206,7 @@ impl MigrationRegistry {
         registry.register(mod_060_cfg_proxy_ca_certificate::MigrationImpl);
         registry.register(mod_061_general_settings_error_toast_timeout::MigrationImpl);
         registry.register(mod_062_cfg_sync_directions::MigrationImpl);
+        registry.register(mod_063_cfg_machine_mcp::MigrationImpl);
         registry
     }
 
@@ -566,6 +567,7 @@ mod mod_059_cfg_server_identity;
 mod mod_060_cfg_proxy_ca_certificate;
 mod mod_061_general_settings_error_toast_timeout;
 mod mod_062_cfg_sync_directions;
+mod mod_063_cfg_machine_mcp;
 
 // ---------------------------------------------------------------------------
 // Database verification utilities
@@ -640,6 +642,7 @@ mod tests {
     mod general_settings_scrollbar_visibility_migration;
     mod get_applied_migrations_tests;
     mod grid_fk_labels_migration;
+    mod machine_mcp_migration;
     mod proxy_ca_certificate_migration;
     mod qry_saved_queries_migration;
     mod sync_directions_migration;
@@ -1541,6 +1544,7 @@ mod tests {
             "060_cfg_proxy_ca_certificate",
             "061_general_settings_error_toast_timeout",
             "062_cfg_sync_directions",
+            "063_cfg_machine_mcp",
         ];
 
         let pending = registry.get_pending(&conn).unwrap();

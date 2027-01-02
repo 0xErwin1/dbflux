@@ -30,6 +30,44 @@ impl AppState {
         self.remote_profiles.get(profile_id).is_some()
     }
 
+    /// What this desktop lets its AI clients do on a linked machine's
+    /// connection. `None` when nobody allowed anything, which is off whatever
+    /// the default for local connections says.
+    #[cfg(feature = "mcp")]
+    pub fn remote_mcp_governance(
+        &self,
+        profile_id: Uuid,
+    ) -> Result<Option<dbflux_core::ConnectionMcpGovernance>, String> {
+        let entry = self.listed_remote_profile(profile_id)?;
+
+        self.storage_runtime
+            .machine_mcp()
+            .get(&entry.machine_id, &entry.summary.id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Saves what [`Self::remote_mcp_governance`] reads, on this desktop only:
+    /// the machine keeps its own rules and is not told.
+    #[cfg(feature = "mcp")]
+    pub fn set_remote_mcp_governance(
+        &self,
+        profile_id: Uuid,
+        governance: Option<&dbflux_core::ConnectionMcpGovernance>,
+    ) -> Result<(), String> {
+        let entry = self.listed_remote_profile(profile_id)?;
+
+        self.storage_runtime
+            .machine_mcp()
+            .set(&entry.machine_id, &entry.summary.id, governance)
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "mcp")]
+    fn listed_remote_profile(&self, profile_id: Uuid) -> Result<&RemoteProfileEntry, String> {
+        self.remote_profile(profile_id)
+            .ok_or_else(|| format!("no linked machine lists the connection {profile_id}"))
+    }
+
     /// Ends the machine sign-in the connect of `profile_id` waits on.
     pub fn dismiss_machine_sign_in(&self, profile_id: Uuid) {
         // A local connect has no machine, and asking for the host would build
