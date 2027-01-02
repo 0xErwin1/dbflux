@@ -42,6 +42,7 @@ mod daemon_isolation;
 mod daemon_socket;
 mod default_method_contracts;
 mod not_found_hints;
+mod remote_machines;
 mod root_sections;
 mod select_data_column_check;
 mod select_data_joins;
@@ -183,17 +184,22 @@ fn expect_queued(result: Result<CallToolResult, rmcp::ServiceError>) -> String {
 
 /// Serves the server over an in-memory transport and completes the MCP
 /// handshake with a real client.
-#[expect(
-    clippy::expect_used,
-    reason = "handshake failure means the harness cannot run any test, so aborting is \
-        the intended signal"
-)]
 async fn start_agent(
     role: &str,
     connection: Option<(Arc<dyn DbDriver>, ConnectionProfile)>,
 ) -> Agent {
     let state = build_state(role, connection);
     let runtime = state.runtime.clone();
+    serve_agent(DbFluxServer::new(state), runtime).await
+}
+
+/// Serves `server` over an in-memory transport with a real MCP client.
+#[expect(
+    clippy::expect_used,
+    reason = "handshake failure means the harness cannot run any test, so aborting is \
+        the intended signal"
+)]
+async fn serve_agent(server: DbFluxServer, runtime: Arc<RwLock<McpRuntime>>) -> Agent {
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
 
     let server_transport = {
@@ -207,7 +213,7 @@ async fn start_agent(
 
     let (server, client) = tokio::try_join!(
         async move {
-            DbFluxServer::new(state)
+            server
                 .serve(server_transport)
                 .await
                 .map_err(|error| error.to_string())

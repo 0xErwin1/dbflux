@@ -22,6 +22,9 @@ use std::future::Future;
 use crate::execution::report::{ExecutionTracking, McpExecutionReporter};
 use crate::state::ServerState;
 
+mod facts;
+pub(crate) use facts::{AuditNotes, ConnectionFacts, Refusal, RemoteRules};
+
 /// Optional audit details that a tool handler can return alongside its result.
 ///
 /// When `query` is `Some`, the SQL string is merged into the success `details_json`
@@ -271,86 +274,17 @@ impl GovernanceMiddleware {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
     {
-        let mcp_enabled_for_connection = if let Some(conn_id) = connection_id {
-            self.state.is_mcp_enabled_for_connection(conn_id).await
-        } else {
-            true
-        };
+        let facts = self.local_facts(connection_id, classification).await;
 
-        let read_only_connection = match connection_id {
-            Some(conn_id) => self.state.is_read_only_connection(conn_id).await,
-            None => false,
-        };
-
-        let (environment_decision, environment) = match connection_id {
-            Some(conn_id) => {
-                let evaluation = self
-                    .state
-                    .environment_evaluation(conn_id, classification)
-                    .await;
-                (evaluation.decision, evaluation.audit)
-            }
-            None => (dbflux_core::EnvironmentDecision::Allow, None),
-        };
-
-        let mut runtime = self.state.runtime.write().await;
-
-        let trusted_clients = trusted_client_registry(&runtime)?;
-
-        let assignments = runtime.policy_assignments_for_engine();
-        let roles = runtime.roles_for_engine();
-        let policies = runtime.policies_for_engine();
-        let policy_engine = dbflux_policy::PolicyEngine::new(assignments, roles, policies);
-
-        let correlation_id = new_correlation_id();
-
-        let auth_request = AuthorizationRequest {
-            identity: RequestIdentity {
-                client_id: self.state.client_id.clone(),
-                issuer: None,
-            },
-            connection_id: connection_id.map(String::from).unwrap_or_default(),
-            tool_id: tool_id.to_string(),
+        self.authorize_and_execute_with(
+            tool_id,
+            connection_id,
             classification,
-            mcp_enabled_for_connection,
-            read_only_connection,
-            environment_decision,
-            environment,
-            correlation_id: Some(correlation_id.clone()),
-        };
-
-        let outcome = runtime
-            .authorize_with_approval_mut(
-                &trusted_clients,
-                &policy_engine,
-                &auth_request,
-                merge_payload(current_tool_call_arguments(), &binding.payload),
-                now_epoch_ms(),
-            )
-            .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
-
-        drop(runtime);
-
-        if !outcome.allowed {
-            if outcome.deny_code == Some(APPROVAL_REQUIRED_CODE) {
-                return Ok(approval_queued_result(&outcome, tool_id, classification));
-            }
-
-            return Err(authorization_error(&outcome));
-        }
-
-        let (result, audit_result) = self
-            .execute_and_audit(
-                tool_id,
-                connection_id,
-                classification,
-                &outcome,
-                &binding.target,
-                handler,
-            )
-            .await;
-        audit_result?;
-        result
+            binding,
+            facts,
+            |_approved| handler(),
+        )
+        .await
     }
 
     /// Refuses a call from a client the server would reject anyway, before the
@@ -451,6 +385,7 @@ impl GovernanceMiddleware {
                 environment_decision: dbflux_core::EnvironmentDecision::Allow,
                 environment,
                 correlation_id: None,
+                machine: None,
             },
             now_epoch_ms(),
         )
@@ -469,12 +404,17 @@ impl GovernanceMiddleware {
         connection_id: Option<&str>,
         classification: ExecutionClassification,
         outcome: &AuthorizationOutcome,
-        target: &serde_json::Map<String, serde_json::Value>,
+        target: &mut serde_json::Map<String, serde_json::Value>,
         handler: F,
     ) -> (Result<CallToolResult, McpError>, Result<(), McpError>)
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(CallToolResult, AuditDetails), McpError>>,
+        Fut: Future<
+            Output = (
+                Result<(CallToolResult, AuditDetails), McpError>,
+                Option<serde_json::Map<String, serde_json::Value>>,
+            ),
+        >,
     {
         #[cfg(feature = "telemetry")]
         let evidence = crate::telemetry_usage::capture(tool_id);
@@ -499,12 +439,13 @@ impl GovernanceMiddleware {
         #[cfg(feature = "telemetry")]
         let operation = crate::telemetry_usage::OPERATION.scope(evidence.clone(), async {
             let result = operation.await;
-            if let Ok((result, _)) = &result {
+            if let (Ok((result, _)), _) = &result {
                 crate::telemetry_usage::observe_final(result);
             }
             result
         });
-        let handler_result = operation.await;
+        let (handler_result, notes) = operation.await;
+        target.extend(notes.unwrap_or_default());
 
         let (result, audit_details) = match handler_result {
             Ok((result, details)) => (Ok(result), details),

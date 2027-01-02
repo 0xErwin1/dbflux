@@ -1275,6 +1275,7 @@ mod tests {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         };
 
         runtime

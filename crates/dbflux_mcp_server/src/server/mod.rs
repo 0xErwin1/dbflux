@@ -1993,6 +1993,7 @@ pub struct DbFluxServer {
     #[allow(dead_code)] // Used for policy evaluation
     pub(crate) governance: GovernanceMiddleware,
     pub(crate) tool_router: ToolRouter<DbFluxServer>,
+    pub(crate) remote: Option<Arc<crate::remote::RemoteProxy>>,
 }
 
 #[tool_router]
@@ -2002,6 +2003,7 @@ impl DbFluxServer {
         Self {
             state,
             governance,
+            remote: None,
             tool_router: Self::tool_router()
                 + Self::connection_router()
                 + Self::schema_router()
@@ -2015,6 +2017,15 @@ impl DbFluxServer {
                 + Self::approval_router()
                 + Self::audit_router(),
         }
+    }
+
+    /// Serves the connections of linked machines beside the local ones.
+    pub fn with_remote_connections(
+        mut self,
+        connections: Arc<dyn crate::remote::RemoteConnections>,
+    ) -> Self {
+        self.remote = Some(Arc::new(crate::remote::RemoteProxy::new(connections)));
+        self
     }
 
     /// Classify a query based on its SQL content
@@ -2673,6 +2684,23 @@ impl DbFluxServer {
     }
 }
 
+impl DbFluxServer {
+    /// A call on a linked machine's connection goes there; every other one to
+    /// the local handlers.
+    async fn dispatch(
+        &self,
+        request: CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Some(result) = self.machine_call(&request, &context.ct).await {
+            return result;
+        }
+
+        let tool_call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tool_call).await
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for DbFluxServer {
     /// Lists the tools this connection offers; an agent stream on an
@@ -2704,10 +2732,8 @@ impl ServerHandler for DbFluxServer {
     ) -> Result<CallToolResult, ErrorData> {
         let arguments = serde_json::Value::Object(request.arguments.clone().unwrap_or_default());
         let execution = ToolExecution::new(context.ct.child_token());
-        let tool_call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-
         let call = crate::governance::TOOL_CALL_ARGUMENTS
-            .scope(arguments, execution.scope(self.tool_router.call(tool_call)));
+            .scope(arguments, execution.scope(self.dispatch(request, context)));
         #[cfg(feature = "telemetry")]
         let call = crate::telemetry_usage::scope_call(call);
         call.await

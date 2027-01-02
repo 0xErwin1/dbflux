@@ -19,7 +19,7 @@ use serde::Deserialize;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::{helper::to_json_content, server::DbFluxServer};
+use crate::{helper::to_json_content, server::DbFluxServer, state::ServerState};
 
 const DEFAULT_REJECTION_REASON: &str = "rejected by approver";
 
@@ -112,7 +112,7 @@ impl DbFluxServer {
                 "request_execution",
                 Some(&connection_id_ref),
                 classification,
-                move || async move {
+                move || {
                     let plan = ExecutionPlan {
                         connection_id,
                         actor_id: client_id,
@@ -121,21 +121,7 @@ impl DbFluxServer {
                         payload,
                     };
 
-                    let pending = {
-                        let mut runtime = state.runtime.write().await;
-                        runtime
-                            .request_execution_mut(plan)
-                            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
-                    };
-
-                    let response = serde_json::json!({
-                        "pending_id": pending.id,
-                        "status": "pending",
-                        "classification": format!("{:?}", classification),
-                        "message": "Execution request created. Awaiting approval."
-                    });
-
-                    Ok(CallToolResult::success(vec![to_json_content(&response)?]))
+                    Self::queue_requested_execution(state, plan)
                 },
             )
             .await
@@ -403,7 +389,32 @@ impl DbFluxServer {
             .await
     }
 
-    fn request_execution_classification(tool_id: &str) -> Result<ExecutionClassification, String> {
+    /// Queues what `request_execution` asked for, once the call is authorized.
+    pub(crate) async fn queue_requested_execution(
+        state: ServerState,
+        plan: ExecutionPlan,
+    ) -> Result<CallToolResult, ErrorData> {
+        let classification = plan.classification;
+        let pending = {
+            let mut runtime = state.runtime.write().await;
+            runtime
+                .request_execution_mut(plan)
+                .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+        };
+
+        let response = serde_json::json!({
+            "pending_id": pending.id,
+            "status": "pending",
+            "classification": format!("{:?}", classification),
+            "message": "Execution request created. Awaiting approval."
+        });
+
+        Ok(CallToolResult::success(vec![to_json_content(&response)?]))
+    }
+
+    pub(crate) fn request_execution_classification(
+        tool_id: &str,
+    ) -> Result<ExecutionClassification, String> {
         let target_classification = Self::classify_tool(tool_id)
             .ok_or_else(|| format!("Unsupported tool for approval request: {}", tool_id))?;
 

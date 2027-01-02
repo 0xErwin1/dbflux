@@ -101,6 +101,7 @@ fn authorization_denies_untrusted_and_audits_reason() {
             environment_decision: dbflux_core::EnvironmentDecision::Allow,
             environment: None,
             correlation_id: None,
+            machine: None,
         },
         10,
     )

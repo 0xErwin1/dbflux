@@ -36,6 +36,11 @@ fn the_stdio_filter_drops_rmcp_service_frames_and_keeps_other_diagnostics() {
         id = 1,
         "received request with the full payload"
     );
+    tracing::debug!(
+        target: "rmcp::transport::async_rw",
+        "Failed to parse message: a frame with its payload"
+    );
+    tracing::warn!(target: "rmcp::transport::async_rw", "a genuine transport warning");
     tracing::debug!(target: "dbflux_mcp_server", "the crate's own diagnostics");
     tracing::warn!(target: "rmcp::service", "a genuine rmcp warning");
     tracing::debug!(target: "hyper", "a hyper debug line");
@@ -48,6 +53,14 @@ fn the_stdio_filter_drops_rmcp_service_frames_and_keeps_other_diagnostics() {
     assert!(
         !written.contains("the full payload"),
         "rmcp's own request frames stay out of the log: {written}"
+    );
+    assert!(
+        !written.contains("a frame with its payload"),
+        "rmcp's unparsable frames stay out of the log: {written}"
+    );
+    assert!(
+        written.contains("a genuine transport warning"),
+        "transport warnings still reach the log: {written}"
     );
     assert!(
         written.contains("the crate's own diagnostics"),

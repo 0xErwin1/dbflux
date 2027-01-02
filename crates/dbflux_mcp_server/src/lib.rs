@@ -8,6 +8,7 @@ mod execution;
 pub mod governance;
 mod handlers;
 mod helper;
+pub mod remote;
 pub mod server;
 pub mod state;
 #[cfg(feature = "telemetry")]
@@ -22,6 +23,7 @@ use dbflux_core::DbDriver;
 
 use rmcp::{ServiceExt, transport::stdio};
 
+use crate::remote::RemoteConnections;
 use crate::server::DbFluxServer;
 use crate::state::ServerState;
 
@@ -31,8 +33,9 @@ mod tests;
 /// The stdio server's default log filter. rmcp's own per-request frames are
 /// logged at the debug level of the `rmcp::service` target and quote the full
 /// request and result payloads, so that target is capped at `warn` while every
-/// other diagnostic keeps its level.
-const STDIO_LOG_FILTER: &str = "debug,hyper=warn,rmcp::service=warn";
+/// other diagnostic keeps its level. Its transport logs a frame it cannot parse,
+/// whole, at the debug level too, so that target is capped the same way.
+const STDIO_LOG_FILTER: &str = "debug,hyper=warn,rmcp::service=warn,rmcp::transport::async_rw=warn";
 
 #[derive(Debug, Clone)]
 pub struct McpServerArgs {
@@ -41,10 +44,12 @@ pub struct McpServerArgs {
 }
 
 /// Serves `drivers`, keyed by driver id, on stdio. The caller owns the list of
-/// built-in drivers (`dbflux_app`), so there is only one.
+/// built-in drivers (`dbflux_app`), so there is only one. `remote_connections`
+/// adds the connections of linked machines.
 pub async fn run_mcp_server(
     args: McpServerArgs,
     drivers: HashMap<String, Arc<dyn DbDriver>>,
+    remote_connections: Option<Arc<dyn RemoteConnections>>,
 ) -> anyhow::Result<()> {
     use dbflux_core::observability::tracing_bridge::{BridgeConfig, FmtWriter, init_tracing};
 
@@ -84,7 +89,10 @@ pub async fn run_mcp_server(
     log::info!("dbflux-mcp-server initialized");
 
     let shutdown_state = state.clone();
-    let server = DbFluxServer::new(state);
+    let server = match remote_connections {
+        Some(connections) => DbFluxServer::new(state).with_remote_connections(connections),
+        None => DbFluxServer::new(state),
+    };
 
     let service = server.serve(stdio()).await?;
 

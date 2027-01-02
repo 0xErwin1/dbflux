@@ -35,6 +35,7 @@ impl DbFluxServer {
         use dbflux_policy::ExecutionClassification;
 
         let state = self.governance.state.clone();
+        let remote = self.remote.clone();
         self.governance
             .authorize_and_execute(
                 "list_connections",
@@ -81,7 +82,13 @@ impl DbFluxServer {
                         })
                         .collect();
 
-                    let json_output = serde_json::json!({ "connections": connections });
+                    drop(runtime);
+                    drop(pm);
+
+                    let mut json_output = serde_json::json!({ "connections": connections });
+                    if let Some(remote) = remote {
+                        remote.add_to_listing(client_id, &mut json_output).await;
+                    }
                     Ok(CallToolResult::success(vec![to_json_content(
                         &json_output,
                     )?]))

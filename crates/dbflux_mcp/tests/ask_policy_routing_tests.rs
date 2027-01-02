@@ -94,6 +94,7 @@ fn request(tool_id: &str, classification: ExecutionClassification) -> Authorizat
         environment_decision: dbflux_core::EnvironmentDecision::Allow,
         environment: None,
         correlation_id: None,
+        machine: None,
     }
 }
 
