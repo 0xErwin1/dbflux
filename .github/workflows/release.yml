@@ -197,7 +197,7 @@ jobs:
         run: python3 scripts/check_release_links.py artifacts
 
       - name: Install git-cliff
-        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519  # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df  # v2
         with:
           tool: git-cliff
           version: 2.13.1
@@ -304,7 +304,7 @@ jobs:
 
       - name: Create release
         id: publish
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3  # v3.0.4
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5  # v3.0.6
         with:
           tag_name: v${{ needs.classify.outputs.version }}
           name: DBFlux v${{ needs.classify.outputs.version }}
