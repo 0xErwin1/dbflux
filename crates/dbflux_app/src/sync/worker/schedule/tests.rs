@@ -1,14 +1,22 @@
 use std::time::{Duration, Instant};
 
-use super::{Schedule, Wake};
+use super::{Schedule, StreamEnd, Wake};
 
 fn secs(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
+/// A schedule with its stream open, which then has nothing to do with it.
+fn listening(start: Instant) -> Schedule {
+    let mut schedule = Schedule::new(start);
+    schedule.stream_asked(start);
+    schedule.stream_opened(start);
+    schedule
+}
+
 /// A schedule whose first round ended well at `start`.
 fn idle(start: Instant) -> Schedule {
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
     schedule.ran(start, false, false);
     schedule
 }
@@ -20,6 +28,7 @@ fn next_run(schedule: &mut Schedule, from: Instant) -> Option<Instant> {
             (at, Wake::Poll) => schedule.polled(at.max(from)),
             (at, Wake::Look) => schedule.looked(at.max(from)),
             (_, Wake::Join) => schedule.poll_join(None),
+            (at, Wake::Listen) => schedule.stream_asked(at),
         }
     }
 }
@@ -28,7 +37,7 @@ fn next_run(schedule: &mut Schedule, from: Instant) -> Option<Instant> {
 fn a_round_is_due_at_start() {
     let start = Instant::now();
 
-    assert_eq!(Schedule::new(start).next(), Some((start, Wake::Run)));
+    assert_eq!(listening(start).next(), Some((start, Wake::Run)));
 }
 
 #[test]
@@ -68,7 +77,7 @@ fn writes_that_go_on_wait_at_most_10_s_from_the_first() {
 #[test]
 fn what_is_left_runs_at_once_at_most_10_times_without_progress() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
 
     for _ in 0..10 {
         schedule.ran(start, true, false);
@@ -83,7 +92,7 @@ fn what_is_left_runs_at_once_at_most_10_times_without_progress() {
 #[test]
 fn progress_starts_the_count_of_what_is_left_again() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
 
     for round in 0..40 {
         schedule.ran(start, true, round % 10 == 9);
@@ -168,7 +177,7 @@ fn a_request_of_the_person_tries_at_once_and_starts_the_waits_again() {
 #[test]
 fn a_lock_held_elsewhere_is_tried_every_10_s() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
 
     for _ in 0..3 {
         schedule.locked_out(start);
@@ -179,7 +188,7 @@ fn a_lock_held_elsewhere_is_tried_every_10_s() {
 #[test]
 fn a_schedule_that_watches_looks_every_10_s_until_asked() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
 
     schedule.watch(start);
     assert_eq!(schedule.next(), Some((start + secs(10), Wake::Look)));
@@ -195,7 +204,7 @@ fn a_schedule_that_watches_looks_every_10_s_until_asked() {
 #[test]
 fn a_request_of_the_person_starts_the_count_of_what_is_left_again() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
     for _ in 0..11 {
         schedule.ran(start, true, false);
     }
@@ -209,7 +218,7 @@ fn a_request_of_the_person_starts_the_count_of_what_is_left_again() {
 #[test]
 fn a_flow_that_waits_is_tried_again_with_the_waits_of_a_failure() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
 
     for seconds in [5, 10, 20] {
         schedule.flows_wait(start, true);
@@ -242,7 +251,7 @@ fn a_flow_that_waits_does_not_hurry_the_try_after_a_failure() {
 #[test]
 fn a_join_poll_is_kept_through_a_halt_and_goes_before_due_rounds() {
     let start = Instant::now();
-    let mut schedule = Schedule::new(start);
+    let mut schedule = listening(start);
     schedule.poll_join(Some(start + Duration::from_secs(2)));
     schedule.halt();
 
@@ -255,4 +264,104 @@ fn a_join_poll_is_kept_through_a_halt_and_goes_before_due_rounds() {
     assert!(schedule.join_is_due(start + Duration::from_secs(5)));
     schedule.poll_join(None);
     assert_eq!(schedule.next(), Some((start, Wake::Run)));
+}
+
+/// Of a schedule whose stream is not open.
+fn stream_due(schedule: &Schedule) -> Option<Instant> {
+    match schedule.next() {
+        Some((at, Wake::Listen)) => Some(at),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_stream_is_asked_for_once_a_round_ended_well_and_runs_one_when_it_opens() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
+    schedule.ran(start, false, false);
+    assert_eq!(schedule.next(), Some((start, Wake::Listen)));
+
+    schedule.stream_asked(start);
+    assert_eq!(schedule.next(), Some((start + secs(1), Wake::Poll)));
+    schedule.stream_opened(start);
+
+    assert_eq!(schedule.next(), Some((start, Wake::Run)));
+}
+
+#[test]
+fn a_stream_that_told_something_is_opened_again_at_once_but_2_s_after_the_last() {
+    let start = Instant::now();
+
+    for (ended, again) in [(20, 20), (2, 2), (1, 2), (0, 2)] {
+        let mut schedule = idle(start);
+        schedule.stream_ended(start + secs(ended), StreamEnd::Told);
+        schedule.polled(start + secs(60));
+        assert_eq!(stream_due(&schedule), Some(start + secs(again)), "{ended}");
+    }
+}
+
+#[test]
+fn a_stream_that_fails_or_ends_at_once_is_asked_for_ever_later() {
+    let start = Instant::now();
+
+    for end in [StreamEnd::Failed(None), StreamEnd::Quiet] {
+        let mut schedule = idle(start);
+        for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+            schedule.stream_ended(start, end);
+            schedule.ran(start + secs(600), false, false);
+            assert_eq!(stream_due(&schedule), Some(start + secs(seconds)));
+            schedule.stream_asked(start);
+        }
+
+        schedule.stream_ended(start + secs(25), StreamEnd::Quiet);
+        assert_eq!(stream_due(&schedule), Some(start + secs(25)));
+        schedule.stream_asked(start);
+        schedule.stream_ended(start, StreamEnd::Failed(Some(secs(70))));
+        assert_eq!(stream_due(&schedule), Some(start + secs(70)));
+    }
+}
+
+#[test]
+fn a_stream_does_not_hurry_a_retry_nor_what_makes_no_progress() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+    schedule.failed(start, Some(secs(50)));
+    schedule.stream_ended(start, StreamEnd::Told);
+    assert_eq!(schedule.next(), Some((start + secs(50), Wake::Run)));
+    schedule.stream_opened(start);
+    assert_eq!(schedule.next(), Some((start + secs(50), Wake::Run)));
+
+    let mut schedule = listening(start);
+    for _ in 0..11 {
+        schedule.ran(start, true, false);
+    }
+    schedule.stream_opened(start);
+    assert_eq!(next_run(&mut schedule, start), Some(start + secs(5)));
+}
+
+#[test]
+fn a_halted_schedule_opens_no_stream() {
+    let start = Instant::now();
+    let mut schedule = Schedule::new(start);
+    schedule.ran(start, false, false);
+
+    schedule.halt();
+    assert_eq!(schedule.next(), None);
+    schedule.stream_opened(start);
+
+    assert_eq!(schedule.next(), None);
+}
+
+#[test]
+fn a_stream_that_is_open_outlives_a_halt() {
+    let start = Instant::now();
+    let mut schedule = idle(start);
+
+    schedule.halt();
+    schedule.account_gone(start);
+    schedule.asked(start + secs(5));
+    schedule.ran(start + secs(5), false, false);
+
+    assert_eq!(schedule.next(), Some((start + secs(6), Wake::Poll)));
 }

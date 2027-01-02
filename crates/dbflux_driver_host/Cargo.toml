@@ -20,6 +20,9 @@ serde_json.workspace = true
 uuid.workspace = true
 log.workspace = true
 
+[dev-dependencies]
+dbflux_test_support.workspace = true
+
 [features]
 sqlite = ["dbflux_driver_sqlite"]
 postgres = ["dbflux_driver_postgres"]

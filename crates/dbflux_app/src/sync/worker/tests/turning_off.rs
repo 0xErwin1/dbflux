@@ -40,9 +40,9 @@ fn assert_off(rig: &Rig) {
     assert_eq!(rig.gate(), GateState::Open);
     assert!(rig.keyring.is_empty());
     assert!(rig.lock_is_free());
-    let before = rig.world.requests();
+    let before = (rig.world.requests(), rig.world.streams());
     rig.advance(secs(3600));
-    assert_eq!(rig.world.requests(), before);
+    assert_eq!((rig.world.requests(), rig.world.streams()), before);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! A signed-in client: the routes that need a session.
 
+mod events;
 mod routes;
 mod sign_in;
 
@@ -12,6 +13,8 @@ use dbflux_sync_crypto::{DeviceKeys, RecoveryKeys};
 use dbflux_sync_protocol::{AccountId, DeviceId};
 
 use crate::client::{Client, Token};
+
+pub use events::{Listener, Listening};
 
 /// Who signs the logins of a session.
 pub enum SignerKeys {
