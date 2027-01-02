@@ -30,12 +30,14 @@ use dbflux_components::modals::ModalFocus;
 use dbflux_components::saved_chart::{SavedChartRefreshPolicy, TimeRangePreset};
 use dbflux_core::RefreshPolicy;
 use dbflux_ui_base::dashboard_manager::writes as dashboard_writes;
+use dbflux_ui_base::saved_chart_manager::watch::SavedChartsChanged;
 use dbflux_ui_base::toast::Toast;
 use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 use dbflux_ui_base::{AppStateChanged, AppStateEntity, DashboardPanel, DashboardPanelDraft};
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Pixels, Point, Subscription, Task, Window,
+    App, Context, Entity, EntityId, EventEmitter, FocusHandle, Pixels, Point, Subscription, Task,
+    Window,
 };
 use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
@@ -238,6 +240,16 @@ impl DashboardPanelSlot {
         }
     }
 
+    /// The entity that runs queries for this slot. Placeholders and dividers
+    /// have none.
+    fn running_entity(&self) -> Option<EntityId> {
+        match self {
+            Self::Loaded { panel, .. } => Some(panel.entity_id()),
+            Self::Inspector { entity, .. } => Some(entity.entity_id()),
+            Self::Orphan { .. } | Self::Divider { .. } => None,
+        }
+    }
+
     /// Returns the grid position, regardless of slot variant.
     pub fn grid_pos(&self) -> PanelGridPos {
         match self {
@@ -354,9 +366,10 @@ pub struct DashboardDocument {
     shared_time_range: Entity<TimeRangePanel>,
 
     // Concurrency control: bounded by PANEL_REEXEC_CAP.
-    // `inflight_reexec_count` counts panels currently executing.
+    // `inflight_reexecs` holds the panels asked to run that have not finished,
+    // by entity, since a slot index changes when a panel is removed.
     // `pending_reexec` holds slot indices (deduped) waiting for a free slot.
-    inflight_reexec_count: usize,
+    inflight_reexecs: HashSet<EntityId>,
     pending_reexec: VecDeque<usize>,
 
     // Background / focus state.
@@ -586,18 +599,17 @@ impl DashboardDocument {
         // to drain the semaphore queue. Inspector slots emit ExecutionFinished
         // from InspectorPanel::apply_result; without this subscription their
         // semaphore slots are never released.
-        for (idx, slot) in panel_slots.iter().enumerate() {
-            let slot_idx = idx;
+        for slot in &panel_slots {
             match slot {
                 DashboardPanelSlot::Loaded { panel, .. } => {
                     let sub = cx.subscribe(
                         panel,
-                        move |this: &mut Self,
-                              _panel,
-                              event: &super::handle::DocumentEvent,
-                              cx: &mut Context<Self>| {
+                        |this: &mut Self,
+                         panel,
+                         event: &super::handle::DocumentEvent,
+                         cx: &mut Context<Self>| {
                             if matches!(event, super::handle::DocumentEvent::ExecutionFinished) {
-                                this.on_panel_execution_finished(slot_idx, cx);
+                                this.on_panel_execution_finished(panel.entity_id(), cx);
                             }
                         },
                     );
@@ -606,12 +618,12 @@ impl DashboardDocument {
                 DashboardPanelSlot::Inspector { entity, .. } => {
                     let sub = cx.subscribe(
                         entity,
-                        move |this: &mut Self,
-                              _entity,
-                              event: &super::handle::DocumentEvent,
-                              cx: &mut Context<Self>| {
+                        |this: &mut Self,
+                         entity,
+                         event: &super::handle::DocumentEvent,
+                         cx: &mut Context<Self>| {
                             if matches!(event, super::handle::DocumentEvent::ExecutionFinished) {
-                                this.on_panel_execution_finished(slot_idx, cx);
+                                this.on_panel_execution_finished(entity.entity_id(), cx);
                             }
                         },
                     );
@@ -632,6 +644,15 @@ impl DashboardDocument {
                 cx.notify();
             });
         subscriptions.push(app_state_sub);
+
+        let saved_charts_sub = cx.subscribe(
+            &app_state,
+            |this: &mut Self, _, event: &SavedChartsChanged, cx| {
+                this.drop_panels_of_deleted_charts(&event.ids, cx);
+                this.follow_changed_charts(&event.ids, cx);
+            },
+        );
+        subscriptions.push(saved_charts_sub);
 
         // Build the toolbar refresh-policy dropdown. Items mirror
         // `REFRESH_POLICY_OPTIONS` exactly; the selected index reflects the
@@ -671,7 +692,7 @@ impl DashboardDocument {
             read_only,
             profile_id: None,
             shared_time_range,
-            inflight_reexec_count: 0,
+            inflight_reexecs: HashSet::new(),
             pending_reexec: VecDeque::new(),
             is_backgrounded: false,
             is_active_tab: true,
@@ -1022,10 +1043,10 @@ impl DashboardDocument {
 
     /// Request re-execution for a panel at slot index `slot_idx`.
     ///
-    /// If `inflight_reexec_count < PANEL_REEXEC_CAP`, the panel executes
-    /// immediately and the counter is incremented. Otherwise the slot index is
-    /// pushed onto `pending_reexec` (deduplicated so a fast-updating time range
-    /// does not grow the queue unboundedly).
+    /// While fewer than `PANEL_REEXEC_CAP` panels run, a visible panel runs at
+    /// once. Otherwise the slot index is pushed onto `pending_reexec` (deduplicated so
+    /// a fast-updating time range does not grow the queue unboundedly). A panel
+    /// that is already running starts again in the place it holds.
     ///
     /// If `is_backgrounded = true`, the request is queued and
     /// `pending_refresh_on_focus` is set; no execution occurs until
@@ -1039,27 +1060,83 @@ impl DashboardDocument {
             return;
         }
 
-        if self.inflight_reexec_count < PANEL_REEXEC_CAP {
-            self.inflight_reexec_count += 1;
-            self.dispatch_reexec(slot_idx, cx);
+        let hidden = self.collapse_view().0;
+        if self.may_start(slot_idx, &hidden) {
+            self.start_reexec(slot_idx, cx);
         } else if !self.pending_reexec.contains(&slot_idx) {
             self.pending_reexec.push_back(slot_idx);
         }
     }
 
-    /// Called when a panel emits `ExecutionFinished`.
+    /// Called when a panel emits `ExecutionFinished`, and when a panel that may
+    /// be running goes away.
     ///
-    /// Decrements the in-flight counter and dispatches the next queued panel
-    /// if one is waiting.
-    fn on_panel_execution_finished(&mut self, _finished_slot_idx: usize, cx: &mut Context<Self>) {
-        if self.inflight_reexec_count > 0 {
-            self.inflight_reexec_count -= 1;
+    /// Gives back the place the panel held, if any, and starts the next queued
+    /// panel when there is room.
+    fn on_panel_execution_finished(&mut self, panel: EntityId, cx: &mut Context<Self>) {
+        self.inflight_reexecs.remove(&panel);
+        if !self.pending_reexec.is_empty() {
+            let hidden = self.collapse_view().0;
+            self.start_next_queued(&hidden, cx);
+        }
+    }
+
+    /// Whether the panel at `slot_idx` may run now: there is room, or it holds a
+    /// place already. A panel in a collapsed section, one of `hidden`, waits,
+    /// because a panel starts its run when it is drawn.
+    fn may_start(&self, slot_idx: usize, hidden: &HashSet<usize>) -> bool {
+        if hidden.contains(&slot_idx) {
+            return false;
         }
 
-        if let Some(next_idx) = self.pending_reexec.pop_front() {
-            self.inflight_reexec_count += 1;
-            self.dispatch_reexec(next_idx, cx);
+        let holds_place = self
+            .panel_slots
+            .get(slot_idx)
+            .and_then(DashboardPanelSlot::running_entity)
+            .is_some_and(|panel| self.inflight_reexecs.contains(&panel));
+
+        holds_place || self.inflight_reexecs.len() < PANEL_REEXEC_CAP
+    }
+
+    /// Runs the panel at `slot_idx` and takes a place for it. A slot that runs
+    /// nothing takes none.
+    fn start_reexec(&mut self, slot_idx: usize, cx: &mut Context<Self>) {
+        let Some(panel) = self
+            .panel_slots
+            .get(slot_idx)
+            .and_then(DashboardPanelSlot::running_entity)
+        else {
+            return;
+        };
+
+        self.inflight_reexecs.insert(panel);
+        self.dispatch_reexec(slot_idx, cx);
+    }
+
+    /// Starts the queued panels that may run, unless the dashboard is in the
+    /// background.
+    fn start_queued(&mut self, cx: &mut Context<Self>) {
+        if self.is_backgrounded || self.pending_reexec.is_empty() {
+            return;
         }
+
+        let hidden = self.collapse_view().0;
+        while self.start_next_queued(&hidden, cx) {}
+    }
+
+    /// Starts the first queued panel that may run. `false` when none does.
+    fn start_next_queued(&mut self, hidden: &HashSet<usize>, cx: &mut Context<Self>) -> bool {
+        let next = self
+            .pending_reexec
+            .iter()
+            .position(|slot_idx| self.may_start(*slot_idx, hidden))
+            .and_then(|position| self.pending_reexec.remove(position));
+        let Some(slot_idx) = next else {
+            return false;
+        };
+
+        self.start_reexec(slot_idx, cx);
+        true
     }
 
     /// Dispatch a re-execute request to the panel at slot `slot_idx`.
@@ -1099,13 +1176,7 @@ impl DashboardDocument {
         self.pending_refresh_on_focus = false;
 
         // Drain from the pending queue up to the current available capacity.
-        while self.inflight_reexec_count < PANEL_REEXEC_CAP {
-            let Some(next_idx) = self.pending_reexec.pop_front() else {
-                break;
-            };
-            self.inflight_reexec_count += 1;
-            self.dispatch_reexec(next_idx, cx);
-        }
+        self.start_queued(cx);
     }
 
     /// Mark the dashboard as backgrounded (`true`) or foregrounded (`false`).
@@ -1304,6 +1375,9 @@ impl DashboardDocument {
             if let Some(position) = found {
                 self.panel_slots.remove(position);
                 self.shift_indexes_after_removal(removed_at, cx);
+                if let Some(panel) = removed.running_entity() {
+                    self.on_panel_execution_finished(panel, cx);
+                }
             } else if self.focused_panel_index == Some(panel_index) {
                 self.focused_panel_index = None;
             }
@@ -1322,6 +1396,12 @@ impl DashboardDocument {
     fn shift_indexes_after_removal(&mut self, removed_at: u32, cx: &mut Context<Self>) {
         self.focused_panel_index = shifted_index(self.focused_panel_index, removed_at);
         self.entered_panel = shifted_index(self.entered_panel, removed_at);
+        self.pending_reexec = self
+            .pending_reexec
+            .iter()
+            .filter_map(|slot_idx| shifted_index(u32::try_from(*slot_idx).ok(), removed_at))
+            .map(|slot_idx| slot_idx as usize)
+            .collect();
 
         if let Some(configured) = self.pending_configure_panel_index {
             let shifted = u32::try_from(configured)
@@ -2195,6 +2275,61 @@ impl DashboardDocument {
         }
     }
 
+    /// Brings the panels of `changed` charts up to their stored definition and
+    /// queues a run of those with a new query.
+    fn follow_changed_charts(&mut self, changed: &[Uuid], cx: &mut Context<Self>) {
+        for slot_idx in 0..self.panel_slots.len() {
+            let Some(DashboardPanelSlot::Loaded { panel, .. }) = self.panel_slots.get(slot_idx)
+            else {
+                continue;
+            };
+
+            let needs_run = panel
+                .clone()
+                .update(cx, |panel, cx| panel.follow_saved_chart(changed, cx));
+            if needs_run {
+                self.request_reexec_for_slot(slot_idx, cx);
+            }
+        }
+    }
+
+    /// Turns the panels whose chart is among `changed` and no longer stored
+    /// into placeholders.
+    fn drop_panels_of_deleted_charts(&mut self, changed: &[Uuid], cx: &mut Context<Self>) {
+        for slot_idx in 0..self.panel_slots.len() {
+            let Some(DashboardPanelSlot::Loaded {
+                panel, grid_pos, ..
+            }) = self.panel_slots.get(slot_idx)
+            else {
+                continue;
+            };
+            let document = panel.read(cx);
+            let Some(saved_chart_id) = document.saved_chart_id().filter(|id| {
+                changed.contains(id)
+                    && self
+                        .app_state
+                        .read(cx)
+                        .saved_charts
+                        .chart_by_id(*id)
+                        .is_none()
+            }) else {
+                continue;
+            };
+
+            let panel = panel.entity_id();
+            let grid_pos = *grid_pos;
+            if let Some(slot) = self.panel_slots.get_mut(slot_idx) {
+                *slot = DashboardPanelSlot::Orphan {
+                    saved_chart_id,
+                    grid_pos,
+                };
+            }
+            self.pending_reexec.retain(|queued| *queued != slot_idx);
+            self.on_panel_execution_finished(panel, cx);
+            cx.notify();
+        }
+    }
+
     /// Reconcile `panel_slots` with the manager's authoritative panel list.
     ///
     /// Called from the render loop when `pending_panels_sync` is set (triggered
@@ -2309,15 +2444,11 @@ impl DashboardDocument {
                         .new(|cx| InspectorPanel::new(profile_id, metric_id, app_state_inner, cx));
                     inspector_entity.update(cx, |p, _cx| p.defer_initial_exec());
 
-                    let slot_idx = self.panel_slots.len();
                     let sub = cx.subscribe(
                         &inspector_entity,
-                        move |this: &mut Self,
-                              _panel,
-                              event: &DocumentEvent,
-                              cx: &mut Context<Self>| {
+                        |this: &mut Self, panel, event: &DocumentEvent, cx: &mut Context<Self>| {
                             if matches!(event, DocumentEvent::ExecutionFinished) {
-                                this.on_panel_execution_finished(slot_idx, cx);
+                                this.on_panel_execution_finished(panel.entity_id(), cx);
                             }
                         },
                     );
@@ -2384,17 +2515,12 @@ impl DashboardDocument {
                     });
 
                     // Subscribe the new panel to ExecutionFinished for the
-                    // semaphore. The slot index is the position the panel
-                    // will occupy after the push below.
-                    let slot_idx = self.panel_slots.len();
+                    // semaphore.
                     let sub = cx.subscribe(
                         &panel_entity,
-                        move |this: &mut Self,
-                              _panel,
-                              event: &DocumentEvent,
-                              cx: &mut Context<Self>| {
+                        |this: &mut Self, panel, event: &DocumentEvent, cx: &mut Context<Self>| {
                             if matches!(event, DocumentEvent::ExecutionFinished) {
-                                this.on_panel_execution_finished(slot_idx, cx);
+                                this.on_panel_execution_finished(panel.entity_id(), cx);
                             }
                         },
                     );
@@ -2474,7 +2600,7 @@ impl DashboardDocument {
     }
 
     pub fn inflight_reexec_count_for_testing(&self) -> usize {
-        self.inflight_reexec_count
+        self.inflight_reexecs.len()
     }
 
     /// Returns the number of queued pending re-executions (for testing).
@@ -2515,6 +2641,7 @@ fn shifted_index(index: Option<u32>, removed_at: u32) -> Option<u32> {
 mod tests {
     use super::*;
 
+    mod saved_chart_changes;
     mod writes;
 
     /// F.2 — `PANEL_REEXEC_CAP` must equal 4.

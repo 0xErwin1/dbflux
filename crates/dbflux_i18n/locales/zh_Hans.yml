@@ -5896,6 +5896,21 @@ settings:
       preview_mutation:
         name: 预览变更
         description: 试执行写入 / 删除查询并报告受影响的行
+      list_saved_charts:
+        name: 列出已保存图表
+        description: 列出某个连接的已保存图表
+      get_saved_chart:
+        name: 查看已保存图表
+        description: 读取已保存图表的定义
+      create_saved_chart:
+        name: 创建已保存图表
+        description: 基于只读查询保存新图表
+      update_saved_chart:
+        name: 更新已保存图表
+        description: 修改自读取后未发生变化的已保存图表
+      delete_saved_chart:
+        name: 删除已保存图表
+        description: 删除自读取后未发生变化的已保存图表
       list_scripts:
         name: 列出脚本
         description: 列出脚本目录中的已保存脚本
@@ -5964,6 +5979,7 @@ settings:
       discovery: 发现
       schema: Schema
       query: 查询
+      charts: 已保存图表
       scripts: 脚本
       approval: 审批
       audit: 审计

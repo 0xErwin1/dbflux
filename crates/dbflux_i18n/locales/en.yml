@@ -5896,6 +5896,21 @@ settings:
       preview_mutation:
         name: Preview Mutation
         description: Dry-run a write/delete query and report affected rows
+      list_saved_charts:
+        name: List Saved Charts
+        description: List the saved charts of a connection
+      get_saved_chart:
+        name: Get Saved Chart
+        description: Read the definition of a saved chart
+      create_saved_chart:
+        name: Create Saved Chart
+        description: Save a new chart over a read-only query
+      update_saved_chart:
+        name: Update Saved Chart
+        description: Change a saved chart that has not changed since it was read
+      delete_saved_chart:
+        name: Delete Saved Chart
+        description: Delete a saved chart that has not changed since it was read
       list_scripts:
         name: List Scripts
         description: List saved scripts in the scripts directory
@@ -5964,6 +5979,7 @@ settings:
       discovery: Discovery
       schema: Schema
       query: Query
+      charts: Saved charts
       scripts: Scripts
       approval: Approval
       audit: Audit

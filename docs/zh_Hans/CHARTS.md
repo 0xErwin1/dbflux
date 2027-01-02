@@ -100,6 +100,15 @@ DBFlux 可以将查询结果转换为图表。图表引擎完全不依赖特定�
 - `Query` 来源通过 `ChartDocument::from_saved` 打开一个独立的 `ChartDocument`。`from_saved` 与 `validate_saved_source` 会拒绝 `Collection` 来源；工作区会在分配实体前先对来源进行校验。
 - `Collection` 来源不会打开 `ChartDocument`；它们会通过 `open_collection_document` 以图表模式重新打开底层的 `DataDocument`。
 
+图表文档以已保存的图表类型和列打开。只有当查询结果包含所有已保存的列时才会使用它们，
+否则应用会从结果中检测列。`dbflux mcp` 保存代理发送的列索引时，不会对照结果进行检查。应用每两秒检查一次数据库，查找由其他进程
+（例如 `dbflux mcp`）创建、更改或删除的已保存图表，因此列表、已打开的图表文档和
+仪表板面板无需重新打开即可反映这些变化。已打开的文档会保留尚未保存的图表类型、
+列选择和数据源。当其图表被删除时，文档保持打开，使用该图表的仪表板面板显示为占位符。
+
+应用保存时不比较版本。如果应用在这两秒内尚未获取外部更改就保存了图表，则会覆盖该更改。
+保存已被其他进程删除的图表会重新创建该图表。
+
 ### 去重
 
 已打开的图表文档通过 `crates/dbflux_ui_document/src/dedup.rs` 中的 `DocumentKey::Chart { saved_chart_id: Uuid }` 变体进行去重。在打开已保存的图表前，`open_saved_chart` 会调用 `tab_manager.find_by_key(&DocumentKey::Chart { ... })`，并激活已有的标签页，而不是打开重复的标签页。通过临时性的“将此查询制作成图表”操作创建的图表文档尚未关联到已保存的 ID，因此在保存之前不会被去重。

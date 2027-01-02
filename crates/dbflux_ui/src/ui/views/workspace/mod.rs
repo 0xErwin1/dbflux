@@ -469,6 +469,8 @@ pub struct Workspace {
     /// status bar while the approvals tab is closed.
     #[cfg(feature = "mcp")]
     _machine_approvals: gpui::AnyEntity,
+    /// Keeps the saved charts in step with what other processes write.
+    _saved_chart_watch_task: Task<()>,
     /// Poll of the approval queue that raises those alerts.
     #[cfg(feature = "mcp")]
     _approval_alert_task: Option<Task<()>>,
@@ -2068,6 +2070,9 @@ impl Workspace {
         #[cfg(feature = "mcp")]
         let machine_approvals_state = app_state.clone();
 
+        let saved_chart_watch_task =
+            dbflux_ui_base::saved_chart_manager::watch::watch_saved_charts(&app_state, cx);
+
         let mut workspace = Self {
             app_state,
             sidebar,
@@ -2137,6 +2142,7 @@ impl Workspace {
                 machine_approvals_state,
                 cx,
             ),
+            _saved_chart_watch_task: saved_chart_watch_task,
             #[cfg(feature = "mcp")]
             _approval_alert_task: None,
             #[cfg(feature = "mcp")]

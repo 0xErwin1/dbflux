@@ -175,6 +175,11 @@ impl ChangeTracking {
         Self { conn }
     }
 
+    /// Opens the tracking of an existing database on a connection of its own.
+    pub fn open(database: &Path) -> Result<Self, StorageError> {
+        Ok(Self::new(crate::sqlite::open_database(database)?))
+    }
+
     /// The database file the connection is on.
     pub(crate) fn database(&self) -> Option<&Path> {
         self.conn

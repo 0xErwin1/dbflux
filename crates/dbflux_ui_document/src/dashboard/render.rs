@@ -60,6 +60,9 @@ impl Render for DashboardDocument {
             let _ = self.reconcile_panels_from_manager(window, cx);
         }
 
+        // A panel queued in a collapsed section can start once it is shown.
+        self.start_queued(cx);
+
         // First render after construction: install the auto-refresh timer
         // for the persisted policy. The constructor can't spawn a task while
         // `Self` is still being built.

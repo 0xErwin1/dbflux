@@ -27,6 +27,12 @@ pub const CANONICAL_V1_TOOLS: &[&str] = &[
     "list_root_sections",
     "list_root_section_items",
     "run_root_section_action",
+    // Saved charts of a connection
+    "list_saved_charts",
+    "get_saved_chart",
+    "create_saved_chart",
+    "update_saved_chart",
+    "delete_saved_chart",
     // Read operations
     "select_data",
     "count_records",

@@ -9,6 +9,7 @@
 //! - `approval`: Approval flow for pending executions
 //! - `audit`: Audit log querying and export
 //! - `root_section`: Driver-declared root sections and their item actions
+//! - `saved_charts`: Saved charts of a connection
 
 pub mod approval;
 pub mod audit;
@@ -20,6 +21,7 @@ pub(crate) mod not_found;
 pub mod query;
 pub mod read;
 pub mod root_section;
+pub mod saved_charts;
 pub mod schema;
 pub mod scripts;
 pub mod write;
@@ -44,6 +46,10 @@ pub use read::{
 };
 pub use root_section::{
     ListRootSectionItemsParams, ListRootSectionsParams, RunRootSectionActionParams,
+};
+pub use saved_charts::{
+    CreateSavedChartParams, DeleteSavedChartParams, GetSavedChartParams, ListSavedChartsParams,
+    UpdateSavedChartParams,
 };
 pub use scripts::{
     CreateScriptParams, DELETE_CONFIRMATION_ERROR, DeleteScriptParams, ExecuteScriptParams,

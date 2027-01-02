@@ -216,6 +216,10 @@ async fn a_switched_link_serves_mcp_lists_no_approval_tools_and_refuses_them() {
     assert!(!names.contains(&"approve_execution"), "{names:?}");
     assert!(!names.contains(&"reject_execution"), "{names:?}");
     assert!(names.contains(&"list_connections"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.contains("saved_chart")),
+        "a headless server has no interface for charts: {names:?}"
+    );
 
     let refused = call_tool(
         &mut peer,

@@ -105,6 +105,11 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 | 根分区 | `list_root_sections` | metadata | 列出连接声明的根分区（目前是对象存储的存储桶），以及每个分区提供的条目操作及其分类 |
 | 根分区 | `list_root_section_items` | metadata | 返回某个分区条目的一页。把上一页的 `next_page_token` 作为 `page_token` 传入；`null` 表示最后一页 |
 | 根分区 | `run_root_section_action` | 由该操作声明 | 执行某个已声明的条目操作，例如删除存储桶。策略引擎评估的就是驱动程序为该操作声明的分类 |
+| 已保存图表 | `list_saved_charts` | metadata | 列出某个连接的已保存图表 |
+| 已保存图表 | `get_saved_chart` | read | 读取一个图表的定义及其 `updated_at` 版本 |
+| 已保存图表 | `create_saved_chart` | write | 基于只读查询保存新图表 |
+| 已保存图表 | `update_saved_chart` | write | 基于读取时的版本修改图表 |
+| 已保存图表 | `delete_saved_chart` | destructive | 基于读取时的版本删除图表 |
 | 读取 | `select_data` | read | 对表或集合执行结构化的 SELECT。与其他表的 `joins` 在声明支持 join 的驱动程序上执行；文档型、键值型以及其他未声明支持的驱动程序会返回明确的错误。`on` 条件只接受用 `AND` 连接的列比较。使用 join 时，在会从生成的查询中去掉 schema 的连接（SQLite、Turso）上使用带 schema 限定的表、在未声明支持 `$ilike` 的驱动上使用 `$ilike`，以及 `order_by` 方向不是 `asc` 或 `desc`，都会被拒绝。SQL Server 也能执行 join，其行数限制会生成为 `OFFSET … FETCH`；join 测试在 SQLite 上运行 |
 | 读取 | `count_records` | read | 返回目标的行数/文档数 |
 | 读取 | `aggregate_data` | read | 运行只读的聚合管道 |
@@ -152,6 +157,16 @@ dbflux mcp --client-id <id> [--config-dir <path>]
 
 - `estimate_query_cost`
 - `get_execution_status`
+
+### 已保存图表
+
+已保存图表属于某一个连接。所有图表工具都接收 `connection_id`，因此适用该连接的策略；其他连接的图表会像不存在的图表一样作答。
+
+- **只接受读取查询。** 图表每次刷新都会重新运行其查询，因此 `create_saved_chart` 和 `update_saved_chart` 会拒绝按该连接的查询语言未归类为 `metadata` 或 `read` 的查询，且不保存任何内容。
+- **列以索引表示。** `x_column` 和 `y_columns` 是查询结果中从零开始的位置。`y_columns` 中每列只能出现一次，且不能包含 `x_column`。
+- **版本。** `update_saved_chart` 和 `delete_saved_chart` 接收 `base_version`，即读取图表时它的 `updated_at`。如果此后图表发生了变化（例如在应用中），调用会被拒绝。请重新读取后再试。
+- **其他数据源。** 基于集合或指标的图表可以列出、读取、删除和重命名。只有查询图表可以创建或重新定义。
+- **无界面服务器。** 它没有可显示图表的界面，因此既不列出也不运行这些工具。
 
 ## 5. 执行类别
 
@@ -278,8 +293,8 @@ MCP 服务器在每次调用时都会从 `dbflux.db` 读取该设置，因此在
 
 | ID | Allow | Ask | 范围 |
 |---|---|---|---|
-| `builtin/read-only` | metadata, read | — | 所有发现与 Schema 工具；只读查询与预览工具；脚本列出/获取；审计读取工具 |
-| `builtin/write` | metadata, read | write | 所有只读工具，加上具备写入能力的脚本，以及请求/审批提交流程 |
+| `builtin/read-only` | metadata, read | — | 所有发现与 Schema 工具；只读查询与预览工具；脚本列出/获取；已保存图表列出/读取；审计读取工具 |
+| `builtin/write` | metadata, read | write | 所有只读工具，加上已保存图表的创建/更新、具备写入能力的脚本，以及请求/审批提交流程 |
 | `builtin/admin` | metadata, read | write, destructive, admin_safe, admin, admin_destructive | 除 `approve_execution` 与 `reject_execution` 之外的全部标准工具 |
 
 内置策略未列出的类别均被拒绝。

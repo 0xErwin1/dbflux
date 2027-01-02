@@ -105,6 +105,11 @@ All six layers run inside the server process on every `tools/call` request. None
 | Root Sections | `list_root_sections` | metadata | List the root sections the connection declares (object-storage buckets today), with the item actions each offers and their classifications |
 | Root Sections | `list_root_section_items` | metadata | Return one page of a section's items. Pass `page_token` from the previous `next_page_token`; `null` means the last page |
 | Root Sections | `run_root_section_action` | declared by the action | Run one declared item action, for example deleting a bucket. The classification the driver declared for that action is the one the policy engine evaluates |
+| Saved Charts | `list_saved_charts` | metadata | List the saved charts of a connection |
+| Saved Charts | `get_saved_chart` | read | Read the definition of one chart, with its `updated_at` version |
+| Saved Charts | `create_saved_chart` | write | Save a new chart over a read-only query |
+| Saved Charts | `update_saved_chart` | write | Change a chart, based on the version it was read at |
+| Saved Charts | `delete_saved_chart` | destructive | Delete a chart, based on the version it was read at |
 | Read | `select_data` | read | Execute a structured SELECT against a table or collection. `joins` to other tables run on drivers that declare join support; document, key-value and other drivers that do not declare it return an explicit error. The `on` condition accepts only column comparisons joined by `AND`. With joins, a schema-qualified table on connections that drop the schema (SQLite, Turso), `$ilike` on drivers that do not declare it and an `order_by` direction other than `asc` or `desc` are refused. SQL Server runs joins too, with its row limit rendered as `OFFSET … FETCH`; the join tests run on SQLite |
 | Read | `count_records` | read | Return a row/document count for a target |
 | Read | `aggregate_data` | read | Run a read-only aggregation pipeline |
@@ -152,6 +157,16 @@ Deferred tools (explicitly rejected at request time in v1):
 
 - `estimate_query_cost`
 - `get_execution_status`
+
+### Saved charts
+
+A saved chart belongs to one connection. Every chart tool takes `connection_id`, so that connection's policy applies, and a chart of another connection is answered like a missing one.
+
+- **Only read queries.** A chart runs its query again on every refresh, so `create_saved_chart` and `update_saved_chart` refuse a query that does not classify as `metadata` or `read` in the connection's query language. Nothing is stored.
+- **Columns are indexes.** `x_column` and `y_columns` are zero-based positions in the query result. `y_columns` names each column once and leaves out `x_column`.
+- **Versions.** `update_saved_chart` and `delete_saved_chart` take `base_version`, the `updated_at` the chart had when it was read. If the chart changed since, for example in the app, the call is refused. Read it again and retry.
+- **Other sources.** Charts over a collection or a metric can be listed, read, deleted and renamed. Only query charts can be created or redefined.
+- **Headless server.** It has no interface to show charts, so it neither lists nor runs these tools.
 
 ## 5. Execution Classes
 
@@ -290,8 +305,8 @@ Reading is allowed by default and every mutating class a built-in grants asks fo
 
 | ID | Allow | Ask | Scope |
 |----|-------|-----|-------|
-| `builtin/read-only` | metadata, read | — | All discovery + schema tools; read-only query and preview tools; script listing/get; audit read tools |
-| `builtin/write` | metadata, read | write | All read-only tools plus write-capable script and request/approval-submission flows |
+| `builtin/read-only` | metadata, read | — | All discovery + schema tools; read-only query and preview tools; script listing/get; saved chart list/get; audit read tools |
+| `builtin/write` | metadata, read | write | All read-only tools plus saved chart create/update, write-capable script and request/approval-submission flows |
 | `builtin/admin` | metadata, read | write, destructive, admin_safe, admin, admin_destructive | All canonical tools except `approve_execution` and `reject_execution` |
 
 Classes a built-in does not list are denied.

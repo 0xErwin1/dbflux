@@ -2008,6 +2008,7 @@ impl DbFluxServer {
                 + Self::query_router()
                 + Self::read_router()
                 + Self::root_section_router()
+                + Self::saved_charts_router()
                 + Self::write_router()
                 + Self::destructive_router()
                 + Self::ddl_router()
@@ -2686,6 +2687,11 @@ impl ServerHandler for DbFluxServer {
         if self.state.is_operator_link() {
             tools.retain(|tool| {
                 !matches!(tool.name.as_ref(), "approve_execution" | "reject_execution")
+            });
+        }
+        if crate::tools::saved_charts::is_headless(&self.state) {
+            tools.retain(|tool| {
+                !crate::tools::saved_charts::SAVED_CHART_TOOLS.contains(&tool.name.as_ref())
             });
         }
         Ok(ListToolsResult {

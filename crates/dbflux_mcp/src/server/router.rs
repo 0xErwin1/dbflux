@@ -6,6 +6,7 @@ pub enum RouteTarget {
     Schema,
     Query,
     Scripts,
+    SavedCharts,
     Approval,
     Audit,
 }
@@ -20,6 +21,8 @@ pub fn route_tool(tool_id: &str) -> Result<RouteTarget, ToolCatalogError> {
         "select_data" | "explain_query" | "preview_mutation" => RouteTarget::Query,
         "list_scripts" | "get_script" | "create_script" | "update_script" | "delete_script"
         | "run_script" => RouteTarget::Scripts,
+        "list_saved_charts" | "get_saved_chart" | "create_saved_chart" | "update_saved_chart"
+        | "delete_saved_chart" => RouteTarget::SavedCharts,
         "request_execution"
         | "list_pending_executions"
         | "get_pending_execution"

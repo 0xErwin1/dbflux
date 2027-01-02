@@ -482,3 +482,29 @@ async fn the_execution_event_records_the_environment_and_the_warning() {
     assert_eq!(details["environment_rule"], "warn_only");
     assert_eq!(details["environment_decision"], "warn");
 }
+
+/// The gate that runs before a connection opens records its refusal with the
+/// same environment facts as the full authorization.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gate_records_the_environment_the_rule_and_the_refusal() {
+    let fixture = fixture("read_only", None, true).await;
+
+    let error = GovernanceMiddleware::new(fixture.state.clone())
+        .refuse_before_connect(
+            TOOL,
+            &fixture.connection_id,
+            &[ExecutionClassification::Write],
+        )
+        .await
+        .expect_err("the gate refuses the write");
+    assert_eq!(
+        error.data,
+        Some(serde_json::json!({ "code": ENVIRONMENT_RULE_REFUSED_CODE }))
+    );
+
+    let details = authorization_details(&fixture).await;
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["environment_name"], "Pre-prod");
+    assert_eq!(details[0]["environment_rule"], "read_only");
+    assert_eq!(details[0]["environment_decision"], "refuse");
+}

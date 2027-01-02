@@ -3346,6 +3346,7 @@ dependencies = [
  "dbflux_app",
  "dbflux_audit",
  "dbflux_cli",
+ "dbflux_components",
  "dbflux_core",
  "dbflux_driver_ipc",
  "dbflux_i18n",
@@ -3368,6 +3369,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

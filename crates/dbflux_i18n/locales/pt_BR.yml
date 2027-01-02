@@ -6059,6 +6059,21 @@ settings:
       preview_mutation:
         name: Pré-visualizar alteração
         description: Simula uma consulta de escrita/exclusão e informa as linhas afetadas
+      list_saved_charts:
+        name: Listar gráficos salvos
+        description: Lista os gráficos salvos de uma conexão
+      get_saved_chart:
+        name: Ver gráfico salvo
+        description: Lê a definição de um gráfico salvo
+      create_saved_chart:
+        name: Criar gráfico salvo
+        description: Salva um novo gráfico sobre uma consulta somente leitura
+      update_saved_chart:
+        name: Atualizar gráfico salvo
+        description: Altera um gráfico salvo que não mudou desde a leitura
+      delete_saved_chart:
+        name: Excluir gráfico salvo
+        description: Exclui um gráfico salvo que não mudou desde a leitura
       list_scripts:
         name: Listar scripts
         description: Lista os scripts salvos no diretório de scripts
@@ -6127,6 +6142,7 @@ settings:
       discovery: Descoberta
       schema: Schema
       query: Consulta
+      charts: Gráficos salvos
       scripts: Scripts
       approval: Aprovação
       audit: Auditoria

@@ -358,11 +358,13 @@ impl GovernanceMiddleware {
     /// PreConnect hooks and reads the keyring).
     ///
     /// It checks, without connecting, that the client is trusted, that MCP is
-    /// enabled for the connection and that the policy does not deny `tool_id`
-    /// at every one of `classifications`: the classes the call may turn out to
-    /// have, as the tool cannot know the exact one yet. A refusal is recorded
+    /// enabled for the connection and that `tool_id` is not denied at every one
+    /// of `classifications`, by the policy, a read-only connection or its
+    /// environment rule: the classes the call may turn out to have, as the tool
+    /// cannot know the exact one yet. A refusal is recorded
     /// as the same denied `mcp_authorize` event the full authorization records,
-    /// carrying the first of `classifications`. A call that passes records
+    /// carrying the first of `classifications` that the policy did not deny, or
+    /// the first of all when it denied every one. A call that passes records
     /// nothing: it is authorized again, with its exact classification and the
     /// approval flow, once the tool has what it needs. A policy that routes the
     /// call to approval passes here for the same reason; nothing is queued by
@@ -410,8 +412,8 @@ impl GovernanceMiddleware {
         // The policy is evaluated only for a client and connection that already
         // pass: a refusal for trust or MCP must be audited even when the policy
         // cannot be evaluated (a stale binding to a deleted role).
+        let mut allowed_by_policy = Vec::new();
         if trusted && mcp_enabled_for_connection {
-            let mut every_class_denied = true;
             for classification in classifications {
                 let decision = policy_engine
                     .evaluate(&dbflux_policy::PolicyEvaluationRequest {
@@ -426,13 +428,33 @@ impl GovernanceMiddleware {
                     .map_err(|e| {
                         McpError::internal_error(format!("Authorization error: {}", e), None)
                     })?;
-                every_class_denied &= matches!(decision, dbflux_policy::PolicyDecision::Deny(_));
-            }
-
-            if !every_class_denied {
-                return Ok(());
+                if !matches!(decision, dbflux_policy::PolicyDecision::Deny(_)) {
+                    allowed_by_policy.push(*classification);
+                }
             }
         }
+        drop(runtime);
+
+        // A call the policy denies anyway keeps that refusal.
+        let refusal = if allowed_by_policy.is_empty() {
+            ConnectionRefusal {
+                classification: first,
+                read_only_connection: false,
+                environment: crate::state::EnvironmentEvaluation {
+                    decision: dbflux_core::EnvironmentDecision::Allow,
+                    audit: environment,
+                },
+            }
+        } else {
+            match self
+                .connection_refusal(connection_id, &allowed_by_policy)
+                .await
+            {
+                Some(refusal) => refusal,
+                None => return Ok(()),
+            }
+        };
+        let runtime = self.state.runtime.read().await;
 
         let outcome = dbflux_mcp::server::authorization::authorize_request(
             &trusted_clients,
@@ -445,11 +467,11 @@ impl GovernanceMiddleware {
                 },
                 connection_id: connection_id.to_string(),
                 tool_id: tool_id.to_string(),
-                classification: first,
+                classification: refusal.classification,
                 mcp_enabled_for_connection,
-                read_only_connection: false,
-                environment_decision: dbflux_core::EnvironmentDecision::Allow,
-                environment,
+                read_only_connection: refusal.read_only_connection,
+                environment_decision: refusal.environment.decision,
+                environment: refusal.environment.audit,
                 correlation_id: None,
             },
             now_epoch_ms(),
@@ -457,6 +479,83 @@ impl GovernanceMiddleware {
         .map_err(|e| McpError::internal_error(format!("Authorization error: {}", e), None))?;
 
         Err(authorization_error(&outcome))
+    }
+
+    /// The refusal of a read-only connection or its environment rule when it
+    /// covers every one of `classifications`, for the first of them. `None`
+    /// lets the call continue. Each rule is read once, so the refusal and its
+    /// audit record come from the same evaluation.
+    async fn connection_refusal(
+        &self,
+        connection_id: &str,
+        classifications: &[ExecutionClassification],
+    ) -> Option<ConnectionRefusal> {
+        use dbflux_core::EnvironmentDecision;
+
+        let read_only_connection = self.state.is_read_only_connection(connection_id).await;
+        let mut first_refusal = None;
+
+        for classification in classifications.iter().copied() {
+            let environment = self
+                .state
+                .environment_evaluation(connection_id, classification)
+                .await;
+            let mutates = !matches!(
+                classification,
+                ExecutionClassification::Metadata | ExecutionClassification::Read
+            );
+            let refused_by_rule = matches!(
+                environment.decision,
+                EnvironmentDecision::Refuse(_) | EnvironmentDecision::ConfirmTyped
+            );
+            if !(read_only_connection && mutates) && !refused_by_rule {
+                return None;
+            }
+
+            first_refusal.get_or_insert(ConnectionRefusal {
+                classification,
+                read_only_connection,
+                environment,
+            });
+        }
+
+        first_refusal
+    }
+
+    /// Records a call its tool refused after the gate let it through and before
+    /// it was authorized, as the failed execution event of the tool, and gives
+    /// back the error to answer with.
+    pub async fn refuse_call(
+        &self,
+        tool_id: &str,
+        connection_id: &str,
+        classification: ExecutionClassification,
+        binding: &CallBinding,
+        error: McpError,
+    ) -> McpError {
+        let outcome = AuthorizationOutcome {
+            allowed: false,
+            deny_code: None,
+            deny_reason: None,
+            correlation_id: None,
+            actor_id: self.state.client_id.clone(),
+            pending_execution_id: None,
+            approved_execution_id: None,
+        };
+        let refused = Err(error.clone());
+        let audited = self
+            .audit_execution_with_details(
+                tool_id,
+                Some(connection_id),
+                classification,
+                &refused,
+                &outcome,
+                &AuditDetails::default(),
+                &binding.target,
+            )
+            .await;
+
+        audited.err().unwrap_or(error)
     }
 
     /// Runs the authorized handler and audits it. Under the `telemetry`
@@ -715,6 +814,14 @@ impl GovernanceMiddleware {
 
         Ok(())
     }
+}
+
+/// Why [`GovernanceMiddleware::refuse_before_connect`] stops a call its policy
+/// allows, with what the audit record of the refusal names.
+struct ConnectionRefusal {
+    classification: ExecutionClassification,
+    read_only_connection: bool,
+    environment: crate::state::EnvironmentEvaluation,
 }
 
 /// Every classification, from the least to the most privileged: what a call
