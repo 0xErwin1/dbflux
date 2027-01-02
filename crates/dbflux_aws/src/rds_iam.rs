@@ -75,11 +75,10 @@ async fn sign(
     endpoint: &TokenRequest<'_>,
     config: &aws_config::SdkConfig,
 ) -> Result<SecretString, DbError> {
-    // The SDK interpolates the username directly into the presigned URL's DBUser query parameter.
     let options = Config::builder()
         .hostname(endpoint.host)
         .port(u64::from(endpoint.port))
-        .username(urlencoding::encode(endpoint.user).as_ref())
+        .username(endpoint.user)
         .build()
         .map_err(|_| DbError::InvalidProfile("Invalid RDS IAM signing parameters.".into()))?;
     AuthTokenGenerator::new(options)
