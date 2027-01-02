@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_in_result, clippy::result_large_err)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
 use dbflux_core::{DbError, SecretStore, ssh_tunnel_secret_ref};
@@ -13,7 +13,7 @@ use dbflux_storage::{
 };
 use uuid::Uuid;
 
-use super::move_tunnel_secrets;
+use super::{move_tunnel_secrets, save_tunnel_secret};
 
 const SPACE: &str = "space-a";
 const SECRET: &str = "correct-horse-battery";
@@ -158,6 +158,12 @@ impl Device {
         self.tracking.secret_moves().expect("moves").len()
     }
 
+    fn save_secret(&self, store: &TestStore, number: u128, value: &str) {
+        let store: RwLock<Box<dyn SecretStore>> = RwLock::new(Box::new(store.clone()));
+        save_tunnel_secret(&self.runtime, &store, &id(number), &value.to_owned().into())
+            .expect("save the secret");
+    }
+
     fn sql(&self, sql: &str) {
         test_support::execute_batch(&self.runtime, sql).expect("sql");
     }
@@ -273,6 +279,56 @@ fn the_secret_that_moves_replaces_one_under_the_new_id() {
     store.put(id(1), SECRET);
     store.put(id(2), "older");
     device.rename(1, 2);
+
+    device.moves(&store);
+
+    assert_eq!(store.held(), [entry(2, SECRET)]);
+}
+
+#[test]
+fn a_password_saved_under_the_new_id_survives_a_retried_move() {
+    for failing in [Step::Get, Step::Set, Step::Delete] {
+        let device = Device::new();
+        let store = TestStore::default();
+        store.put(id(1), SECRET);
+        device.rename(1, 2);
+        store.fail(Some(failing));
+        move_tunnel_secrets(&device.tracking, &store).expect_err("the keyring refuses");
+        store.fail(None);
+
+        device.save_secret(&store, 2, "typed");
+        device.moves(&store);
+
+        assert_eq!(store.held(), [entry(2, "typed")], "{failing:?}");
+        assert_eq!(device.waiting(), 0);
+    }
+}
+
+#[test]
+fn a_password_saved_in_the_middle_of_a_chain_is_the_one_that_follows_it() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    device.save_secret(&store, 2, "typed");
+    device.rename(2, 3);
+
+    device.moves(&store);
+
+    assert_eq!(store.held(), [entry(3, "typed")]);
+}
+
+#[test]
+fn a_password_that_was_not_saved_leaves_the_move_waiting() {
+    let device = Device::new();
+    let store = TestStore::default();
+    store.put(id(1), SECRET);
+    device.rename(1, 2);
+    store.fail(Some(Step::Set));
+    let locked: RwLock<Box<dyn SecretStore>> = RwLock::new(Box::new(store.clone()));
+    save_tunnel_secret(&device.runtime, &locked, &id(2), &"typed".to_owned().into())
+        .expect_err("the keyring refuses");
+    store.fail(None);
 
     device.moves(&store);
 

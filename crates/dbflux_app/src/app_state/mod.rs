@@ -59,6 +59,7 @@ use crate::config_loader::EditableGlobalHook;
 use crate::history_manager_sqlite::{SavedQueriesRead, SavedQueriesReload};
 use crate::machine_links::{MachineUsage, SeenServers};
 use crate::rpc_services::ExternalDriverDiagnostic;
+use crate::sync::tunnel_secrets::save_tunnel_secret;
 
 pub use dbflux_core::{
     ApplyFetchOutcome, ConnectProfileParams, ConnectedProfile, DangerousQuerySuppressions,
@@ -1520,7 +1521,10 @@ impl AppState {
     }
 
     pub fn save_ssh_tunnel_secret(&self, tunnel: &SshTunnelProfile, secret: &SecretString) {
-        self.facade.secrets.save_ssh_tunnel_secret(tunnel, secret);
+        let store = self.facade.secrets.secret_store_arc();
+        if let Err(error) = save_tunnel_secret(&self.storage_runtime, &store, &tunnel.id, secret) {
+            log::error!("Failed to save SSH tunnel secret: {error}");
+        }
     }
 
     fn record_config_event(

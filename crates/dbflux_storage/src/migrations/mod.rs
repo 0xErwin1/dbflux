@@ -458,14 +458,14 @@ impl MigrationRegistry {
 /// before, so that they match the columns this build tracks when the migration
 /// drops one, and after, so that a rebuilt table has them again at commit.
 fn run_tracked(migration: &dyn Migration, tx: &Transaction) -> Result<(), MigrationError> {
-    let restore = || {
-        crate::change_tracking::restore_triggers_in(tx).map_err(|error| MigrationError::Failed {
-            name: migration.name().to_string(),
-            details: format!("change tracking: {error}"),
-        })
+    let failed = |error: StorageError| MigrationError::Failed {
+        name: migration.name().to_string(),
+        details: format!("change tracking: {error}"),
     };
+    let restore = || crate::change_tracking::restore_triggers_in(tx).map_err(failed);
 
     restore()?;
+    crate::change_tracking::renames::drop_triggers(tx).map_err(failed)?;
     migration.run(tx)?;
     restore()
 }

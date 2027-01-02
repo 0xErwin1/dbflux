@@ -786,3 +786,49 @@ fn a_profile_never_stored_is_audited_as_a_creation_when_it_is_retried() {
         ]
     );
 }
+
+#[test]
+fn a_reload_of_the_tunnels_keeps_the_one_chosen_for_a_connection_not_stored_yet() {
+    let mut state = Fixture::synchronous().state;
+    let tunnels = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in tunnels {
+        state.add_ssh_tunnel(SshTunnelProfile {
+            id,
+            name: id.to_string(),
+            config: SshTunnelConfig {
+                host: "bastion".to_string(),
+                port: 22,
+                user: "me".to_string(),
+                auth_method: SshAuthMethod::Password,
+                ssh_config_host: None,
+            },
+            save_secret: false,
+        });
+    }
+    let through = |id| {
+        Some(AccessKind::Ssh {
+            ssh_tunnel_profile_id: id,
+        })
+    };
+    let mut profile = ConnectionProfile::new("db", DbConfig::default_sqlite());
+    profile.access_kind = through(tunnels[0]);
+    let connection = profile.id;
+    state.add_profile_in_folder(profile, None);
+
+    for (held, unsaved, expected) in [
+        (tunnels[1], false, tunnels[0]),
+        (tunnels[1], true, tunnels[1]),
+        (Uuid::new_v4(), true, tunnels[0]),
+    ] {
+        state.facade.profiles.profiles[0].access_kind = through(held);
+        if unsaved {
+            state.access_writes.dirty_profiles.mark(connection, None);
+        }
+        let read = state.ssh_access_reload().read().expect("read");
+        assert!(state.apply_ssh_access(read));
+        assert_eq!(
+            state.facade.profiles.profiles[0].access_kind,
+            through(expected)
+        );
+    }
+}

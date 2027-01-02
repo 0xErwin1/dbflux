@@ -466,6 +466,8 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
     match stored_format(conn)? {
         Some(1) => conn.execute_batch(UPGRADE_FROM_1)?,
         Some(FORMAT_2..=FORMAT) => {}
+        // A secret that waits keeps its table while nothing is tracked.
+        None => return renames::restore_triggers(conn),
         _ => return Ok(()),
     }
     renames::restore_triggers(conn)?;

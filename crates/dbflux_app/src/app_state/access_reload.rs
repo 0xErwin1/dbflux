@@ -1,6 +1,6 @@
 //! Reading the SSH tunnels again after they changed outside this state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use dbflux_core::SshTunnelProfile;
@@ -69,7 +69,8 @@ impl AppState {
     }
 
     /// Takes the tunnels of `read`, and the tunnel each connection names in
-    /// it. Open connections are left as they are. `false` when a write of
+    /// it. A connection that is not stored yet keeps the tunnel chosen for it if
+    /// there is one. Open connections are left as they are. `false` when a write of
     /// this state is not in `read`: read again.
     pub fn apply_ssh_access(&mut self, read: SshAccessRead) -> bool {
         let marks = &self.access_write_marks;
@@ -77,12 +78,15 @@ impl AppState {
             return false;
         }
 
+        let known: HashSet<Uuid> = read.tunnels.iter().map(|tunnel| tunnel.id).collect();
         self.facade.ssh_tunnels.items = read.tunnels;
         for profile in &mut self.facade.profiles.profiles {
             if let Some(AccessKind::Ssh {
                 ssh_tunnel_profile_id,
             }) = &mut profile.access_kind
                 && let Some(stored) = read.connections.get(&profile.id)
+                && !(known.contains(ssh_tunnel_profile_id)
+                    && self.access_writes.dirty_profiles.contains(&profile.id))
             {
                 *ssh_tunnel_profile_id = *stored;
             }

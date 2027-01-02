@@ -9,14 +9,16 @@ use crate::error::StorageError;
 
 /// Without a foreign key to the tracking: a secret that waits has to survive
 /// turning every kind off. `now_id` is where a former id leads, and `NULL`
-/// once that id is in use again.
+/// once that id is in use again. `replaced` is set when another secret was
+/// saved under `to_id` while the one of `from_id` waited.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS syn_renames (
     place   INTEGER NOT NULL PRIMARY KEY,
     from_id TEXT    NOT NULL,
     to_id   TEXT    NOT NULL,
     now_id  TEXT,
-    moved   INTEGER NOT NULL DEFAULT 0
+    moved   INTEGER NOT NULL DEFAULT 0,
+    replaced INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -36,6 +38,8 @@ pub struct SecretMove {
     place: i64,
     pub from: String,
     pub to: String,
+    /// A newer secret is under `to`, so the one under `from` only has to go.
+    pub replaced: bool,
 }
 
 impl ChangeTracking {
@@ -50,7 +54,8 @@ impl ChangeTracking {
         }
 
         let mut statement = tx.prepare(
-            "SELECT place, from_id, to_id FROM syn_renames WHERE moved = 0 ORDER BY place",
+            "SELECT place, from_id, to_id, replaced FROM syn_renames
+             WHERE moved = 0 ORDER BY place",
         )?;
         let moves = statement
             .query_map([], |row| {
@@ -58,11 +63,29 @@ impl ChangeTracking {
                     place: row.get(0)?,
                     from: row.get(1)?,
                     to: row.get(2)?,
+                    replaced: row.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(moves)
+    }
+
+    /// Records that a secret was saved under `to`: the ones that wait to be
+    /// moved there are older, and must not replace it.
+    pub fn replace_secret_moves_to(&self, to: &str) -> Result<(), StorageError> {
+        let tx = immediate(&self.conn)?;
+        is_on(&tx)?;
+
+        if exists(&tx)? {
+            tx.execute(
+                "UPDATE syn_renames SET replaced = 1 WHERE to_id = ?1 AND moved = 0",
+                [to],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
     }
 
     /// Records that the secret of `done` is under the new id.
@@ -96,6 +119,16 @@ fn exists(conn: &Connection) -> Result<bool, StorageError> {
 pub(super) fn create(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(SCHEMA)?;
     restore_triggers(conn)
+}
+
+/// Takes the triggers away while a migration runs: they name the table of
+/// tunnels from the one of connections, and SQLite refuses to rename a table
+/// while a trigger names one that is gone.
+pub(crate) fn drop_triggers(conn: &Connection) -> Result<(), StorageError> {
+    for (name, _) in TRIGGERS {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
+    }
+    Ok(())
 }
 
 /// Puts back what a rebuild of the table of connections dropped.
@@ -171,9 +204,7 @@ pub(super) fn drop_if_done(conn: &Connection) -> Result<(), StorageError> {
         return Ok(());
     }
 
-    for (name, _) in TRIGGERS {
-        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}"))?;
-    }
+    drop_triggers(conn)?;
     conn.execute_batch("DROP TABLE syn_renames")?;
     Ok(())
 }

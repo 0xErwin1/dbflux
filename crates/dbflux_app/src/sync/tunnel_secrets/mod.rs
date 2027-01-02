@@ -1,7 +1,10 @@
 //! The saved secrets of SSH tunnels that took another id.
 
+use std::sync::{PoisonError, RwLock};
+
+use dbflux_core::secrecy::SecretString;
 use dbflux_core::{DbError, SecretStore, ssh_tunnel_secret_ref};
-use dbflux_storage::{ChangeTracking, error::StorageError};
+use dbflux_storage::{ChangeTracking, bootstrap::StorageRuntime, error::StorageError};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -21,7 +24,9 @@ pub enum MoveError {
 /// rename may start where an earlier one ends. Without a keyring all of them
 /// wait.
 ///
-/// It blocks on the keyring, so it does not run on the UI thread.
+/// It blocks on the keyring, so it does not run on the UI thread. The caller
+/// holds the lock of the store for the whole call, which is what keeps
+/// [`save_tunnel_secret`] from saving between a read and a write of a move.
 pub fn move_tunnel_secrets(
     tracking: &ChangeTracking,
     store: &dyn SecretStore,
@@ -36,17 +41,41 @@ pub fn move_tunnel_secrets(
         // those has a secret.
         let ids = Uuid::parse_str(&waiting.from).ok();
         if let (Some(from), Ok(to)) = (ids, Uuid::parse_str(&waiting.to)) {
-            move_secret(
-                store,
-                &ssh_tunnel_secret_ref(&from),
-                &ssh_tunnel_secret_ref(&to),
-            )
+            let (from, to) = (ssh_tunnel_secret_ref(&from), ssh_tunnel_secret_ref(&to));
+            match waiting.replaced {
+                true => store.delete(&from),
+                false => move_secret(store, &from, &to),
+            }
             .map_err(|error| MoveError::Keyring(Box::new(error)))?;
         }
 
         tracking.finish_secret_move(&waiting)?;
     }
 
+    Ok(())
+}
+
+/// Saves the secret of a tunnel. One that still waits to be moved to this id is
+/// older, and does not replace it later.
+pub fn save_tunnel_secret(
+    runtime: &StorageRuntime,
+    store: &RwLock<Box<dyn SecretStore>>,
+    id: &Uuid,
+    secret: &SecretString,
+) -> Result<(), MoveError> {
+    let store = store.write().unwrap_or_else(PoisonError::into_inner);
+
+    if !store.is_available() {
+        log::warn!("Secret store unavailable; SSH tunnel secret was NOT persisted");
+        return Ok(());
+    }
+
+    store
+        .set(&ssh_tunnel_secret_ref(id), secret)
+        .map_err(|error| MoveError::Keyring(Box::new(error)))?;
+    runtime
+        .change_tracking()?
+        .replace_secret_moves_to(&id.to_string())?;
     Ok(())
 }
 

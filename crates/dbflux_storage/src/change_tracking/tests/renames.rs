@@ -181,6 +181,10 @@ fn a_save_of_the_old_tunnel_does_not_bring_it_back() {
         tunnels
             .update(&tunnel("here"), None)
             .expect_err("update of the old id");
+        tunnels.delete("here").expect_err("delete of the old id");
+        tunnels
+            .delete_and_clear_references("here")
+            .expect_err("delete of the old id with its references");
         assert_eq!(fixture.tunnel_ids(), ["account"]);
     }
 }
@@ -270,4 +274,35 @@ fn a_repository_opened_by_path_asks_the_same_gate() {
 
     fixture.runtime.sync_gate().set(closed());
     assert_refused(open().delete("here"), "a closed gate");
+}
+
+#[test]
+fn a_migration_can_rebuild_the_tables_and_the_old_id_still_leads_to_the_new_one() {
+    for every_kind_off in [false, true] {
+        let fixture = Fixture::with_a_tunnel();
+        fixture.connection_through_tunnel("here");
+        fixture.take_id("here", "account");
+        if every_kind_off {
+            fixture.tracking.disable(TUNNEL).expect("disable");
+        }
+
+        fixture.migrate(Rewrite(
+            "CREATE TABLE tunnels_new AS SELECT * FROM cfg_ssh_tunnel_profiles;
+             DROP TABLE cfg_ssh_tunnel_profiles;
+             ALTER TABLE tunnels_new RENAME TO cfg_ssh_tunnel_profiles;
+             CREATE TABLE connections_new AS SELECT * FROM cfg_connection_profiles;
+             DROP TABLE cfg_connection_profiles;
+             ALTER TABLE connections_new RENAME TO cfg_connection_profiles;",
+        ));
+
+        fixture.sql("UPDATE cfg_connection_profiles SET ssh_tunnel_profile_id = 'here'");
+        assert_eq!(
+            fixture.count(
+                "SELECT COUNT(*) FROM cfg_connection_profiles
+                 WHERE ssh_tunnel_profile_id = 'account'"
+            ),
+            1,
+            "every kind off: {every_kind_off}"
+        );
+    }
 }

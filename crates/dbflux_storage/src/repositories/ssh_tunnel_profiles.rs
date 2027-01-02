@@ -73,19 +73,17 @@ impl SshTunnelProfileRepository {
         &self.conn
     }
 
-    /// Runs `write` in one transaction. It is refused when `saved` is a former
+    /// Runs `write` in one transaction. It is refused when `id` is a former
     /// id of a tunnel, and when it changed a synced tunnel while the gate is
     /// closed.
     fn write<T>(
         &self,
-        saved: Option<&str>,
+        id: &str,
         write: impl FnOnce() -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
 
-        if let Some(id) = saved
-            && renames::is_former_tunnel_id(&tx, id)?
-        {
+        if renames::is_former_tunnel_id(&tx, id)? {
             return Err(StorageError::Data(format!(
                 "SSH tunnel {id} took another id in sync, open it again"
             )));
@@ -197,7 +195,7 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        self.write(Some(&profile.id), || self.insert_rows(profile, auth))?;
+        self.write(&profile.id, || self.insert_rows(profile, auth))?;
 
         info!("Inserted SSH tunnel profile: {}", profile.name);
         Ok(())
@@ -271,7 +269,7 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        self.write(Some(&profile.id), || self.update_rows(profile, auth))
+        self.write(&profile.id, || self.update_rows(profile, auth))
     }
 
     fn update_rows(
@@ -377,7 +375,7 @@ impl SshTunnelProfileRepository {
         profile: &SshTunnelProfileDto,
         auth: Option<&SshTunnelAuthDto>,
     ) -> Result<(), StorageError> {
-        self.write(Some(&profile.id), || self.upsert_rows(profile, auth))?;
+        self.write(&profile.id, || self.upsert_rows(profile, auth))?;
 
         info!("Saved SSH tunnel profile: {}", profile.name);
         Ok(())
@@ -415,7 +413,7 @@ impl SshTunnelProfileRepository {
 
     /// Deletes an SSH tunnel profile by ID (cascade deletes cfg_ssh_tunnel_auth).
     pub fn delete(&self, id: &str) -> Result<(), StorageError> {
-        self.write(None, || {
+        self.write(id, || {
             self.conn()
                 .execute("DELETE FROM cfg_ssh_tunnel_profiles WHERE id = ?1", [id])
                 .map_err(StorageError::from)
@@ -430,7 +428,7 @@ impl SshTunnelProfileRepository {
     /// [`Self::delete`] leaves the ids as they are, for a reference that may
     /// be missing.
     pub fn delete_and_clear_references(&self, id: &str) -> Result<(), StorageError> {
-        self.write(None, || {
+        self.write(id, || {
             self.conn().execute(
                 "UPDATE cfg_connection_profiles SET ssh_tunnel_profile_id = NULL WHERE ssh_tunnel_profile_id = ?1",
                 [id],
