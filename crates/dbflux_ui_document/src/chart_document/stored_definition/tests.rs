@@ -361,7 +361,17 @@ fn a_stopped_run_does_not_announce_its_end_while_its_replacement_waits(cx: &mut 
     let fixture = open_saved(cx);
     let document = fixture.document.clone();
 
-    fixture.window.update(|window, cx| {
+    let finished = std::rc::Rc::new(std::cell::Cell::new(0));
+
+    fixture.window.update(|_, cx| {
+        let seen = finished.clone();
+        cx.subscribe(&document, move |_, event: &DocumentEvent, _| {
+            if matches!(event, DocumentEvent::ExecutionFinished) {
+                seen.set(seen.get() + 1);
+            }
+        })
+        .detach();
+
         document.update(cx, |document, cx| {
             let (task_id, _token) = document.runner.start_primary_for_target(
                 dbflux_core::TaskKind::Query,
@@ -372,14 +382,21 @@ fn a_stopped_run_does_not_announce_its_end_while_its_replacement_waits(cx: &mut 
             document.state = DocumentState::Executing;
             document.runner.abandon_primary(cx);
             document.pending_chart_reexecute = true;
-
             document.cancelled_run_stopped(task_id, cx);
-            assert_eq!(document.state, DocumentState::Executing);
 
-            // Without a connection no run starts, which ends the wait.
+            assert_eq!(document.state, DocumentState::Executing);
+        });
+    });
+    assert_eq!(finished.get(), 0, "the replacement still has to end");
+
+    // Without a connection no run starts, which ends the wait.
+    fixture.window.update(|window, cx| {
+        document.update(cx, |document, cx| {
             document.pending_chart_reexecute = false;
             document.request_reexecute(window, cx);
+
             assert_eq!(document.state, DocumentState::Clean);
         });
     });
+    assert_eq!(finished.get(), 1);
 }

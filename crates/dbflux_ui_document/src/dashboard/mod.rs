@@ -1060,7 +1060,8 @@ impl DashboardDocument {
             return;
         }
 
-        if self.may_start(slot_idx) {
+        let hidden = self.collapse_view().0;
+        if self.may_start(slot_idx, &hidden) {
             self.start_reexec(slot_idx, cx);
         } else if !self.pending_reexec.contains(&slot_idx) {
             self.pending_reexec.push_back(slot_idx);
@@ -1074,14 +1075,17 @@ impl DashboardDocument {
     /// panel when there is room.
     fn on_panel_execution_finished(&mut self, panel: EntityId, cx: &mut Context<Self>) {
         self.inflight_reexecs.remove(&panel);
-        self.start_next_queued(cx);
+        if !self.pending_reexec.is_empty() {
+            let hidden = self.collapse_view().0;
+            self.start_next_queued(&hidden, cx);
+        }
     }
 
     /// Whether the panel at `slot_idx` may run now: there is room, or it holds a
-    /// place already. A panel in a collapsed section waits, because a panel
-    /// starts its run when it is drawn.
-    fn may_start(&self, slot_idx: usize) -> bool {
-        if self.collapse_view().0.contains(&slot_idx) {
+    /// place already. A panel in a collapsed section, one of `hidden`, waits,
+    /// because a panel starts its run when it is drawn.
+    fn may_start(&self, slot_idx: usize, hidden: &HashSet<usize>) -> bool {
+        if hidden.contains(&slot_idx) {
             return false;
         }
 
@@ -1112,19 +1116,20 @@ impl DashboardDocument {
     /// Starts the queued panels that may run, unless the dashboard is in the
     /// background.
     fn start_queued(&mut self, cx: &mut Context<Self>) {
-        if self.is_backgrounded {
+        if self.is_backgrounded || self.pending_reexec.is_empty() {
             return;
         }
 
-        while self.start_next_queued(cx) {}
+        let hidden = self.collapse_view().0;
+        while self.start_next_queued(&hidden, cx) {}
     }
 
     /// Starts the first queued panel that may run. `false` when none does.
-    fn start_next_queued(&mut self, cx: &mut Context<Self>) -> bool {
+    fn start_next_queued(&mut self, hidden: &HashSet<usize>, cx: &mut Context<Self>) -> bool {
         let next = self
             .pending_reexec
             .iter()
-            .position(|slot_idx| self.may_start(*slot_idx))
+            .position(|slot_idx| self.may_start(*slot_idx, hidden))
             .and_then(|position| self.pending_reexec.remove(position));
         let Some(slot_idx) = next else {
             return false;
