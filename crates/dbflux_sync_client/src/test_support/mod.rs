@@ -13,6 +13,7 @@
 )]
 
 mod enrolling;
+mod events;
 mod honest;
 mod http;
 mod keyring;
@@ -21,6 +22,7 @@ mod store;
 mod unopenable;
 
 pub(crate) use enrolling::{Enrolling, INVITE};
+pub use events::PULL;
 pub use honest::World;
 pub(crate) use honest::{ServerSpace, State, device_id, record_id};
 pub(crate) use http::TestServer;

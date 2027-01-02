@@ -50,7 +50,7 @@ DBFlux 通过 `interprocess` 使用本地 Socket：
 - 4 字节小端序长度（`u32`）
 - postcard 载荷
 
-最大消息大小：`16 MiB`。
+最大消息大小：`16 MiB`。从驱动 RPC v1.14 起，更大的驱动响应会分片发送（见下文的**更大的响应**）。
 
 进程退出或 Socket 被 drop 时会自动清理（由 `interprocess` 提供）。
 
@@ -86,7 +86,7 @@ Socket 名称是可预测的，并且在 Linux 上没有文件权限，因此其
 
 DBFlux 先建立连接并发送 `Hello`。
 
-当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。v1.12 是追加式的：它为对象内容向这两个枚举追加变体（见下文的**对象内容**）。v1.13 是追加式的：它为机密存储追加了一个请求变体和一个响应变体（见下文的**机密存储**）。
+当前启用的驱动 RPC API 族是 `driver_rpc`。在现有的专用驱动 RPC 传输层中，该族隐含在协议本身里，`Hello` 期间不会在线路上传输。兼容性由驱动 RPC 端点加上所选协议主版本号共同保证；次版本号在同一主版本线内以确定方式协商得出。v1.7 及之前的次版本号是追加式的；v1.8 是一次线路格式修正，改变了部分现有载荷的编码方式，而之前能够解码的所有形态都逐字节相同（见下文的**线路格式修正**）。v1.9 重新回到追加式。v1.10 同样是追加式的：它追加了两个请求变体，v1.9 的所有载荷逐字节保持不变（见下文的**单元格 SQL 表达式**）。v1.11 是追加式的：它为对象存储追加了一个请求变体和一个响应变体（见下文的**对象存储**）。v1.12 是追加式的：它为对象内容向这两个枚举追加变体（见下文的**对象内容**）。v1.13 是追加式的：它为机密存储追加了一个请求变体和一个响应变体（见下文的**机密存储**）。v1.14 是追加式的：它为超过一帧的响应追加了一个响应变体（见下文的**更大的响应**）。
 
 客户端请求：
 
@@ -333,6 +333,16 @@ v1.12 分块读写对象，变体追加在 `ObjectStore` 内部枚举的末尾�
 
 对于协商了更旧次版本号的会话，宿主以 `VersionMismatch`（`secret store requests require driver RPC protocol 1.13 or newer`）拒绝这些请求。在这样的会话中，`IpcConnection` 会清除 `SECRET_STORE` 和 `REGION_SWITCH`，且不发送任何内容。`IpcConnection` 只有在会话协商了驱动 RPC 1.13 或更新版本且驱动声明了 `SECRET_STORE` 时，才会在会话打开时发送一次 `Stores`；否则不发送。
 
+### 更大的响应（v1.14+）
+
+编码后超过 16 MiB 的驱动响应（通常是大型结果集）会以多个 `DriverResponseBody::ResponseFragment { data }` 帧发送，而不是一个帧。它是 `DriverResponseBody` 的最后一个变体。
+
+- **发送。** 将完整的响应信封编码一次，把字节切成分片，并以相同的 `request_id` 按顺序发送。除最后一个分片外，`done` 均为 `false`。`dbflux_ipc::send_driver_response` 以 8 MiB 的分片完成此操作，能放进一帧的响应则原样发送。
+- **接收。** 拼接各分片的 `data`，再从中解码出原始信封。`dbflux_ipc::ResponseAssembly` 完成此操作。
+- **上限。** 分片响应的总大小最多为 1 GiB。请求从不分片。与已链接机器的连接同样不分片，而是返回 `response_too_large`（见[无头服务器](../HEADLESS_SERVER.md)）。
+
+当响应因会话协商了更旧的次版本号或超过 1 GiB 而无法发送时，`send_driver_response` 会返回一个 `Transport` 错误，说明其大小和上限。连接及其会话保持打开。
+
 ## 认证提供程序 RPC 契约
 
 当前启用的认证提供程序 RPC API 族为 `auth_provider_rpc`，版本 `1.3`。
@@ -441,6 +451,7 @@ DbConfig::External {
 | `RootSections` → `RootSections`、`RootSectionItems` → `RootSectionPage`、`ExecuteRootSectionAction` → `RootSectionActionDone`（v1.9+） | 侧边栏根分区 |
 | `ObjectStore` → `ObjectStore` (v1.11+) | 对象存储 |
 | `SecretStore` → `SecretStore` (v1.13+) | 机密存储 |
+| 任意 → `ResponseFragment` (v1.14+) | 超过一帧的响应 |
 
 该协议还支持浏览、CRUD、键值与代码生成类操作。完整的枚举集合参见 `crates/dbflux_ipc/src/driver_protocol.rs`。
 

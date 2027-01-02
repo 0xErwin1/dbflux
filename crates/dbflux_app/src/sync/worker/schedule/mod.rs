@@ -14,6 +14,11 @@ const LOCKED_OUT: Duration = Duration::from_secs(10);
 const LOOK: Duration = Duration::from_secs(10);
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// From one stream of events to the next, so that no server keeps this device
+/// going round.
+const BETWEEN_STREAMS: Duration = Duration::from_secs(2);
+/// A stream with nothing to tell that ends sooner did not work.
+const QUIET_STREAM: Duration = Duration::from_secs(10);
 /// Rounds run at once, one after another, while nothing moves.
 const AT_ONCE: u32 = 10;
 
@@ -27,6 +32,28 @@ pub(super) enum Wake {
     Look,
     /// Ask whether the other device answered the join.
     Join,
+    /// Open the stream of events.
+    Listen,
+}
+
+/// How a stream of events ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamEnd {
+    /// It said that a head moved.
+    Told,
+    Quiet,
+    /// It was refused or broke, perhaps with how long to wait.
+    Failed(Option<Duration>),
+}
+
+/// The one stream of events of this device.
+#[derive(Debug, Clone, Copy)]
+enum Stream {
+    Due(Instant),
+    /// Asked for at this instant, and not answered yet.
+    Opening(Instant),
+    /// Asked for at this instant.
+    Open(Instant),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +62,7 @@ struct Writes {
     due: Instant,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Schedule {
     run: Option<Instant>,
     /// `Some` only after a round that ended well: what else waits is not
@@ -50,13 +77,27 @@ pub(super) struct Schedule {
     waits: u32,
     failures: u32,
     stalled: u32,
+    /// Opened only between rounds that end well, as what waits for a retry is
+    /// not hurried by it. One that is open outlives a halt, so that there are
+    /// never two.
+    stream: Stream,
+    stream_failures: u32,
 }
 
 impl Schedule {
     pub(super) fn new(now: Instant) -> Self {
         Self {
             run: Some(now),
-            ..Self::default()
+            poll: None,
+            writes: None,
+            look: None,
+            join: None,
+            again: None,
+            waits: 0,
+            failures: 0,
+            stalled: 0,
+            stream: Stream::Due(now),
+            stream_failures: 0,
         }
     }
 
@@ -79,7 +120,20 @@ impl Schedule {
         self.join.is_some_and(|join| join <= now)
     }
 
+    /// Opening a stream takes no time here, so it goes before a round due with
+    /// it.
     fn next_of_rounds(&self) -> Option<(Instant, Wake)> {
+        let due = self.next_but_the_stream();
+
+        match self.stream {
+            Stream::Due(at) if self.poll.is_some() && due.is_none_or(|(due, _)| at <= due) => {
+                Some((at, Wake::Listen))
+            }
+            _ => due,
+        }
+    }
+
+    fn next_but_the_stream(&self) -> Option<(Instant, Wake)> {
         let written = self.writes.map(|writes| writes.due);
         // Only between rounds that end well: a failure has its own wait.
         let again = self.again.filter(|_| self.poll.is_some());
@@ -179,6 +233,59 @@ impl Schedule {
 
     pub(super) fn polled(&mut self, now: Instant) {
         self.poll = self.poll.map(|_| now + POLL);
+    }
+
+    pub(super) fn stream_asked(&mut self, now: Instant) {
+        self.stream = Stream::Opening(now);
+    }
+
+    /// Runs a round, for what was stored while no stream was open. Neither a
+    /// failure nor what makes no progress is hurried by it.
+    pub(super) fn stream_opened(&mut self, now: Instant) {
+        if let Stream::Opening(asked) = self.stream {
+            self.stream = Stream::Open(asked);
+        }
+        if self.poll.is_some() && self.stalled <= AT_ONCE {
+            self.run = Some(self.run.map_or(now, |run| run.min(now)));
+        }
+    }
+
+    pub(super) fn stream_ended(&mut self, now: Instant, end: StreamEnd) {
+        let asked_at = match self.stream {
+            Stream::Due(_) => now,
+            Stream::Opening(at) | Stream::Open(at) => at,
+        };
+        let worked = match end {
+            StreamEnd::Told => true,
+            StreamEnd::Quiet => now.saturating_duration_since(asked_at) >= QUIET_STREAM,
+            StreamEnd::Failed(_) => false,
+        };
+
+        self.stream = Stream::Due(if worked {
+            self.stream_failures = 0;
+            now.max(asked_at + BETWEEN_STREAMS)
+        } else {
+            self.stream_failures = self.stream_failures.saturating_add(1);
+            let asked = match end {
+                StreamEnd::Failed(asked) => asked.unwrap_or_default(),
+                _ => Duration::ZERO,
+            };
+            now + backoff(self.stream_failures).max(asked)
+        });
+    }
+
+    /// What the server of that account was waited for does not hold for the
+    /// next one.
+    pub(super) fn account_gone(&mut self, now: Instant) {
+        self.stream_failures = 0;
+        if let Stream::Due(_) = self.stream {
+            self.stream = Stream::Due(now);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn stream_is_opening(&self) -> bool {
+        matches!(self.stream, Stream::Opening(_))
     }
 
     fn wait_until(&mut self, at: Instant) {
