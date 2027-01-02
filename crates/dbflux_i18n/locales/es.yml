@@ -6201,6 +6201,7 @@ settings:
       host_and_user_required: El host y el usuario son obligatorios
       save_failed: "No se pudieron guardar los perfiles de túnel SSH: %{error}"
       delete_failed: "No se pudo eliminar el perfil de túnel SSH: %{error}"
+      secret_save_failed: "No se pudo guardar la contraseña o frase de contraseña del túnel SSH: %{error}"
       test_failed: "Falló la prueba del túnel SSH: %{error}"
     host_key:
       unknown_title: "Clave de host desconocida"
@@ -7696,6 +7697,7 @@ machines:
     done_body_one: "1 conexión vuelve a estar disponible. Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
     done_body_none: "Los agentes rechazados se reanudan en su siguiente llamada, bajo su propia política y aprobaciones."
 sync:
+  tunnels_load_failed: "No se pudieron cargar los túneles SSH"
   read_only:
     offline: "Solo lectura: sin conexión"
     stopped: "Solo lectura: la sincronización está detenida"

@@ -254,7 +254,7 @@ fn a_profile_added_and_deleted_before_the_executor_runs_ends_deleted(cx: &mut Te
     let fixture = fixture(cx);
     run(&fixture, cx, |state| {
         state.add_ssh_tunnel(tunnel("short lived"));
-        state.remove_ssh_tunnel(0);
+        state.remove_ssh_tunnel(0).expect("remove the tunnel");
     });
     cx.run_until_parked();
 
@@ -311,7 +311,9 @@ fn a_failed_delete_is_reported_and_leaves_the_row(cx: &mut TestAppContext) {
     )
     .expect("install trigger");
 
-    run(&fixture, cx, |state| state.remove_ssh_tunnel(0));
+    run(&fixture, cx, |state| {
+        state.remove_ssh_tunnel(0).expect("remove the tunnel");
+    });
     cx.run_until_parked();
 
     assert_eq!(error_count(&fixture, cx), 1);
@@ -720,7 +722,7 @@ fn a_failed_delete_reports_with_the_delete_text(cx: &mut TestAppContext) {
             state.add_proxy(proxy("corp"));
             state.add_ssh_tunnel(tunnel("bastion"));
             state.remove_proxy(0);
-            state.remove_ssh_tunnel(0);
+            state.remove_ssh_tunnel(0).expect("remove the tunnel");
         });
     });
     let writes = sink.0.lock().expect("recorded writes").clone();

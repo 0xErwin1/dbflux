@@ -1086,6 +1086,7 @@ mod tests {
         "connection_manager.mcp_governance_error.save_policy",
         "connection_manager.mcp_governance_error.clear_policy",
         "settings.ssh_tunnels.error.save_failed",
+        "settings.ssh_tunnels.error.secret_save_failed",
         "settings.rpc_services.error.save_failed",
         "settings.proxies.error.save_failed",
         "settings.mcp_governance.persist_error",

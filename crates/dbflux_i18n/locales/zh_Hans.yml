@@ -6201,6 +6201,7 @@ settings:
       host_and_user_required: 主机和用户为必填项
       save_failed: "保存 SSH 隧道配置失败：%{error}"
       delete_failed: "删除 SSH 隧道配置失败：%{error}"
+      secret_save_failed: "无法保存 SSH 隧道的密码或密码短语：%{error}"
       test_failed: "测试 SSH 隧道失败：%{error}"
     host_key:
       unknown_title: "主机密钥未知"
@@ -7694,6 +7695,7 @@ machines:
     done_body_one: "1 个连接已恢复可用。被拒绝的代理会在下一次调用时恢复，遵循其自身的策略和审批。"
     done_body_none: "被拒绝的代理会在下一次调用时恢复，遵循其自身的策略和审批。"
 sync:
+  tunnels_load_failed: "无法加载 SSH 隧道"
   read_only:
     offline: "只读：离线"
     stopped: "只读：同步已停止"

@@ -10,6 +10,7 @@ mod choice;
 mod collections;
 mod direction;
 mod records;
+pub(crate) mod renames;
 mod sent;
 mod unread;
 
@@ -25,6 +26,7 @@ pub use self::records::{
     BuiltInPrefix, DeleteMark, EnabledCollection, Record, RecordContent, RecordState, RemoteBatch,
     RemoteOp, SavedQueryContent, Snapshot, SshTunnelAuth, SshTunnelContent, TrackedItem,
 };
+pub use self::renames::{ReplacedMoves, SecretMove};
 use self::sent::{Pushed, acknowledge};
 pub use self::sent::{SentChange, SentCommit};
 use crate::error::StorageError;
@@ -464,8 +466,11 @@ pub(crate) fn restore_triggers_in(conn: &Connection) -> Result<(), StorageError>
     match stored_format(conn)? {
         Some(1) => conn.execute_batch(UPGRADE_FROM_1)?,
         Some(FORMAT_2..=FORMAT) => {}
+        // A secret that waits keeps its table while nothing is tracked.
+        None => return renames::restore_triggers(conn),
         _ => return Ok(()),
     }
+    renames::restore_triggers(conn)?;
 
     for trigger in outdated_triggers(conn)? {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {}", trigger.name))?;
@@ -486,6 +491,9 @@ fn upgrade_to(conn: &Connection, format: i64) -> Result<(), StorageError> {
         "UPDATE syn_meta SET format = ?1 WHERE format < ?1",
         [format],
     )?;
+    if format == FORMAT {
+        renames::create(conn)?;
+    }
 
     Ok(())
 }

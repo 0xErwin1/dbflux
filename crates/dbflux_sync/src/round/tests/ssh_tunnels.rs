@@ -1,7 +1,7 @@
 //! SSH tunnels through real rounds. The application does not offer them yet,
 //! so the tests turn the kind on by name.
 
-use dbflux_storage::SshTunnelContent;
+use dbflux_storage::{GateState, SshTunnelContent};
 
 use super::cuts::{fail_writes_after, heal};
 use super::decide::every_live;
@@ -87,6 +87,8 @@ fn an_alias_picked_on_one_desktop_leaves_the_target_of_the_other() {
     }
     laptop.device.tunnel("t", "work", "bastion");
     settle(&world, &mut [&mut laptop, &mut phone]);
+    // As while sync runs: the repository asks the gate.
+    phone.device.runtime.sync_gate().set(GateState::Open);
     let tunnels = phone.device.runtime.ssh_tunnels();
     let mut aliased = tunnels.get("t").expect("read").expect("there");
     aliased.host.clear();
@@ -117,6 +119,15 @@ fn equal_tunnels_become_one_and_a_conflict_keeps_both() {
     settle(&world, &mut [&mut laptop, &mut phone]);
     assert_eq!(laptop.hosts().len(), 1);
     assert_eq!(laptop.hosts(), phone.hosts());
+    // The desktop that gave up its id has a secret to move to the other one.
+    let kept = laptop.hosts()[0].0.clone();
+    let waiting: Vec<(String, String)> = [&laptop, &phone]
+        .into_iter()
+        .flat_map(|peer| peer.device.tracking.secret_moves().expect("moves"))
+        .map(|waiting| (waiting.from, waiting.to))
+        .collect();
+    let given_up = if kept == "l" { "p" } else { "l" };
+    assert_eq!(waiting, [(given_up.to_string(), kept)]);
 
     for (peer, host) in [(&mut laptop, "one"), (&mut phone, "two")] {
         peer.device

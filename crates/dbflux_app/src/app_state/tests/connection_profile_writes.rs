@@ -12,7 +12,9 @@ use dbflux_core::{
     ConnectionMcpGovernance, ConnectionMcpPolicyBinding, ConnectionProfile, DbConfig, ProxyAuth,
     ProxyKind, ProxyProfile, SshAuthMethod, SshTunnelConfig, SshTunnelProfile, ValueRef,
 };
+use dbflux_storage::error::StorageError;
 use dbflux_storage::repositories::audit::AuditQueryFilter;
+use dbflux_storage::{GateReason, GateState, RemoteBatch, RemoteOp, SyncCollection, test_support};
 use uuid::Uuid;
 
 use super::super::AppState;
@@ -20,6 +22,7 @@ use crate::access_write::{
     AccessWrite, AccessWriteKind, AccessWriteSink, ProfileSave, ProfileWriteOutcome,
 };
 use crate::config_loader::load_config;
+use crate::sync::tunnel_secrets::tests::TestStore;
 
 #[derive(Default)]
 struct RecordingSink(Mutex<Vec<AccessWrite>>);
@@ -785,4 +788,166 @@ fn a_profile_never_stored_is_audited_as_a_creation_when_it_is_retried() {
             ("config_create".to_string(), "success".to_string()),
         ]
     );
+}
+
+fn tunnel_with(id: Uuid) -> SshTunnelProfile {
+    SshTunnelProfile {
+        id,
+        name: id.to_string(),
+        config: SshTunnelConfig {
+            host: "bastion".to_string(),
+            port: 22,
+            user: "me".to_string(),
+            auth_method: SshAuthMethod::Password,
+            ssh_config_host: None,
+        },
+        save_secret: false,
+    }
+}
+
+fn through(id: Uuid) -> Option<AccessKind> {
+    Some(AccessKind::Ssh {
+        ssh_tunnel_profile_id: id,
+    })
+}
+
+#[test]
+fn a_reload_of_the_tunnels_keeps_the_one_chosen_for_a_connection_not_stored_yet() {
+    let mut state = Fixture::synchronous().state;
+    let tunnels = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in tunnels {
+        state.add_ssh_tunnel(tunnel_with(id));
+    }
+    let mut profile = ConnectionProfile::new("db", DbConfig::default_sqlite());
+    profile.access_kind = through(tunnels[0]);
+    let connection = profile.id;
+    state.add_profile_in_folder(profile, None);
+
+    for (held, unsaved, expected) in [
+        (tunnels[1], false, tunnels[0]),
+        (tunnels[1], true, tunnels[1]),
+        (Uuid::new_v4(), true, tunnels[0]),
+    ] {
+        state.facade.profiles.profiles[0].access_kind = through(held);
+        if unsaved {
+            state.access_writes.dirty_profiles.mark(connection, None);
+        }
+        let read = state.ssh_access_reload().read().expect("read");
+        assert!(state.apply_ssh_access(read));
+        assert_eq!(
+            state.facade.profiles.profiles[0].access_kind,
+            through(expected)
+        );
+    }
+}
+
+#[test]
+fn an_older_read_of_the_tunnels_does_not_replace_a_newer_one() {
+    let mut state = Fixture::synchronous().state;
+    state.add_ssh_tunnel(tunnel_with(Uuid::new_v4()));
+    let older = state.ssh_access_reload().read().expect("read");
+    let arrived = Uuid::new_v4();
+    sql(
+        &state,
+        &format!(
+            "INSERT INTO cfg_ssh_tunnel_profiles (id, name, host, port, user, auth_method, save_secret)
+             VALUES ('{arrived}', 'z', 'c', 22, 'me', 'password', 0)"
+        ),
+    );
+    let newer = state.ssh_access_reload().read().expect("read");
+
+    assert!(state.apply_ssh_access(newer));
+    assert!(state.apply_ssh_access(older), "it is not read again");
+
+    assert_eq!(state.ssh_tunnels().len(), 2);
+}
+
+#[test]
+fn a_tunnel_that_cannot_be_read_fails_the_reload() {
+    let mut state = Fixture::synchronous().state;
+    let mut with_key = tunnel_with(Uuid::new_v4());
+    with_key.config.auth_method = SshAuthMethod::PrivateKey { key_path: None };
+    state.add_ssh_tunnel(with_key);
+    sql(&state, "ALTER TABLE cfg_ssh_tunnel_auth RENAME TO away");
+
+    assert!(state.ssh_access_reload().read().is_err());
+}
+
+#[test]
+fn a_connection_saved_with_a_former_tunnel_id_names_the_new_one() {
+    let mut state = Fixture::synchronous().state;
+    let (former, now) = (Uuid::new_v4(), Uuid::new_v4());
+    with_a_renamed_tunnel(&mut state, former, now);
+    let mut edited = ConnectionProfile::new("db", DbConfig::default_sqlite());
+    edited.access_kind = through(former);
+
+    state.add_profile_in_folder(edited.clone(), None);
+    assert_eq!(state.profiles()[0].access_kind, through(now));
+    state.update_profile(edited);
+    assert_eq!(state.profiles()[0].access_kind, through(now));
+}
+
+#[test]
+fn a_refused_delete_keeps_the_tunnel_its_secret_and_its_connections() {
+    let mut state = Fixture::synchronous().state;
+    let id = Uuid::new_v4();
+    enable_tunnels(&state);
+    state.add_ssh_tunnel(tunnel_with(id));
+    let mut profile = ConnectionProfile::new("db", DbConfig::default_sqlite());
+    profile.access_kind = through(id);
+    state.add_profile_in_folder(profile, None);
+    let store = TestStore::default();
+    store.put(id, "correct-horse");
+    *state.secret_store().write().expect("store") = Box::new(store.clone());
+    state.storage_runtime().sync_gate().set(GateState::Closed {
+        reason: GateReason::Offline,
+        open_kinds: Vec::new(),
+    });
+
+    assert!(matches!(
+        state.remove_ssh_tunnel(0),
+        Err(StorageError::SyncGateClosed { .. })
+    ));
+
+    assert_eq!(state.ssh_tunnels().len(), 1);
+    assert_eq!(state.profiles()[0].access_kind, through(id));
+    assert_eq!(store.held().len(), 1);
+}
+
+fn sql(state: &AppState, statement: &str) {
+    test_support::execute_batch(state.storage_runtime(), statement).expect("sql");
+}
+
+/// Turns tunnels on in a sync whose gate is open.
+fn enable_tunnels(state: &AppState) {
+    let runtime = state.storage_runtime();
+    runtime.sync_gate().set(GateState::Open);
+    runtime
+        .change_tracking()
+        .expect("tracking")
+        .enable("space-a", SyncCollection::SshTunnel, 0)
+        .expect("enable");
+}
+
+/// Leaves `state` with a tunnel that sync moved from `former` to `now`, as it
+/// is once it was read again.
+fn with_a_renamed_tunnel(state: &mut AppState, former: Uuid, now: Uuid) {
+    enable_tunnels(state);
+    state.add_ssh_tunnel(tunnel_with(former));
+    let tracking = state.storage_runtime().change_tracking().expect("tracking");
+    let resolved = tracking.snapshot(&[]).expect("snapshot").pending;
+    tracking
+        .apply(&RemoteBatch {
+            space_id: "space-a".into(),
+            operations: vec![RemoteOp::Rename {
+                collection: SyncCollection::SshTunnel,
+                from: former.to_string(),
+                to: now.to_string(),
+            }],
+            resolved,
+            ..RemoteBatch::default()
+        })
+        .expect("rename");
+    let read = state.ssh_access_reload().read().expect("read");
+    assert!(state.apply_ssh_access(read));
 }

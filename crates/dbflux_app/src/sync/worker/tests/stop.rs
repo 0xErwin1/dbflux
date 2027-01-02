@@ -35,6 +35,7 @@ fn stop_does_not_wait_for_a_request_that_hangs() {
         database: rig.database.clone(),
         gate: rig.ui.sync_gate(),
         keyring: rig.keyring.clone(),
+        secrets: secrets_of(&rig.secrets),
         device_name: "desk".to_owned(),
         audit: rig.audit.clone(),
         events: Box::new(move |event| {
@@ -86,6 +87,7 @@ fn a_crash_is_audited_before_it_is_told() {
         database: rig.database.clone(),
         gate: rig.ui.sync_gate(),
         keyring: rig.keyring.clone(),
+        secrets: secrets_of(&rig.secrets),
         device_name: "desk".to_owned(),
         audit: rig.audit.clone(),
         events: Box::new(move |event| {
@@ -112,6 +114,7 @@ fn a_crash_is_told_also_when_the_audit_log_panics() {
         database: rig.database.clone(),
         gate: rig.ui.sync_gate(),
         keyring: rig.keyring.clone(),
+        secrets: secrets_of(&rig.secrets),
         device_name: "desk".to_owned(),
         audit: Arc::new(Panics),
         events: Box::new(|_| {}),

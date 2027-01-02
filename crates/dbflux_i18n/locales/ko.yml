@@ -6200,6 +6200,7 @@ settings:
       host_and_user_required: 호스트와 사용자는 필수입니다
       save_failed: "SSH 터널 프로필을 저장하지 못했습니다: %{error}"
       delete_failed: "SSH 터널 프로필을 삭제하지 못했습니다: %{error}"
+      secret_save_failed: "SSH 터널의 비밀번호 또는 암호 구문을 저장하지 못했습니다: %{error}"
       test_failed: "SSH 터널 테스트 실패: %{error}"
     host_key:
       unknown_title: "알 수 없는 호스트 키"
@@ -7695,6 +7696,7 @@ machines:
     done_body_one: "연결 1개를 다시 사용할 수 있습니다. 거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
     done_body_none: "거부되었던 에이전트는 다음 호출부터 자체 정책과 승인에 따라 재개됩니다."
 sync:
+  tunnels_load_failed: "SSH 터널을 불러오지 못했습니다"
   read_only:
     offline: "읽기 전용: 오프라인"
     stopped: "읽기 전용: 동기화가 중지됨"

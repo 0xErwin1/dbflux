@@ -2443,56 +2443,98 @@ fn proxy_from_dto(
 // SSH Tunnel helpers
 // ---------------------------------------------------------------------------
 
+/// The stored SSH tunnels, and the tunnel of each connection that dials
+/// through one, read over connections of their own for a background thread.
+pub(crate) fn load_ssh_access_at(
+    db_path: &std::path::Path,
+) -> Result<
+    (Vec<SshTunnelProfile>, HashMap<uuid::Uuid, uuid::Uuid>),
+    dbflux_storage::error::StorageError,
+> {
+    use dbflux_storage::repositories::connection_profiles::ConnectionProfileRepository;
+    use dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository;
+
+    // It replaces a list that is complete, so a tunnel that cannot be read
+    // fails the whole read.
+    let repo = SshTunnelProfileRepository::open_at(db_path)?;
+    let tunnels = repo
+        .all()?
+        .into_iter()
+        .filter_map(|dto| ssh_tunnel_of(&repo, dto).transpose())
+        .collect::<Result<Vec<_>, _>>()?;
+    let connections = ConnectionProfileRepository::open_at(db_path)?
+        .all()?
+        .into_iter()
+        .filter(|row| row.access_kind.as_deref() == Some("ssh"))
+        .filter_map(|row| {
+            let id = uuid::Uuid::parse_str(&row.id).ok()?;
+            let tunnel = uuid::Uuid::parse_str(row.ssh_tunnel_profile_id.as_deref()?).ok()?;
+
+            Some((id, tunnel))
+        })
+        .collect();
+
+    Ok((tunnels, connections))
+}
+
+/// The tunnels that can be read. One whose authentication cannot be is left
+/// out: `save_ssh_tunnels` only upserts, so its row keeps its stored data.
 fn load_ssh_tunnels(
     repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
 ) -> Result<Vec<SshTunnelProfile>, dbflux_storage::error::StorageError> {
     let mut tunnels = Vec::new();
 
     for dto in repo.all()? {
-        let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
-            continue;
-        };
-        let auth_method = match dto.auth_method.as_str() {
-            // `save_ssh_tunnels` only upserts, so a row left out here keeps
-            // its stored data.
-            "key" => match repo.get_auth(&dto.id) {
-                Ok(Some(auth_dto)) => dbflux_core::SshAuthMethod::PrivateKey {
-                    key_path: auth_dto.key_path.map(std::path::PathBuf::from),
-                },
-                Ok(None) => dbflux_core::SshAuthMethod::PrivateKey { key_path: None },
-                Err(error) => {
-                    log::warn!(
-                        "Skipping SSH tunnel profile {}: failed to load: {error}",
-                        dto.id
-                    );
-                    continue;
-                }
-            },
-            _ => dbflux_core::SshAuthMethod::Password,
-        };
-        // The row of an aliased tunnel keeps the last target it was given,
-        // for sync. This desktop reads the target from `~/.ssh/config`, so it
-        // must not show or export the kept one.
-        let (host, port, user) = match dto.ssh_config_host {
-            Some(_) => (String::new(), 22, String::new()),
-            None => (dto.host, dto.port as u16, dto.user),
-        };
-        let config = dbflux_core::SshTunnelConfig {
+        let id = dto.id.clone();
+        match ssh_tunnel_of(repo, dto) {
+            Ok(tunnel) => tunnels.extend(tunnel),
+            Err(error) => {
+                log::warn!("Skipping SSH tunnel profile {id}: failed to load: {error}");
+            }
+        }
+    }
+
+    Ok(tunnels)
+}
+
+/// `None` for a row whose id the application cannot use.
+fn ssh_tunnel_of(
+    repo: &dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository,
+    dto: dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileDto,
+) -> Result<Option<SshTunnelProfile>, dbflux_storage::error::StorageError> {
+    let Ok(id) = uuid::Uuid::parse_str(&dto.id) else {
+        return Ok(None);
+    };
+
+    let auth_method = match dto.auth_method.as_str() {
+        "key" => dbflux_core::SshAuthMethod::PrivateKey {
+            key_path: repo
+                .get_auth(&dto.id)?
+                .and_then(|auth| auth.key_path)
+                .map(std::path::PathBuf::from),
+        },
+        _ => dbflux_core::SshAuthMethod::Password,
+    };
+    // The row of an aliased tunnel keeps the last target it was given,
+    // for sync. This desktop reads the target from `~/.ssh/config`, so it
+    // must not show or export the kept one.
+    let (host, port, user) = match dto.ssh_config_host {
+        Some(_) => (String::new(), 22, String::new()),
+        None => (dto.host, dto.port as u16, dto.user),
+    };
+
+    Ok(Some(SshTunnelProfile {
+        id,
+        name: dto.name,
+        config: dbflux_core::SshTunnelConfig {
             host,
             port,
             user,
             auth_method,
             ssh_config_host: dto.ssh_config_host,
-        };
-        tunnels.push(SshTunnelProfile {
-            id,
-            name: dto.name,
-            config,
-            save_secret: dto.save_secret,
-        });
-    }
-
-    Ok(tunnels)
+        },
+        save_secret: dto.save_secret,
+    }))
 }
 
 #[cfg(test)]

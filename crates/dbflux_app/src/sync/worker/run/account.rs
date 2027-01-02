@@ -44,6 +44,8 @@ impl Runner {
     pub(super) fn attempt(&mut self) -> Result<(), Fault> {
         // Read before anything is asked, so that no later write is missed.
         self.open()?;
+        // Whatever sync is now: a secret can outlive it.
+        self.move_tunnel_secrets();
         let (Some(runtime), Some(tracking)) = (&self.runtime, &self.tracking) else {
             return Ok(());
         };

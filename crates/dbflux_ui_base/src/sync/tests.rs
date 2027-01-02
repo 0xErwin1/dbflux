@@ -15,17 +15,25 @@ use dbflux_app::sync::worker::{
     AccountInfo, Answer, DeviceInfo, FlowStep, Request, RequestId, Secret, Status, Step, SyncEvent,
     SyncState, WorkerGone,
 };
+use dbflux_core::access::AccessKind;
+use dbflux_core::{ConnectionProfile, DbConfig, SshAuthMethod, SshTunnelConfig, SshTunnelProfile};
 use dbflux_storage::bootstrap::StorageRuntime;
+use dbflux_storage::error::StorageError;
+use dbflux_storage::repositories::ssh_tunnel_profiles::SshTunnelProfileRepository;
 use dbflux_storage::repositories::state::saved_queries::SavedQueryDto;
-use dbflux_storage::{GateState, SnippetDraft, SyncCollection, test_support};
+use dbflux_storage::{
+    GateReason, GateState, RemoteBatch, RemoteOp, SnippetDraft, SyncCollection, test_support,
+};
 use dbflux_sync_client::test_support::World;
 use dbflux_sync_client::{KeyRef, Keyring, KeyringError};
 use dbflux_sync_protocol::DeviceId;
 use gpui::{AppContext as _, Entity, TestAppContext};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
-    MAX_WAITING, SyncHandle, SyncNews, Waiting, device_name, handle, is_wanted, listen, start, stop,
+    MAX_WAITING, SyncHandle, SyncNews, Waiting, device_name, handle, is_wanted, listen, start,
+    stop, worker,
 };
 use crate::SavedItemsReloaded;
 use crate::app_state_entity::{AppStateEntity, AppStateGlobal};
@@ -906,4 +914,146 @@ fn a_notice_that_could_not_be_marked_as_shown_says_so(cx: &mut TestAppContext) {
     let sent = sync.update(cx, |sync, _| sync.dismiss(&Waiting::Account(notice)));
 
     assert!(sent.is_err());
+}
+
+/// A tunnel that took the id of the account, and a connection that dials
+/// through it, as the state held them before.
+#[gpui::test]
+fn items_changed_read_the_tunnels_and_the_connections_again(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let (_sync, events) = listening(cx, &rig);
+    let (connection, before, after) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+    rig.app_state.update(cx, |state, _| {
+        state.add_ssh_tunnel(tunnel(before, "work"));
+        let mut profile = ConnectionProfile::new("db", DbConfig::default_sqlite());
+        profile.id = connection;
+        profile.access_kind = Some(AccessKind::Ssh {
+            ssh_tunnel_profile_id: before,
+        });
+        state.add_profile_in_folder(profile, None);
+        test_support::execute_batch(
+            state.storage_runtime(),
+            &format!(
+                "BEGIN; PRAGMA defer_foreign_keys = ON;
+                 UPDATE cfg_connection_profiles SET ssh_tunnel_profile_id = '{after}';
+                 UPDATE cfg_ssh_tunnel_auth SET ssh_tunnel_profile_id = '{after}';
+                 UPDATE cfg_ssh_tunnel_profiles SET id = '{after}';
+                 COMMIT"
+            ),
+        )
+        .expect("rename behind the state");
+    });
+
+    let tunnels = BTreeSet::from([SyncCollection::SshTunnel]);
+    tell(events, vec![SyncEvent::ItemsChanged(tunnels)]);
+
+    until(cx, |cx| {
+        rig.app_state.read_with(cx, |state, _| {
+            state.ssh_tunnels().first().map(|tunnel| tunnel.id) == Some(after)
+        })
+    });
+    rig.app_state.read_with(cx, |state, _| {
+        assert_eq!(state.ssh_tunnels().len(), 1);
+        let profile = state.profiles().iter().find(|held| held.id == connection);
+        assert_eq!(
+            profile.expect("the connection").access_kind,
+            Some(AccessKind::Ssh {
+                ssh_tunnel_profile_id: after
+            })
+        );
+    });
+}
+
+fn tunnel(id: Uuid, name: &str) -> SshTunnelProfile {
+    SshTunnelProfile {
+        id,
+        name: name.to_owned(),
+        config: SshTunnelConfig {
+            host: "bastion".to_owned(),
+            port: 22,
+            user: "me".to_owned(),
+            auth_method: SshAuthMethod::Password,
+            ssh_config_host: None,
+        },
+        save_secret: false,
+    }
+}
+
+#[gpui::test]
+fn a_secret_that_waits_to_be_moved_asks_for_sync(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let kind = SyncCollection::SshTunnel;
+    let (from, to) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let wanted = |cx: &mut TestAppContext| cx.update(|cx| is_wanted(None, &rig.app_state, cx));
+    assert!(!wanted(cx));
+
+    rig.app_state.update(cx, |state, _| {
+        let runtime = state.storage_runtime();
+        runtime.sync_gate().set(GateState::Open);
+        let tracking = runtime.change_tracking().expect("tracking");
+        tracking.enable("space-a", kind, 0).expect("enable");
+        state.add_ssh_tunnel(tunnel(from, "work"));
+        let resolved = tracking.snapshot(&[]).expect("snapshot").pending;
+        tracking
+            .apply(&RemoteBatch {
+                space_id: "space-a".to_owned(),
+                operations: vec![RemoteOp::Rename {
+                    collection: kind,
+                    from: from.to_string(),
+                    to: to.to_string(),
+                }],
+                resolved,
+                ..RemoteBatch::default()
+            })
+            .expect("rename");
+        tracking.disable(kind).expect("disable");
+    });
+
+    assert!(wanted(cx));
+}
+
+/// The tunnels are written by path, off the foreground.
+#[gpui::test]
+fn a_started_worker_gates_the_tunnels_written_by_path(cx: &mut TestAppContext) {
+    let rig = rig(cx);
+    let id = Uuid::from_u128(1);
+    rig.app_state.update(cx, |state, _| {
+        let runtime = state.storage_runtime();
+        runtime.sync_gate().set(GateState::Open);
+        let tracking = runtime.change_tracking().expect("tracking");
+        tracking
+            .enable("space-a", SyncCollection::SshTunnel, 0)
+            .expect("enable");
+        state.add_ssh_tunnel(tunnel(id, "work"));
+    });
+    let runtime_gate = rig
+        .app_state
+        .read_with(cx, |state, _| state.storage_runtime().sync_gate());
+    let (events, _told) = mpsc::channel();
+    let worker = cx.update(|cx| {
+        let sender = Box::new(move |event| {
+            events.send(event).ok();
+        });
+        let keyring = Arc::new(TestKeyring::default());
+        worker(&rig.app_state, keyring, "test".to_owned(), sender, cx).expect("worker")
+    });
+    assert!(worker.stop());
+    runtime_gate.set(GateState::Closed {
+        reason: GateReason::Offline,
+        open_kinds: Vec::new(),
+    });
+
+    let refused = SshTunnelProfileRepository::open_at(&rig.database)
+        .expect("open")
+        .delete(&id.to_string());
+
+    assert!(
+        matches!(
+            refused,
+            Err(StorageError::SyncGateClosed {
+                reason: GateReason::Offline
+            })
+        ),
+        "{refused:?}"
+    );
 }

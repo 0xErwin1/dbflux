@@ -383,6 +383,10 @@ impl DirtyProfiles {
         }
     }
 
+    pub(crate) fn contains(&self, id: &Uuid) -> bool {
+        self.everything || self.ids.contains_key(id)
+    }
+
     pub(crate) fn mark_everything(&mut self) {
         self.everything = true;
     }

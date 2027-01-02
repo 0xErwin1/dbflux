@@ -4629,15 +4629,20 @@ impl ConnectionManagerWindow {
             save_secret: self.form.form_save_ssh_secret,
         };
 
-        self.app_state.update(cx, |state, cx| {
-            if tunnel.save_secret
-                && let Some(ref secret) = secret
-            {
-                state.save_ssh_tunnel_secret(&tunnel, &SecretString::from(secret.clone()));
-            }
+        let secret_saved = self.app_state.update(cx, |state, cx| {
+            let secret_saved = match &secret {
+                Some(secret) if tunnel.save_secret => {
+                    state.save_ssh_tunnel_secret(&tunnel, &SecretString::from(secret.clone()))
+                }
+                _ => Ok(()),
+            };
             state.add_ssh_tunnel(tunnel.clone());
             cx.emit(dbflux_ui_base::AppStateChanged);
+            secret_saved
         });
+        if let Err(error) = secret_saved {
+            crate::ssh_shared::report_tunnel_secret_failure(&error, cx);
+        }
 
         self.access.selected_ssh_tunnel_id = Some(tunnel.id);
         cx.notify();

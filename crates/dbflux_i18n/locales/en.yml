@@ -6201,6 +6201,7 @@ settings:
       host_and_user_required: Host and user are required
       save_failed: "Failed to save SSH tunnel profiles: %{error}"
       delete_failed: "Failed to delete the SSH tunnel profile: %{error}"
+      secret_save_failed: "The password or passphrase of the SSH tunnel could not be saved: %{error}"
       test_failed: "Testing the SSH tunnel failed: %{error}"
     host_key:
       unknown_title: "Host key unknown"
@@ -7696,6 +7697,7 @@ machines:
     done_body_one: "1 connection is available again. Refused agents resume on their next call, under their own policy and approvals."
     done_body_none: "Refused agents resume on their next call, under their own policy and approvals."
 sync:
+  tunnels_load_failed: "SSH tunnels could not be loaded"
   read_only:
     offline: "Read-only: offline"
     stopped: "Read-only: sync is stopped"

@@ -1,4 +1,6 @@
+use dbflux_app::sync::tunnel_secrets::MoveError;
 use dbflux_core::{SshAuthMethod, SshTunnelConfig};
+use dbflux_ui_base::user_error::{ErrorKind, UserFacingError, report_error};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SshAuthSelection {
@@ -7,6 +9,20 @@ pub enum SshAuthSelection {
 }
 
 pub use dbflux_core::expand_home_path as expand_path;
+
+/// Tells that the secret of a tunnel was not saved. The tunnel itself was.
+pub fn report_tunnel_secret_failure(error: &MoveError, cx: &mut gpui::App) {
+    report_error(
+        UserFacingError::new(
+            ErrorKind::Storage,
+            dbflux_i18n::t!(
+                "settings.ssh_tunnels.error.secret_save_failed",
+                error = error
+            ),
+        ),
+        cx,
+    );
+}
 
 pub fn build_ssh_config(
     host: &str,
