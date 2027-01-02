@@ -2715,6 +2715,12 @@ mod tests {
                 } else {
                     "<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"
                 };
+                // Recorded before the answer, so no request the client saw
+                // answered is missing.
+                if sender.send(request_line).is_err() {
+                    return;
+                }
+
                 let written = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\
@@ -2722,7 +2728,7 @@ mod tests {
                     body.len()
                 );
 
-                if written.is_err() || sender.send(request_line).is_err() {
+                if written.is_err() {
                     return;
                 }
             }
