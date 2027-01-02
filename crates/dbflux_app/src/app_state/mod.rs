@@ -1954,9 +1954,9 @@ impl AppState {
 
     /// Clears a removed proxy or SSH tunnel from every connection profile
     /// that uses it, then saves the profiles that changed, and only those.
-    /// Without this, the next save of such a profile writes the removed id
-    /// back and its foreign key rejects the row. `clear` returns whether it
-    /// changed the profile.
+    /// Without this, the profile keeps naming a piece that was removed here on
+    /// purpose, and connecting fails because it is not found: storage keeps an
+    /// id that names nothing. `clear` returns whether it changed the profile.
     ///
     /// The row delete may still be waiting for its turn when the profiles are
     /// saved: writes are stored in the order they were requested, so the

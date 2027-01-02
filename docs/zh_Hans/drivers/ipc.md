@@ -21,7 +21,7 @@
 
 - `SchemaIntrospection` —— 侧边栏据此构建 Schema 树
 - `MultiDatabase` —— 该连接对外暴露多个数据库
-- `ChunkedResults` —— 大型结果集以分块方式流式返回，而不是一次性返回
+- `ChunkedResults` —— 保留；从协议 v1.14 起，超过 16 MiB 的响应无需声明即可分片发送，最多 1 GiB
 - `Cancellation` —— 正在运行的查询可以从界面取消
 - `AuditEmit` —— 驱动程序可以发出自己的审计事件（协议 v1.2 及以上）
 

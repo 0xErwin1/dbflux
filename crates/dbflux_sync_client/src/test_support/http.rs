@@ -1,7 +1,7 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::Receiver},
     thread,
     time::Duration,
 };
@@ -45,6 +45,9 @@ pub struct Reply {
     pub(crate) dropped: bool,
     /// Waits this long before the last byte of the body.
     pub(crate) stall: Option<Duration>,
+    /// Sends the head at once, and the body when it arrives here. The answer
+    /// ends with the sender.
+    pub(crate) stream: Option<Arc<Mutex<Receiver<Vec<u8>>>>>,
 }
 
 impl Reply {
@@ -58,6 +61,7 @@ impl Reply {
             headers: Vec::new(),
             body: body.into(),
             stall: None,
+            stream: None,
             dropped: false,
         }
     }
@@ -75,6 +79,11 @@ impl Reply {
 
     pub fn error(status: u16, code: &str) -> Self {
         Self::new(status, format!(r#"{{"error":"{code}"}}"#))
+    }
+
+    /// Asks to be left alone for `seconds`.
+    pub fn busy(seconds: u64) -> Self {
+        Self::error(503, "busy").header("Retry-After", &seconds.to_string())
     }
 
     pub(crate) fn header(mut self, name: &str, value: &str) -> Self {
@@ -175,16 +184,22 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
 }
 
 fn write_reply(mut stream: TcpStream, reply: &Reply) -> std::io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
-        reply.status,
-        reply.body.len()
-    );
+    let mut head = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
+    if reply.stream.is_none() {
+        head.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+    }
     for (name, value) in &reply.headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    if let Some(body) = &reply.stream {
+        stream.flush()?;
+        return match body.lock().unwrap().recv() {
+            Ok(body) => stream.write_all(&body),
+            Err(_) => Ok(()),
+        };
+    }
 
     match reply.stall {
         Some(stall) => {

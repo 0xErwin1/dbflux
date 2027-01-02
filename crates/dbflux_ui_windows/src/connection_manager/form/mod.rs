@@ -162,7 +162,12 @@ impl ConnectionManagerWindow {
             }
         }
 
-        if self.access.ssh_enabled && form.supports_ssh() {
+        // A saved tunnel is kept by its id, so its own fields are not this
+        // form's to ask for, even when the tunnel is not here.
+        if self.access.ssh_enabled
+            && form.supports_ssh()
+            && self.access.selected_ssh_tunnel_id.is_none()
+        {
             // While an SSH config alias is active the empty host and user
             // are correct: the alias is the only source of the target (A7).
             let ssh_alias_active = self.ssh_config_alias(cx).is_some();
@@ -3943,6 +3948,48 @@ mod tests {
         window
             .update(&mut cx, |_, window, _| window.remove_window())
             .expect("close the test window");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_connection_whose_saved_tunnel_is_not_here_is_edited_and_keeps_the_id() {
+        let mut cx = TestAppContext::single();
+        let _host = init_form_test_runtime(&mut cx);
+        let fixture = SecretStoreFixture::new(PasswordSaveOutcome::Success);
+        let app_state = test_app_state(&mut cx, fixture);
+        let missing = uuid::Uuid::new_v4();
+        let mut profile = ConnectionProfile::new("waits", DbConfig::default_postgres());
+        profile.access_kind = Some(AccessKind::Ssh {
+            ssh_tunnel_profile_id: missing,
+        });
+        app_state.update(&mut cx, |state, _| {
+            state.add_profile_in_folder(profile.clone(), None)
+        });
+
+        let window = open_untouched_edit_window(app_state, profile, &mut cx);
+        cx.run_until_parked();
+
+        window
+            .update(&mut cx, |manager, window, cx| {
+                manager.form.input_name.update(cx, |input, cx| {
+                    input.set_value("renamed", window, cx);
+                });
+                assert!(
+                    manager.validate_form(true, cx),
+                    "{:?}",
+                    manager.validation_errors
+                );
+
+                let built = manager.build_profile(cx).expect("a profile");
+                assert_eq!(built.name, "renamed");
+                assert_eq!(
+                    built.access_kind,
+                    Some(AccessKind::Ssh {
+                        ssh_tunnel_profile_id: missing,
+                    })
+                );
+                window.remove_window();
+            })
+            .expect("edit window stays available");
     }
 
     #[::core::prelude::v1::test]

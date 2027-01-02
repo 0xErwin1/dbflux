@@ -9,10 +9,10 @@
 //! `AppState::finish_access_write` with the outcome when it is done.
 //!
 //! One connection profile is one write: the profile that changed with all of
-//! its child rows in one transaction, or the delete of its row. Connection
-//! profiles hold foreign keys to proxy and tunnel rows; the writer stores
-//! writes in the order they were requested, so a profile always lands after
-//! the proxy or tunnel row requested before it.
+//! its child rows in one transaction, or the delete of its row. A connection
+//! profile names its proxy or tunnel by an id that may not resolve; the writer
+//! stores writes in the order they were requested, so a profile always lands
+//! after the proxy or tunnel row requested before it.
 //!
 //! An auth profile also has secret fields that live in the OS keyring. An
 //! [`AccessWrite`] never carries their values: it crosses threads and is

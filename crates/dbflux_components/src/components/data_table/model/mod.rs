@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use dbflux_core::{ColumnMeta, QueryResult, RowState, Value};
 use gpui::TextAlign;
@@ -53,7 +53,9 @@ pub struct CellValue {
 
     /// The `(label, id_suffix)` pair a resolved foreign key draws on one
     /// line; see [`Self::with_fk_label`]. `None` on every other cell.
-    fk_spans: Option<(Arc<str>, Arc<str>)>,
+    ///
+    /// Boxed because almost no cell has one and a grid holds a cell per value.
+    fk_spans: Option<Box<(Arc<str>, Arc<str>)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,11 +304,41 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     cut
 }
 
+/// The one-line text a grid draws for `text`: whitespace flattened to spaces
+/// and long values cut. Text already drawn as it is held shares the
+/// allocation, which is most cells of a result.
+fn single_line_display(text: &Arc<str>) -> Arc<str> {
+    let is_drawn_as_held =
+        text.len() <= MAX_DISPLAY_LEN && text.chars().all(|c| c == ' ' || !c.is_whitespace());
+
+    if is_drawn_as_held {
+        return text.clone();
+    }
+
+    let collapsed: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .take(MAX_DISPLAY_LEN + 1)
+        .collect();
+
+    if collapsed.len() > MAX_DISPLAY_LEN || text.len() > MAX_DISPLAY_LEN {
+        let truncated: String = collapsed.chars().take(MAX_DISPLAY_LEN).collect();
+        format!("{}…", truncated.trim_end()).into()
+    } else {
+        collapsed.into()
+    }
+}
+
+static NULL_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| "NULL".into());
+static TRUE_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| "true".into());
+static FALSE_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| "false".into());
+static MISSING_LABEL: LazyLock<Arc<str>> = LazyLock::new(|| "missing".into());
+
 impl CellValue {
     pub fn null() -> Self {
         Self {
             kind: CellKind::Null,
-            display_text: "NULL".into(),
+            display_text: NULL_LABEL.clone(),
             placeholder: false,
             fk_spans: None,
         }
@@ -315,7 +347,7 @@ impl CellValue {
     pub fn bool(b: bool) -> Self {
         Self {
             kind: CellKind::Bool(b),
-            display_text: if b { "true" } else { "false" }.into(),
+            display_text: Arc::clone(if b { &TRUE_LABEL } else { &FALSE_LABEL }),
             placeholder: false,
             fk_spans: None,
         }
@@ -345,21 +377,11 @@ impl CellValue {
     }
 
     pub fn text(s: &str) -> Self {
-        let collapsed: String = s
-            .chars()
-            .map(|c| if c.is_whitespace() { ' ' } else { c })
-            .take(MAX_DISPLAY_LEN + 1)
-            .collect();
-
-        let display_text = if collapsed.len() > MAX_DISPLAY_LEN || s.len() > MAX_DISPLAY_LEN {
-            let truncated: String = collapsed.chars().take(MAX_DISPLAY_LEN).collect();
-            format!("{}…", truncated.trim_end()).into()
-        } else {
-            Arc::from(collapsed.as_str())
-        };
+        let text: Arc<str> = s.into();
+        let display_text = single_line_display(&text);
 
         Self {
-            kind: CellKind::Text(s.into()),
+            kind: CellKind::Text(text),
             display_text,
             placeholder: false,
             fk_spans: None,
@@ -387,21 +409,11 @@ impl CellValue {
     }
 
     pub fn json(s: &str) -> Self {
-        let collapsed: String = s
-            .chars()
-            .map(|c| if c.is_whitespace() { ' ' } else { c })
-            .take(MAX_DISPLAY_LEN + 1)
-            .collect();
-
-        let display_text = if collapsed.len() > MAX_DISPLAY_LEN || s.len() > MAX_DISPLAY_LEN {
-            let truncated: String = collapsed.chars().take(MAX_DISPLAY_LEN).collect();
-            format!("{}…", truncated.trim_end()).into()
-        } else {
-            Arc::from(collapsed.as_str())
-        };
+        let text: Arc<str> = s.into();
+        let display_text = single_line_display(&text);
 
         Self {
-            kind: CellKind::Json(s.into()),
+            kind: CellKind::Json(text),
             display_text,
             placeholder: false,
             fk_spans: None,
@@ -412,7 +424,7 @@ impl CellValue {
     pub fn missing() -> Self {
         Self {
             kind: CellKind::Missing,
-            display_text: "missing".into(),
+            display_text: MISSING_LABEL.clone(),
             placeholder: false,
             fk_spans: None,
         }
@@ -482,7 +494,10 @@ impl CellValue {
         let id_for_display = truncate_chars(&raw_id, FK_ID_DISPLAY_LEN);
 
         self.display_text = format!("{label} · #{id_for_display}").into();
-        self.fk_spans = Some((label.into(), format!(" · #{id_for_display}").into()));
+        self.fk_spans = Some(Box::new((
+            label.into(),
+            format!(" · #{id_for_display}").into(),
+        )));
         self.placeholder = false;
         self
     }
@@ -491,7 +506,7 @@ impl CellValue {
     /// reference, the label in the cell's text color and the suffix muted;
     /// see [`Self::with_fk_label`].
     pub fn fk_spans(&self) -> Option<(Arc<str>, Arc<str>)> {
-        self.fk_spans.clone()
+        self.fk_spans.as_deref().cloned()
     }
 
     pub fn is_missing(&self) -> bool {
@@ -2640,4 +2655,5 @@ mod tests {
 
     mod column_kind;
     mod expressions;
+    mod memory;
 }

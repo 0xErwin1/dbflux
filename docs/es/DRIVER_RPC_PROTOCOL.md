@@ -63,7 +63,7 @@ Los mensajes se enmarcan como:
 - longitud little-endian de 4 bytes (`u32`)
 - payload en postcard
 
-Tamaño máximo de mensaje: `16 MiB`.
+Tamaño máximo de mensaje: `16 MiB`. Desde driver RPC v1.14, una respuesta de driver más grande se envía en fragmentos (ver **Respuestas más grandes** más abajo).
 
 La limpieza de sockets es automática al salir/soltar el proceso (provista por
 `interprocess`).
@@ -113,7 +113,7 @@ las versiones menores se negocian de forma determinista dentro de esa línea
 mayor. Hasta v1.7 las versiones menores son aditivas; v1.8 es una corrección
 del formato de wire que cambia cómo se codifican algunos payloads existentes, y
 toda forma que se decodificaba antes es idéntica byte a byte (ver **Corrección
-del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo). v1.12 es aditiva: añade variantes a esos dos enums para el contenido de los objetos (ver **Contenido de objetos** más abajo). v1.13 es aditiva: añade una variante de solicitud y una de respuesta para los almacenes de secretos (ver **Almacenes de secretos** más abajo).
+del formato de wire** más abajo). v1.9 vuelve a ser aditiva. v1.10 también es aditiva: añade dos variantes de solicitud y deja todos los payloads de v1.9 idénticos byte a byte (ver **Expresiones SQL de celda** más abajo). v1.11 es aditiva: añade una variante de solicitud y una de respuesta para el almacenamiento de objetos (ver **Almacenamiento de objetos** más abajo). v1.12 es aditiva: añade variantes a esos dos enums para el contenido de los objetos (ver **Contenido de objetos** más abajo). v1.13 es aditiva: añade una variante de solicitud y una de respuesta para los almacenes de secretos (ver **Almacenes de secretos** más abajo). v1.14 es aditiva: añade una variante de respuesta para las respuestas que no caben en un frame (ver **Respuestas más grandes** más abajo).
 
 Solicitud del cliente:
 
@@ -475,6 +475,16 @@ Las operaciones despachadas al almacén informan de sus fracasos con `Failed { f
 
 Un host rechaza estas solicitudes en una sesión que negoció una versión menor anterior con `VersionMismatch` (`secret store requests require driver RPC protocol 1.13 or newer`). En una sesión así `IpcConnection` retira `SECRET_STORE` y `REGION_SWITCH` y no envía nada. `IpcConnection` envía `Stores` una vez al abrir la sesión si la sesión negoció el protocolo RPC de driver 1.13 o posterior y el driver declara `SECRET_STORE`; si no, no envía ninguno.
 
+### Respuestas más grandes (v1.14+)
+
+Una respuesta de driver que codificada pasa de 16 MiB, normalmente un result set grande, se envía en varios frames `DriverResponseBody::ResponseFragment { data }` en lugar de uno. Es la última variante de `DriverResponseBody`.
+
+- **Envío.** Codifica una vez el envelope completo de la respuesta, corta los bytes en fragmentos y envíalos en orden con el mismo `request_id`. `done` es `false` en todos los fragmentos salvo el último. `dbflux_ipc::send_driver_response` lo hace con fragmentos de 8 MiB y envía sin cambios una respuesta que cabe en un frame.
+- **Recepción.** Une el `data` de los fragmentos y decodifica de ahí el envelope original. `dbflux_ipc::ResponseAssembly` lo hace.
+- **Límites.** Una respuesta fragmentada suma como máximo 1 GiB. Las solicitudes nunca se fragmentan. La conexión con una máquina enlazada tampoco fragmenta: responde `response_too_large` (ver [Servidor headless](../HEADLESS_SERVER.md)).
+
+Cuando una respuesta no se puede enviar, porque la sesión negoció una versión menor anterior o porque pasa de 1 GiB, `send_driver_response` responde con un error `Transport` que indica su tamaño y el límite. La conexión y sus sesiones siguen abiertas.
+
 ## Contrato RPC de auth-provider
 
 La familia activa de la API auth-provider RPC es `auth_provider_rpc` en `1.3`.
@@ -611,6 +621,7 @@ de nuevo los campos obligatorios del lado del servidor.
 | `RootSections` → `RootSections`, `RootSectionItems` → `RootSectionPage`, `ExecuteRootSectionAction` → `RootSectionActionDone` (v1.9+) | secciones raíz de la barra lateral |
 | `ObjectStore` → `ObjectStore` (v1.11+) | almacenamiento de objetos |
 | `SecretStore` → `SecretStore` (v1.13+) | almacenes de secretos |
+| cualquiera → `ResponseFragment` (v1.14+) | una respuesta que no cabe en un frame |
 
 El protocolo también soporta operaciones de browse, CRUD, key-value y generación
 de código. Ver `crates/dbflux_ipc/src/driver_protocol.rs` para el conjunto
