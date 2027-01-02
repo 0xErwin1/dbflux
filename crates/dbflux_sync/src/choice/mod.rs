@@ -325,6 +325,9 @@ pub(crate) fn being_deleted(enabled: &[EnabledCollection], saved: &Choices) -> V
 /// The kinds the application offers. SSH tunnels are not one yet, as they have
 /// no screen: a choice of the account that has them on is left alone, like one
 /// of a kind this build does not know, and nothing of them goes up or down.
+///
+/// The build that offers them raises the tracking `FORMAT` too: this one would
+/// open a database with them on and send them without following their choice.
 pub const OFFERED: [SyncCollection; 2] = SyncCollection::FIRST;
 
 /// The kinds whose choice this build follows: the ones it offers, and in tests

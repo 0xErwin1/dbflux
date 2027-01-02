@@ -75,6 +75,31 @@ fn a_tunnel_goes_to_the_other_desktop_and_its_changes_come_back() {
     assert_eq!((alias(&laptop), alias(&phone)), (1, 0));
 }
 
+#[test]
+fn an_alias_picked_on_one_desktop_leaves_the_target_of_the_other() {
+    let (world, mut laptop, mut phone) = two();
+    tunnels_on(&world, &laptop);
+    for peer in [&mut laptop, &mut phone] {
+        peer.follows_tunnels(&world);
+        peer.enable_kind(&world, TUNNEL, 0);
+    }
+    laptop.device.tunnel("t", "work", "bastion");
+    settle(&world, &mut [&mut laptop, &mut phone]);
+    let tunnels = phone.device.runtime.ssh_tunnels();
+    let mut aliased = tunnels.get("t").expect("read").expect("there");
+    aliased.host.clear();
+    aliased.user.clear();
+    aliased.port = 22;
+    aliased.ssh_config_host = Some("mine".into());
+    tunnels.upsert(&aliased, None).expect("save");
+
+    settle(&world, &mut [&mut laptop, &mut phone]);
+
+    let shared = [("t".to_string(), "work".to_string(), "bastion".to_string())];
+    assert_eq!(laptop.hosts(), shared);
+    assert_eq!(phone.hosts(), shared);
+}
+
 /// Two desktops that wrote the same tunnel before they shared an account end
 /// with one, and two that changed the same one keep both.
 #[test]

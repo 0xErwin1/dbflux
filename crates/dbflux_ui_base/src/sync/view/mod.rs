@@ -442,10 +442,14 @@ fn deleted_line(revocation: &Revocation) -> Option<String> {
             "sync.revoked.deleted_many",
             items = items(*only)
         )),
-        [first, second, ..] => Some(dbflux_i18n::t!(
+        [first @ .., last] => Some(dbflux_i18n::t!(
             "sync.revoked.deleted_both",
-            queries = items(*first),
-            snippets = items(*second)
+            queries = first
+                .iter()
+                .map(|one| items(*one))
+                .collect::<Vec<_>>()
+                .join(", "),
+            snippets = items(*last)
         )),
     }
 }

@@ -324,3 +324,40 @@ fn turning_tunnels_on_raises_the_format_and_keeps_every_choice() {
         assert!(fixture.marked().contains(&change(TUNNEL, "t", true)));
     }
 }
+
+/// An alias stands for the target on this desktop only: the others keep theirs,
+/// and what they change arrives behind it.
+#[test]
+fn an_alias_chosen_here_changes_no_target_of_the_others() {
+    let fixture = Fixture::with_tunnels();
+    let repository = fixture.runtime.ssh_tunnels();
+    let id = uuid::Uuid::from_u128(7);
+    let target = |host: &str| SshTunnelProfileDto {
+        save_secret: false,
+        ..SshTunnelProfileDto::new(id, "work".into(), host.into(), 2222, "me".into())
+    };
+    repository
+        .upsert(&target("bastion.example"), None)
+        .expect("save");
+    fixture.settle();
+    let mut aliased = SshTunnelProfileDto::new(id, "work".into(), String::new(), 22, String::new());
+    aliased.save_secret = false;
+    aliased.ssh_config_host = Some("mine".into());
+
+    repository.upsert(&aliased, None).expect("save the alias");
+
+    assert_eq!(fixture.marked(), []);
+    let shared = content("work", SshTunnelAuth::Password);
+    assert_eq!(fixture.content_of(&id.to_string()), shared);
+    let saved = repository
+        .get(&id.to_string())
+        .expect("read")
+        .expect("there");
+    assert_eq!(saved.ssh_config_host.as_deref(), Some("mine"));
+
+    // `update` writes the same way, and typing a target again is a change.
+    repository.update(&aliased, None).expect("update");
+    assert_eq!(fixture.marked(), []);
+    repository.upsert(&target("moved"), None).expect("save");
+    assert_eq!(fixture.marked(), [change(TUNNEL, &id.to_string(), false)]);
+}

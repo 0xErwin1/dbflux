@@ -743,6 +743,24 @@ fn a_device_that_joined_shows_work_until_the_state_says_it_is_a_member() {
 }
 
 #[test]
+fn a_revoked_device_names_every_kind_that_was_deleted() {
+    let banner = status_banner(&revoked(
+        None,
+        &[
+            (SyncCollection::SavedSqlQuery, 2),
+            (SyncCollection::Snippet, 1),
+            (SyncCollection::SshTunnel, 3),
+        ],
+    ));
+
+    let detail = banner.detail.expect("a detail");
+    assert!(
+        detail.starts_with("2 saved queries, 1 snippet and 3 SSH tunnels were deleted."),
+        "{detail}"
+    );
+}
+
+#[test]
 fn what_was_deleted_agrees_in_portuguese() {
     for key in [
         "sync.revoked.deleted_one",
