@@ -401,20 +401,6 @@ pub fn open_tunnel_with_host_key_pin(
 /// Picks the session establisher the pin selects: the pinned one when a
 /// fingerprint is supplied, the recorded-keys-only one otherwise. The
 /// establishers are parameters so the choice is testable without a server.
-#[cfg(test)]
-fn establish_session_for_pin<T>(
-    config: &SshTunnelConfig,
-    secret: Option<&str>,
-    pinned_fingerprint: Option<&str>,
-    unpinned: impl FnOnce(&SshTunnelConfig, Option<&str>) -> T,
-    pinned: impl FnOnce(&SshTunnelConfig, Option<&str>, &str) -> T,
-) -> T {
-    match pinned_fingerprint {
-        Some(fingerprint) => pinned(config, secret, fingerprint),
-        None => unpinned(config, secret),
-    }
-}
-
 fn establish_session_for_plan_pin<T>(
     plan: &ResolvedDialPlan,
     secret: Option<&str>,
@@ -569,9 +555,9 @@ impl<T: std::os::fd::AsRawFd> std::os::fd::AsRawFd for CancelOnDrop<T> {
 }
 
 #[cfg(windows)]
-impl<T: std::os::windows::io::AsSocket> std::os::windows::io::AsSocket for CancelOnDrop<T> {
-    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
-        self.stream.as_socket()
+impl<T: std::os::windows::io::AsRawSocket> std::os::windows::io::AsRawSocket for CancelOnDrop<T> {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.stream.as_raw_socket()
     }
 }
 

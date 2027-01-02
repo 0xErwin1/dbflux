@@ -122,20 +122,18 @@ fn open_tunnel_with_a_pin_dials_the_server_like_the_unpinned_open() {
 /// fingerprint; an absent pin selects the unpinned one, as before.
 #[test]
 fn a_pin_selects_the_pinned_establisher_and_an_absent_pin_the_unpinned_one() {
-    let config = peer_config(22);
+    let plan = resolve_dial_plan(&peer_config(22)).unwrap();
     let pin = "SHA256:3z9hmASpL9tAVxktxD3XSOp3itxSvEmM6AUkwBS4ERk";
-
-    let pinned = establish_session_for_pin(
-        &config,
+    let pinned = establish_session_for_plan_pin(
+        &plan,
         Some("secret"),
         Some(pin),
         |_, _| "unpinned".to_string(),
         |_, secret, fingerprint| format!("pinned:{secret:?}:{fingerprint}"),
     );
     assert_eq!(pinned, format!("pinned:Some(\"secret\"):{pin}"));
-
-    let unpinned = establish_session_for_pin(
-        &config,
+    let unpinned = establish_session_for_plan_pin(
+        &plan,
         Some("secret"),
         None,
         |_, secret| format!("unpinned:{secret:?}"),

@@ -280,7 +280,7 @@ impl SshConfigFile {
         aliases
             .into_iter()
             .map(|alias| {
-                let state = self.resolve_state_with_local_user(&alias, "");
+                let state = self.resolve_state_with_local_user(&alias, "", None);
                 (alias, state)
             })
             // An alias no block can ever match is not pickable: its
@@ -345,8 +345,7 @@ impl SshConfigFile {
         user_override: Option<&str>,
         visiting: &mut Vec<String>,
     ) -> Result<ResolvedHost, SshConfigError> {
-        let mut state =
-            self.resolve_state_with_local_user(alias, user_override.unwrap_or(local_user));
+        let state = self.resolve_state_with_local_user(alias, local_user, user_override);
         if require_match && !state.matched {
             return Err(SshConfigError::UnknownHost {
                 alias: alias.to_string(),
@@ -411,9 +410,6 @@ impl SshConfigFile {
             visiting.pop();
         }
 
-        if let Some(user) = user_override {
-            state.user = Some(user.to_string());
-        }
         Ok(self.finalize(state, alias, Some(local_user), home, proxy_jump))
     }
 
@@ -444,11 +440,16 @@ impl SshConfigFile {
         }
     }
 
-    fn resolve_state_with_local_user(&self, alias: &str, local_user: &str) -> Resolution {
+    fn resolve_state_with_local_user(
+        &self,
+        alias: &str,
+        local_user: &str,
+        user_override: Option<&str>,
+    ) -> Resolution {
         let mut state = Resolution {
             matched: false,
             host_name: None,
-            user: None,
+            user: user_override.map(str::to_string),
             port: None,
             identity_file: None,
             proxy_jump: None,
@@ -703,11 +704,38 @@ struct ProxyJumpSpec {
     port: Option<u16>,
 }
 
+fn unquote_proxy_jump_hop(alias: &str, spec: &str) -> Result<String, SshConfigError> {
+    let mut unquoted = String::with_capacity(spec.len());
+    let mut quote: Option<char> = None;
+    for c in spec.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => unquoted.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => unquoted.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err(SshConfigError::InvalidProxyJump {
+            alias: alias.to_string(),
+            detail: format!("unterminated quote in {spec:?}"),
+        });
+    }
+    Ok(unquoted)
+}
+
 fn parse_proxy_jump_hops(alias: &str, raw: &str) -> Result<Vec<ProxyJumpSpec>, SshConfigError> {
     let raw = raw.split('#').next().unwrap_or("").trim();
     let mut hops = Vec::new();
     for segment in raw.split(',') {
-        let spec = segment.trim();
+        let raw_segment = segment.trim();
+        if raw_segment.is_empty() {
+            return Err(SshConfigError::InvalidProxyJump {
+                alias: alias.to_string(),
+                detail: format!("empty hop in {raw:?}"),
+            });
+        }
+        let spec = unquote_proxy_jump_hop(alias, raw_segment)?;
         if spec.is_empty() {
             return Err(SshConfigError::InvalidProxyJump {
                 alias: alias.to_string(),
@@ -724,7 +752,7 @@ fn parse_proxy_jump_hops(alias: &str, raw: &str) -> Result<Vec<ProxyJumpSpec>, S
                 }
                 (Some(u.to_string()), rest)
             }
-            None => (None, spec),
+            None => (None, spec.as_str()),
         };
         let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
             let Some((h, rest)) = after_open.split_once(']') else {
@@ -1755,9 +1783,9 @@ mod tests {
         fixture.write(
             "ssh/config",
             concat!(
-                "Host target\n  ProxyJump ops@b\n",
-                "Match user ops\n  IdentityFile ~/keys/match-%r\n",
-                "Host b\n  User alice\n  IdentityFile ~/keys/%r\n",
+                "Host target\n ProxyJump ops@b\n",
+                "Host b\n User alice\n",
+                "Match host b user ops\n IdentityFile ~/keys/match-%r\n",
             ),
         );
         let config = fixture.load();
@@ -1769,6 +1797,29 @@ mod tests {
             resolved.proxy_jump[0].identity_file,
             Some(fixture.home().join("keys/match-ops"))
         );
+    }
+
+    #[test]
+    fn proxy_jump_unquotes_supported_hop_quoting_before_resolving_aliases() {
+        let fixture = Fixture::new();
+        fixture.write(
+            "ssh/config",
+            concat!(
+                "Host b\n HostName bastion.example.com\n",
+                "Host target\n ProxyJump \"b\" # note\n",
+                "Host broken\n ProxyJump \"b\n",
+            ),
+        );
+        let config = fixture.load();
+        let resolved = config
+            .resolve_with_local_user("target", "alice", &fixture.home())
+            .unwrap();
+        assert_eq!(resolved.proxy_jump[0].host_name, "bastion.example.com");
+        assert_eq!(resolved.proxy_jump[0].user, None);
+        assert!(matches!(
+            config.resolve_with_local_user("broken", "alice", &fixture.home()),
+            Err(SshConfigError::InvalidProxyJump { .. })
+        ));
     }
 
     #[test]
