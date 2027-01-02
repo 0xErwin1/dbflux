@@ -281,7 +281,8 @@ fn accepting_tunnels_saves_their_choice() {
 
 /// The choice of tunnels is of a newer DBFlux, or damaged: nothing of them
 /// goes up, no deletion is taken, no choice is said to be made, and the other
-/// kinds go on. Once it can be read, everything that waited goes on.
+/// kinds go on. Once a damaged one is written again, everything that waited goes
+/// on.
 #[test]
 fn while_the_choice_of_tunnels_cannot_be_read_only_they_wait() {
     for (format, text, newer) in [
@@ -320,6 +321,10 @@ fn while_the_choice_of_tunnels_cannot_be_read_only_they_wait() {
             assert!(told, "{choice:?}: {error:?}");
         }
 
+        // No device of this format writes over a newer one.
+        if newer {
+            continue;
+        }
         write_tunnel_choice(&world, &phone, true, 0);
         laptop.sync(&world);
 
