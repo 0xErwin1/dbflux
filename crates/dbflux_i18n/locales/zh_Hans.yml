@@ -3894,6 +3894,7 @@ document:
         safe: 安全
         warning: 警告
       schema_not_loaded: "%{database} 的 Schema 尚未加载。请先在侧边栏展开该数据库，然后再次执行计算差异。"
+      table_names_collide: "参照中的两个表在目标中都会成为 \"%{table}\"，无法比较。"
     status:
       computing: 正在计算差异…
       preparing: 正在准备不可变应用预览…

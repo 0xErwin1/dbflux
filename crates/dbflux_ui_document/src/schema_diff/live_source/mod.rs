@@ -4,15 +4,17 @@
 //! are compared, the connection their details are read through and the database
 //! the DDL runs in always describe the same place.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dbflux_core::{
-    Connection, DriverCapabilities, DriverMetadata, SchemaLoadingStrategy, TableInfo,
+    Connection, DriverCapabilities, DriverMetadata, SchemaLoadingStrategy, TableInfo, TableRef,
 };
 use dbflux_ui_base::AppStateEntity;
 use dbflux_ui_base::object_tree::{implicit_database_name, project_database_with_metadata};
 use uuid::Uuid;
 
+use super::changeset::qualified;
 use super::view::ReferenceMetadataMap;
 
 /// One live database: its loaded tables and the connection that reaches it.
@@ -160,22 +162,25 @@ pub(super) struct SchemaSide<'a> {
 /// database itself, such as MySQL, no table of one database would match the
 /// other, and the comparison would propose dropping every target table. The
 /// translated names also make the generated DDL address the target.
+///
+/// Fails when two reference tables end up with the same name, since only one of
+/// them could be compared.
 pub(super) fn translate_reference_schema(
     target: &SchemaSide<'_>,
     target_tables: &[TableInfo],
     reference: &SchemaSide<'_>,
     tables: Vec<TableInfo>,
     creation_metadata: ReferenceMetadataMap,
-) -> (Vec<TableInfo>, ReferenceMetadataMap) {
+) -> Result<(Vec<TableInfo>, ReferenceMetadataMap), String> {
     let from = match home_schema(reference.metadata) {
         HomeSchema::Named(schema) => schema,
         HomeSchema::Database => reference.database.to_string(),
-        HomeSchema::Undeclared => return (tables, creation_metadata),
+        HomeSchema::Undeclared => return Ok((tables, creation_metadata)),
     };
 
     let to = match home_schema(target.metadata) {
         HomeSchema::Named(schema) => Some(schema),
-        HomeSchema::Undeclared => return (tables, creation_metadata),
+        HomeSchema::Undeclared => return Ok((tables, creation_metadata)),
         HomeSchema::Database => match target_tables.first() {
             Some(table) => table.schema.clone(),
             None => tables
@@ -191,6 +196,24 @@ pub(super) fn translate_reference_schema(
             .as_deref()
             .is_none_or(|schema| schema == from.as_str())
     };
+
+    let mut translated = HashSet::new();
+    for table in &tables {
+        let schema = if is_home(&table.schema) {
+            to.as_deref()
+        } else {
+            table.schema.as_deref()
+        };
+        if !translated.insert((schema, table.name.as_str())) {
+            return Err(dbflux_i18n::t!(
+                "document.schema_diff.source.table_names_collide",
+                table = qualified(&TableRef {
+                    schema: schema.map(str::to_string),
+                    name: table.name.clone(),
+                })
+            ));
+        }
+    }
 
     let tables = tables
         .into_iter()
@@ -219,7 +242,7 @@ pub(super) fn translate_reference_schema(
         })
         .collect();
 
-    (tables, creation_metadata)
+    Ok((tables, creation_metadata))
 }
 
 #[cfg(test)]

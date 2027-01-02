@@ -86,6 +86,34 @@ fn a_copied_table_leaves_only_its_foreign_keys_out() {
         \x20 CONSTRAINT `c` CHECK ((`a` <> _utf8mb4'` FOREIGN KEY '))\n\
         ) ENGINE=InnoDB;\n";
     assert_eq!(without_foreign_keys(check), check);
+
+    let unquoted = "CREATE TABLE orders (\n  id int,\n  \
+        CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id)\n) ENGINE=InnoDB;\n";
+    assert_eq!(
+        without_foreign_keys(unquoted),
+        "CREATE TABLE orders (\n  id int\n) ENGINE=InnoDB;\n"
+    );
+}
+
+#[test]
+fn a_foreign_key_is_removed_whole_when_its_names_hold_newlines() {
+    for (name, column, referenced, referenced_column) in [
+        ("fk\n)", "a", "b", "c"),
+        ("fk", "a\n,", "b", "c"),
+        ("fk", "a", "b\n) ,", "c"),
+        ("fk", "a", "b", "c\n("),
+    ] {
+        let show_create = format!(
+            "CREATE TABLE `t` (\n  `note` text COMMENT 'it''s (, \\\\',\n  \
+             CONSTRAINT `{name}` FOREIGN KEY (`{column}`) REFERENCES `{referenced}` (`{referenced_column}`),\n  \
+             CONSTRAINT `c` CHECK ((`note` <> _utf8mb4'x'))\n) ENGINE=InnoDB;\n"
+        );
+        assert_eq!(
+            without_foreign_keys(&show_create),
+            "CREATE TABLE `t` (\n  `note` text COMMENT 'it''s (, \\\\',\n  \
+             CONSTRAINT `c` CHECK ((`note` <> _utf8mb4'x'))\n) ENGINE=InnoDB;\n"
+        );
+    }
 }
 
 #[test]

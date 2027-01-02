@@ -3894,6 +3894,7 @@ document:
         safe: 안전
         warning: 경고
       schema_not_loaded: "\"%{database}\"의 스키마를 아직 불러오지 않았습니다. 먼저 사이드바에서 해당 데이터베이스를 펼친 다음 차이 계산을 다시 실행하세요."
+      table_names_collide: "참조의 두 테이블이 대상에서 모두 \"%{table}\"이(가) 됩니다. 비교할 수 없습니다."
     status:
       computing: "차이 계산 중…"
       preparing: "변경할 수 없는 적용 미리 보기를 준비하는 중…"

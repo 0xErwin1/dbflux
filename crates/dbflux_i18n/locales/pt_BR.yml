@@ -3891,6 +3891,7 @@ document:
         safe: Segura
         warning: Aviso
       schema_not_loaded: "O schema de \"%{database}\" ainda não foi carregado. Expanda esse banco de dados na barra lateral primeiro e execute Calcular diferenças novamente."
+      table_names_collide: "Duas tabelas da referência se chamariam \"%{table}\" no destino. Não é possível compará-las."
     status:
       computing: "Calculando diferenças…"
       preparing: "Preparando a pré-visualização imutável da aplicação…"

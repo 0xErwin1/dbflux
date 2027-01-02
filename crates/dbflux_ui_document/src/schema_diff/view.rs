@@ -390,6 +390,8 @@ pub struct SchemaDiffDocument {
     /// Snapshot summaries for the target profile/database, loaded when the
     /// snapshot-to-live mode is selected.
     snapshots: Vec<SchemaSnapshotSummary>,
+    /// The database `snapshots` was last requested for.
+    snapshots_database: Option<String>,
     snapshot_load_ticket: u64,
     #[cfg(test)]
     snapshot_load_pause: Option<std::sync::mpsc::Sender<()>>,
@@ -457,6 +459,9 @@ impl SchemaDiffDocument {
                 ) {
                     this.reset_after_reference_change();
                     cx.notify();
+                } else if this.snapshots_are_of_another_database(cx) {
+                    this.reset_after_reference_change();
+                    this.load_snapshots(cx);
                 }
             });
 
@@ -482,6 +487,7 @@ impl SchemaDiffDocument {
             selected: HashSet::new(),
             selected_table_actions: HashSet::new(),
             snapshots: Vec::new(),
+            snapshots_database: None,
             snapshot_load_ticket: 0,
             #[cfg(test)]
             snapshot_load_pause: None,
@@ -665,6 +671,15 @@ impl SchemaDiffDocument {
         cx.notify();
     }
 
+    /// Whether the target moved to another database since the snapshots were
+    /// requested. A disconnected target names none, which changes nothing.
+    fn snapshots_are_of_another_database(&self, cx: &App) -> bool {
+        self.picker.mode == DiffMode::SnapshotVsLive
+            && self
+                .effective_database(cx)
+                .is_some_and(|database| Some(&database) != self.snapshots_database.as_ref())
+    }
+
     fn load_snapshots(&mut self, cx: &mut Context<Self>) {
         self.snapshot_load_ticket = self.snapshot_load_ticket.wrapping_add(1);
         let ticket = self.snapshot_load_ticket;
@@ -674,8 +689,10 @@ impl SchemaDiffDocument {
 
         let profile = self.profile_id;
         let profile_id = profile.to_string();
+        self.snapshots_database = self.effective_database(cx);
         let database = self
-            .effective_database(cx)
+            .snapshots_database
+            .clone()
             .filter(|database| !database.is_empty());
         let repo = Arc::clone(&self.app_state.read(cx).inner.schema_snapshot_repo);
         let task = cx.background_executor().spawn(async move {
@@ -697,6 +714,13 @@ impl SchemaDiffDocument {
             }
             let update_result = cx.update(|cx| {
                 this.update(cx, |doc, cx| {
+                    if ticket == doc.snapshot_load_ticket
+                        && doc.snapshots_are_of_another_database(cx)
+                    {
+                        doc.load_snapshots(cx);
+                        return;
+                    }
+
                     let profile_exists = doc
                         .app_state
                         .read(cx)
@@ -1823,13 +1847,13 @@ fn resolve_reference(
                 metadata: side.connection.metadata(),
                 database: &side.database,
             };
-            Ok(translate_reference_schema(
+            translate_reference_schema(
                 &target_side,
                 target_tables,
                 &reference_side,
                 tables,
                 creation_metadata,
-            ))
+            )
         }
         SidePlan::Resolved {
             database,
@@ -1841,13 +1865,13 @@ fn resolve_reference(
                 metadata: target.connection.metadata(),
                 database: database.as_deref().unwrap_or(&target.database),
             };
-            Ok(translate_reference_schema(
+            translate_reference_schema(
                 &target_side,
                 target_tables,
                 &reference_side,
                 tables,
                 reference_metadata_from_snapshot(creation_metadata),
-            ))
+            )
         }
     }
 }

@@ -3894,6 +3894,7 @@ document:
         safe: Safe
         warning: Warning
       schema_not_loaded: "The schema for \"%{database}\" is not loaded yet. Expand that database in the sidebar first, then run Compute Diff again."
+      table_names_collide: "Two tables of the reference would both be \"%{table}\" in the target. They cannot be compared."
     status:
       computing: "Computing diff…"
       preparing: "Preparing immutable apply preview…"

@@ -9,8 +9,9 @@ use dbflux_core::{
     CodeGenerator, ColumnInfo, Connection, ConnectionProfile, DatabaseCategory, DbConfig, DbDriver,
     DbError, DbKind, DbSchemaInfo, DefaultSqlDialect, DriverCapabilities, DriverMetadata,
     DriverMetadataBuilder, ForeignKeyInfo, NoOpCodeGenerator, QueryHandle, QueryLanguage,
-    QueryRequest, QueryResult, RelationalSchema, SchemaLoadingStrategy, SchemaSnapshot, SqlDialect,
-    SyntaxInfo, TableChange, TableInfo, WritePrivilege, diff_schema,
+    QueryRequest, QueryResult, RelationalSchema, SchemaLoadingStrategy, SchemaSnapshot,
+    SchemaSnapshotRecord, SnapshotDepth, SqlDialect, SyntaxInfo, TableChange, TableInfo,
+    WritePrivilege, diff_schema,
 };
 use dbflux_driver_sqlite::SqliteDriver;
 use dbflux_storage::bootstrap::StorageRuntime;
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use super::{SchemaSide, default_database, resolve_live_side, translate_reference_schema};
 use crate::schema_diff::SchemaDiffDocument;
+use crate::schema_diff::diff_source::DiffMode;
 
 fn metadata(default_schema: Option<&str>, schemas: bool) -> DriverMetadata {
     let capabilities = if schemas {
@@ -105,7 +107,8 @@ fn translated_diff(
         },
         tables,
         HashMap::new(),
-    );
+    )
+    .expect("distinct names");
     diff_schema(before, &after)
 }
 
@@ -176,6 +179,29 @@ fn engines_that_name_schemas_differently_match_on_their_home_schema() {
         (&postgres, "app", vec![table(Some("public"), "users")]),
     );
     assert!(into_sqlite.is_empty(), "{into_sqlite:?}");
+}
+
+#[test]
+fn two_reference_tables_with_the_same_target_name_are_refused() {
+    let sql_server = metadata(Some("dbo"), true);
+    let postgres = postgres_like();
+
+    let error = translate_reference_schema(
+        &SchemaSide {
+            metadata: &postgres,
+            database: "app",
+        },
+        &[table(Some("public"), "users")],
+        &SchemaSide {
+            metadata: &sql_server,
+            database: "app",
+        },
+        vec![table(Some("dbo"), "users"), table(Some("public"), "users")],
+        HashMap::new(),
+    )
+    .expect_err("ambiguous tables");
+
+    assert!(error.contains("public.users"), "{error}");
 }
 
 /// A connection to one database that records where its work is sent.
@@ -595,6 +621,80 @@ fn connect_show_create(
         state.set_active_database(profile_id, Some("shop_dev".to_string()));
     });
     (profile_id, connection)
+}
+
+#[test]
+fn a_copy_that_fails_says_why_the_reference_could_not_be_read() {
+    use crate::schema_diff::apply::{TableLevelAction, build_statements_for_copied_table_action};
+
+    let connection = ShowCreateConnection(RecordingConnection {
+        metadata: mysql_like(),
+        dialect: DefaultSqlDialect,
+        code_generator: NoOpCodeGenerator,
+        strategy: SchemaLoadingStrategy::LazyPerDatabase,
+    });
+    let action = TableLevelAction::Create(Box::new(table(Some("shop"), "gone")), None);
+
+    let rejection =
+        build_statements_for_copied_table_action(&connection, &action, Some("shop_dev"))
+            .expect_err("the table is in neither database");
+    assert!(
+        rejection.reason.contains("shop_dev.gone"),
+        "{}",
+        rejection.reason
+    );
+}
+
+/// The list follows the session's database when the document names none, both
+/// while it loads and after.
+#[gpui::test]
+fn snapshots_follow_the_database_being_compared(cx: &mut TestAppContext) {
+    let state = app_state(cx);
+    let (profile_id, _) = connect_show_create(&state, "target", cx);
+    let repo = cx.update(|cx| Arc::clone(&state.read(cx).inner.schema_snapshot_repo));
+    let [shop, shop_dev] = ["shop", "shop_dev"].map(|database| {
+        let id = Uuid::now_v7();
+        repo.insert(&SchemaSnapshotRecord {
+            id,
+            profile_id,
+            database: Some(database.to_string()),
+            captured_at: 1,
+            fingerprint: database.to_string(),
+            depth: SnapshotDepth::Shallow,
+            tables: Vec::new(),
+            creation_metadata: Vec::new(),
+        })
+        .expect("snapshot");
+        id
+    });
+    let window = open_document(&state, profile_id, cx);
+    cx.run_until_parked();
+
+    let listed = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        window
+            .read_with(cx, |document, cx| {
+                let options = document.snapshot_options(cx);
+                options.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+            })
+            .expect("read")
+    };
+
+    window
+        .update(cx, |document, _, cx| {
+            document.set_mode(DiffMode::SnapshotVsLive, cx);
+        })
+        .expect("load");
+    state.update(cx, |state, _| {
+        state.set_active_database(profile_id, Some("shop".to_string()));
+    });
+    assert_eq!(listed(cx), [shop]);
+
+    state.update(cx, |state, cx| {
+        state.set_active_database(profile_id, Some("shop_dev".to_string()));
+        cx.emit(AppStateChanged);
+    });
+    assert_eq!(listed(cx), [shop_dev]);
 }
 
 /// The new table exists only in the reference database, so a driver that reads

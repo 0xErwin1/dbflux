@@ -273,7 +273,8 @@ pub(crate) fn build_statements_for_table_action(
 /// which so far exists only in the reference database. `copy_schema` is that
 /// database, and is given only when the same connection reaches it. The target
 /// name is tried first, so a driver that renders from the table itself never
-/// gets a name that points back at the reference.
+/// gets a name that points back at the reference. When both fail, the reference
+/// says why: the target is expected not to have the table.
 pub(crate) fn build_statements_for_copied_table_action(
     connection: &dyn Connection,
     action: &TableLevelAction,
@@ -296,7 +297,6 @@ pub(crate) fn build_statements_for_copied_table_action(
         connection,
         &TableLevelAction::Create(Box::new(source), None),
     )
-    .map_err(|_| rejection)
 }
 
 /// Builds the full ordered statement list for `changes` (and, if present, a
