@@ -60,6 +60,10 @@ impl<S: CopyStore> Run<'_, S> {
             }
         } else if rewritten {
             self.hold_kind_of(record, WhyHeld::Rewritten);
+            // Asked at this version, so that it does not pass for a choice that
+            // moved, which would stop the other kinds too.
+            self.choice_versions
+                .insert(record, self.feed_version(record_id));
             self.unread.remove(&record_id.to_string());
             return Ok(());
         }

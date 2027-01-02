@@ -396,3 +396,55 @@ fn tunnels_go_off_and_are_deleted_after_an_error_at_any_write() {
         assert!(left > 3, "{choice:?}: only {left} writes");
     }
 }
+
+/// The server gives the choice of tunnels at a version its feed does not show,
+/// each time it is asked.
+#[test]
+fn a_tunnel_choice_that_is_always_being_written_holds_back_only_tunnels() {
+    let (world, mut laptop, phone) = synced_tunnels();
+    let records = Records::of(laptop.machine.host(&world), world.space_of()).expect("records");
+    let id = records
+        .record_id(
+            &mut laptop.machine.replica(&world),
+            &mut laptop.machine.session(&world),
+            &header(PREFERENCES, RECORD, FORMAT),
+        )
+        .expect("id")
+        .to_string();
+    laptop.device.query("q2", "another", "SELECT 2");
+    laptop.device.tunnel("t3", "new", "three");
+    world.tamper_replies(move |request, reply| {
+        if !request.path.ends_with("/envelopes/read") {
+            return reply;
+        }
+        let mut body: serde_json::Value = serde_json::from_slice(reply.body()).expect("json");
+        for record in body["records"].as_array_mut().expect("records") {
+            if !record.to_string().contains(&id) {
+                continue;
+            }
+            let key = if record.get("record_version").is_some() {
+                "record_version"
+            } else {
+                "version"
+            };
+            let version = record[key].as_u64().expect("version");
+            record[key] = (version + 1).into();
+        }
+        Reply::json(body)
+    });
+
+    let round = laptop.sync(&world);
+
+    assert!(round.left, "the choice is asked again: {round:?}");
+    assert_eq!(laptop.pending(), 1, "only the tunnel waits");
+    let error = laptop.set(&world, TUNNEL, Choice::Off).expect_err("held");
+    assert!(matches!(error, ChoiceError::ChangedElsewhere), "{error:?}");
+    laptop
+        .set(&world, SNIPPET, Choice::Off)
+        .expect("snippets can be turned off");
+
+    world.honest_again();
+    assert_eq!(every_live(&world, &phone, QUERY), ["q", "q2"]);
+    laptop.sync(&world);
+    assert_eq!(every_live(&world, &phone, TUNNEL), ["t1", "t2", "t3"]);
+}
