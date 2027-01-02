@@ -90,6 +90,7 @@ pub(crate) fn readable_row<T>(table: &'static str) -> impl FnMut(rusqlite::Resul
 
 #[cfg(test)]
 mod tests {
+    mod connection_references;
     mod governance_binding_repos;
     mod round_trips;
     use super::saved_filters::{SavedFilterDto, SavedFiltersRepository};

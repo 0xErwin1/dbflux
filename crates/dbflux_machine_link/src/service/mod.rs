@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use dbflux_core::SecretStore;
 
+use crate::agent_session::{AgentSessionError, AgentStream};
 use crate::argv::UnsafeSshPath;
 use crate::backoff::{Clock, TokioClock};
 use crate::connector::{Connector, SshConnector};
@@ -183,6 +184,45 @@ impl MachineLinks {
         Ok(link)
     }
 
+    /// Opens a connection of its own to an enrolled machine and turns it into
+    /// `agent`'s MCP stream. It neither needs nor disturbs the supervised link,
+    /// which may belong to another process.
+    pub async fn open_agent_session(
+        &self,
+        id: &str,
+        agent: &str,
+    ) -> Result<AgentStream, AgentSessionError> {
+        let store = self.store.clone();
+        let pins = self.pins.clone();
+        let id = id.to_string();
+        // SQLite and the keyring block, the latter for seconds.
+        let checked = tokio::task::spawn_blocking(move || {
+            let machine = store
+                .get(&id)
+                .map_err(LinksError::Store)
+                .and_then(|machine| machine.ok_or(LinksError::UnknownMachine))
+                .map_err(AgentSessionError::Machine)?;
+            if machine.enrollment() != EnrollmentState::Pinned {
+                return Err(AgentSessionError::Machine(LinksError::NotEnrolled));
+            }
+            let pin = pins.verify(&machine).map_err(AgentSessionError::Pin)?;
+            Ok((machine, pin))
+        })
+        .await;
+        let (machine, pin) = checked.map_err(|error| {
+            AgentSessionError::Machine(LinksError::Store(StoreError(error.to_string())))
+        })??;
+
+        AgentStream::open(
+            &machine,
+            pin,
+            self.connector.as_ref(),
+            &self.config.client,
+            agent,
+        )
+        .await
+    }
+
     /// Forgets a machine: its pin, the keyring copy and its record. Linking it
     /// again starts a new enrollment, which is how a changed server key is
     /// accepted after the user compares the new fingerprint.
@@ -195,7 +235,7 @@ impl MachineLinks {
     /// under the machine's own id, which no later enrollment reuses (a new
     /// link gets a new id), so it cannot vouch for anything.
     pub fn unlink(&self, id: &str) -> Result<bool, LinksError> {
-        let _exclusive = self.pins.exclusive();
+        let _exclusive = self.pins.exclusive().map_err(LinksError::Pin)?;
         let aside = self.pins.set_aside(id).map_err(LinksError::Pin)?;
         let deleted = match self.store.delete(id) {
             Ok(deleted) => deleted,

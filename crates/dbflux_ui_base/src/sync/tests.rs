@@ -457,6 +457,7 @@ fn create_account(cx: &mut TestAppContext, sync: &Entity<SyncHandle>, world: &Wo
     assert!(sync.read_with(cx, |sync, _| sync.is_open(flow)));
     until(cx, |_| {
         matches!(step_of(&heard, flow), Some(FlowStep::Words(_)))
+            && answered(&heard, flow).is_some()
     });
     assert_eq!(answered(&heard, flow), Some(Answer::Done));
     assert!(!sync.read_with(cx, |sync, _| sync.is_open(flow)));

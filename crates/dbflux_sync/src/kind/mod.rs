@@ -2,12 +2,13 @@
 //!
 //! A kind is the [`Kind`] implementation of the content of its items: the
 //! collection that names it, the body of its records, what this device keeps
-//! out of it, how two of its items are equal, what one is called on screen and
-//! what a conflict between two devices does. A kind that is added writes one
-//! implementation here and nothing else: every path asks the kind of an item
-//! by its collection or by its content, and no path reaches a kind by an else,
-//! so a collection that no kind names is refused as unknown and the body of
-//! one kind is never read as another's.
+//! out of it, how two of its items are equal, what one is called on screen,
+//! what a conflict between two devices does, and the records of other kinds
+//! its items name by id, which may be missing here. A kind that is added
+//! writes one implementation here and nothing else: every path asks the kind
+//! of an item by its collection or by its content, and no path reaches a kind
+//! by an else, so a collection that no kind names is refused as unknown and
+//! the body of one kind is never read as another's.
 
 use std::borrow::Cow;
 
@@ -15,6 +16,7 @@ use dbflux_storage::{RecordContent, SavedQueryContent, Snapshot, SnippetDraft, S
 use serde::{Deserialize, Serialize};
 
 use crate::body::strict;
+use crate::refs::Ref;
 
 /// Everything one kind of synced items says about itself, written by the
 /// content of its items.
@@ -44,6 +46,15 @@ pub(crate) trait Kind {
     /// What a conflict between two devices does to the local copy: the name it
     /// carries from then on.
     fn conflicting_name(&mut self, device: &str) -> String;
+
+    /// The records of other kinds this item names by id. They may be missing
+    /// on this desktop — the record has not arrived — and the item is kept
+    /// with them: an id that may not resolve is stored and read as it is,
+    /// never a link that has to be there, so a body that names one is never
+    /// refused for it and no write is aborted or cascaded by it. What an item
+    /// names is asked here, like every rule of a kind; the kinds of today
+    /// name none.
+    fn names(&self) -> Vec<Ref>;
 }
 
 impl Kind for SavedQueryContent {
@@ -93,6 +104,11 @@ impl Kind for SavedQueryContent {
     fn conflicting_name(&mut self, device: &str) -> String {
         self.name = format!("{} ({device})", self.name);
         self.name.clone()
+    }
+
+    /// A saved query names no record of another kind.
+    fn names(&self) -> Vec<Ref> {
+        Vec::new()
     }
 }
 
@@ -151,6 +167,11 @@ impl Kind for SnippetDraft {
     fn conflicting_name(&mut self, device: &str) -> String {
         self.name = format!("{} ({device})", self.name);
         self.name.clone()
+    }
+
+    /// A snippet names no record of another kind.
+    fn names(&self) -> Vec<Ref> {
+        Vec::new()
     }
 }
 
@@ -211,6 +232,15 @@ pub(crate) fn conflicting_name(content: &mut RecordContent, device: &str) -> Str
     match content {
         RecordContent::SavedSqlQuery(query) => query.conflicting_name(device),
         RecordContent::Snippet(snippet) => snippet.conflicting_name(device),
+    }
+}
+
+/// The records of other kinds an item names by id, of the kind of the
+/// content: ids that may not resolve here.
+pub(crate) fn names(content: &RecordContent) -> Vec<Ref> {
+    match content {
+        RecordContent::SavedSqlQuery(query) => query.names(),
+        RecordContent::Snippet(snippet) => snippet.names(),
     }
 }
 
